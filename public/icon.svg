@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bgGrad" cx="50%" cy="38%" r="72%">
+      <stop offset="0%" stop-color="#3F563F" />
+      <stop offset="65%" stop-color="#293829" />
+      <stop offset="100%" stop-color="#1E271E" />
+    </radialGradient>
+    <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FAF5E8" />
+      <stop offset="100%" stop-color="#E5D7B9" />
+    </linearGradient>
+    <linearGradient id="flameGrad" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#C25934" />
+      <stop offset="55%" stop-color="#E08B3C" />
+      <stop offset="100%" stop-color="#F6D572" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="108" fill="url(#bgGrad)" />
+  <rect
+    x="22"
+    y="22"
+    width="468"
+    height="468"
+    rx="92"
+    fill="none"
+    stroke="#C9B390"
+    stroke-opacity="0.35"
+    stroke-width="8"
+  />
+  <!-- Escudo pergaminho ilustrado -->
+  <path
+    d="M112 108 H400 V252 C400 342 332 404 256 430 C180 404 112 342 112 252 Z"
+    fill="url(#shieldGrad)"
+    stroke="#3B2F24"
+    stroke-width="18"
+    stroke-linejoin="round"
+  />
+  <!-- Colina verde-oliva e rio sutil no escudo -->
+  <path
+    d="M126 276 Q200 242 264 268 T386 266 V256 C386 336 322 392 256 416 C190 392 126 336 126 256 Z"
+    fill="#7E9E53"
+  />
+  <path
+    d="M150 326 Q256 296 362 326 C334 374 294 402 256 416 C218 402 178 374 150 326 Z"
+    fill="#5D8EA6"
+  />
+  <!-- Árvore de carvalho rústica ao fundo -->
+  <rect x="242" y="218" width="28" height="62" rx="8" fill="#7D5233" stroke="#3B2F24" stroke-width="10" />
+  <circle cx="256" cy="196" r="56" fill="#5D8742" stroke="#3B2F24" stroke-width="12" />
+  <circle cx="218" cy="214" r="34" fill="#6D974E" stroke="#3B2F24" stroke-width="10" />
+  <circle cx="294" cy="214" r="34" fill="#4E7538" stroke="#3B2F24" stroke-width="10" />
+  <!-- Chama viva central (Fogueira da Vila) -->
+  <path
+    d="M256 226 C294 258 308 294 292 326 C282 346 270 356 256 356 C242 356 230 346 220 326 C204 294 218 258 256 226 Z"
+    fill="url(#flameGrad)"
+    stroke="#3B2F24"
+    stroke-width="12"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M256 274 C272 292 276 312 268 328 C264 336 260 340 256 340 C252 340 248 336 244 328 C236 312 240 292 256 274 Z"
+    fill="#FFF3B8"
+  />
+  <!-- Estrela dourada do Observador -->
+  <path
+    d="M256 64 L268 92 L298 94 L275 113 L282 142 L256 126 L230 142 L237 113 L214 94 L244 92 Z"
+    fill="#F4C14E"
+    stroke="#3B2F24"
+    stroke-width="10"
+    stroke-linejoin="round"
+  />
+</svg>

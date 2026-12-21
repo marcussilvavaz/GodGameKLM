@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "ProjetoGod — O Mundo Vivo",
+  "short_name": "ProjetoGod",
+  "description": "God Game e sandbox de simulação emergente focado em indivíduos em um vale vivo 2.5D.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#23201B",
+  "background_color": "#23201B",
+  "lang": "pt-BR",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

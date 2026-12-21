@@ -1,0 +1,1237 @@
+import type {
+  Agent,
+  Animal,
+  MiracleKind,
+  MiracleMemory,
+  NaturalWeatherKind,
+  VisualEffectCue,
+  WorldEventTarget,
+  WorldEventType,
+  WorldState,
+} from '../types/world';
+import { CHUNK_HEIGHT, CHUNK_WIDTH } from '../types/world';
+import { createRng, isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
+import { updateOrganicDiscoveries } from './discoveries';
+import { assignOrSwitchProfession, grantMasteryXp } from './professions';
+import { adjustAffinity, areCloseKin, FRIEND_AFFINITY_THRESHOLD } from './social';
+import {
+  addAcquiredTrait,
+  addDiaryEntry,
+  grantMagicAffinity,
+  hasMagicAffinity,
+  removeMagicAffinity,
+} from './traits';
+import { checkProtagonistDanger, notifyProtagonistEvent } from './protagonists';
+import { getHouseDoorPosition } from './villages';
+import {
+  grantCharacterXp,
+  pushSurfaceCombatVfxCue,
+  reviveOrHealAgent,
+  syncAgentHpFromHealthPct,
+} from './combat';
+import { createMonsterEntity } from './monsters';
+import { NATURAL_WEATHER_DURATIONS } from './weather';
+
+export type WhisperPowerId = 'inspire' | 'comfort' | 'awaken_gift' | 'induce_meeting';
+export type MapPowerId = 'earth_bounty' | 'fertile_rain' | 'controlled_storm';
+
+export type SummonCreatureId =
+  | 'wolf'
+  | 'boar'
+  | 'skeleton'
+  | 'zombie'
+  | 'troll'
+  | 'king_slime'
+  | 'alpha_wolf'
+  | 'spider_matriarch'
+  | 'skeleton_knight'
+  | 'golem'
+  | 'dragon'
+  | 'lich';
+
+export type SummonWeatherId =
+  | 'severe_storm'
+  | 'passing_hurricane'
+  | 'heatwave_drought';
+
+export const MAX_MIRACLE_MEMORIES = 3;
+
+/**
+ * Registra de forma esparsa os últimos 3 milagres ou catástrofes divinas no vale (v0.29.3).
+ */
+export function recordMiracleMemory(
+  world: WorldState,
+  kind: MiracleKind,
+  x: number,
+  y: number,
+  positive: boolean
+): MiracleMemory {
+  const entry: MiracleMemory = {
+    k: kind,
+    x: Math.round(x),
+    y: Math.round(y),
+    day: Math.floor(world.time.totalDays),
+    positive,
+  };
+  const existing = Array.isArray(world.miracleMemories) ? world.miracleMemories : [];
+  world.miracleMemories = [entry, ...existing].slice(0, MAX_MIRACLE_MEMORIES);
+  return entry;
+}
+
+export const CREATURE_SUMMON_COSTS: Record<SummonCreatureId, number> = {
+  boar: 10,
+  wolf: 12,
+  skeleton: 12,
+  zombie: 14,
+  troll: 20,
+  king_slime: 20,
+  alpha_wolf: 22,
+  spider_matriarch: 22,
+  skeleton_knight: 24,
+  golem: 25,
+  dragon: 30,
+  lich: 30,
+};
+
+export const WEATHER_SUMMON_COSTS: Record<SummonWeatherId, number> = {
+  severe_storm: 25,
+  passing_hurricane: 25,
+  heatwave_drought: 30,
+};
+
+export type DivineEventEmitter = (
+  type: WorldEventType,
+  message: string,
+  target?: WorldEventTarget
+) => void;
+
+export interface DivinePowerResult {
+  ok: boolean;
+  kind: 'whisper' | 'map';
+  message: string;
+  blockedReason?: string;
+}
+
+export const DIVINE_COOLDOWN_MS = 1500;
+export const FERTILE_RAIN_DURATION_SECONDS = 45;
+export const CONTROLLED_STORM_DURATION_SECONDS = 18;
+export const STORM_SAFE_HEALTH_FLOOR = 25;
+
+function getDivineRng(world: WorldState, salt = 0): () => number {
+  const mixed =
+    (world.seed ^
+      Math.imul(world.nextId + 31 + salt, 2654435761) ^
+      Math.floor(world.time.totalDays * 131 + world.time.dayProgress * 100000)) >>>
+    0;
+  return createRng(mixed);
+}
+
+function pushVisualEffectSafe(world: WorldState, cue: VisualEffectCue): void {
+  world.pendingEffects.push(cue);
+  if (world.pendingEffects.length > 60) {
+    world.pendingEffects.splice(0, world.pendingEffects.length - 60);
+  }
+}
+
+function clampWorldPoint(world: WorldState, x: number, y: number): { x: number; y: number } {
+  return {
+    x: Math.max(80, Math.min(world.map.width - 80, x)),
+    y: Math.max(MOUNTAIN_BAND_Y + 40, Math.min(world.map.height - 80, y)),
+  };
+}
+
+/**
+ * Sussurro 1: Inspirar Ideia
+ * Avança a descoberta orgânica ativa (+22%) ou concede +20 XP de maestria se todas já foram concluídas.
+ */
+export function castWhisperInspire(
+  world: WorldState,
+  agentId: string,
+  emitEvent?: DivineEventEmitter
+): DivinePowerResult {
+  const agent = world.agents.find((a) => a.id === agentId && a.alive);
+  if (!agent) {
+    return {
+      ok: false,
+      kind: 'whisper',
+      blockedReason: 'dead_or_missing',
+      message: 'Apenas habitantes vivos podem receber inspiração.',
+    };
+  }
+  if (agent.inDungeonId || agent.captiveInStructureId) {
+    return {
+      ok: false,
+      kind: 'whisper',
+      blockedReason: 'unavailable',
+      message: `${agent.name} está indisponível no momento.`,
+    };
+  }
+
+  const disc = world.discoveries;
+  const rng = getDivineRng(world, 11);
+  let focusLabel = 'ofício';
+
+  if (agent.species === 'goblin') {
+    grantCharacterXp(agent, 16, world, emitEvent);
+    agent.masteryXp = (agent.masteryXp ?? 0) + 18;
+    focusLabel =
+      agent.goblinRole === 'shaman'
+        ? 'xamanismo tribal'
+        : agent.goblinRole === 'warrior' || agent.goblinRole === 'archer'
+          ? 'táticas de saque'
+          : 'astúcia da tribo';
+  } else if (!disc.fire) {
+    disc.fireProgress = Math.min(100, disc.fireProgress + 22);
+    focusLabel = 'Fogo';
+    if (disc.fireProgress >= 100 && emitEvent) {
+      updateOrganicDiscoveries(world, 0.05, emitEvent, rng);
+    }
+  } else if (!disc.tools) {
+    disc.toolsProgress = Math.min(100, disc.toolsProgress + 22);
+    focusLabel = 'Ferramentas';
+    if (disc.toolsProgress >= 100 && emitEvent) {
+      updateOrganicDiscoveries(world, 0.05, emitEvent, rng);
+    }
+  } else if (!disc.shelter) {
+    disc.shelterProgress = Math.min(100, disc.shelterProgress + 22);
+    focusLabel = 'Abrigos';
+    if (disc.shelterProgress >= 100 && emitEvent) {
+      updateOrganicDiscoveries(world, 0.05, emitEvent, rng);
+    }
+  } else if (!disc.agriculture) {
+    disc.agricultureProgress = Math.min(100, disc.agricultureProgress + 22);
+    focusLabel = 'Agricultura';
+    if (disc.agricultureProgress >= 100 && emitEvent) {
+      updateOrganicDiscoveries(world, 0.05, emitEvent, rng);
+    }
+  } else if (agent.lifeStage !== 'child') {
+    if (agent.profession === 'Sobrevivente') {
+      assignOrSwitchProfession(agent, world, 'unlock', emitEvent);
+    }
+    grantMasteryXp(agent, 20, world, emitEvent);
+    grantCharacterXp(agent, 6, world, emitEvent);
+    focusLabel = agent.profession;
+  }
+
+  agent.thought = `Uma centelha súbita clareou os pensamentos sobre ${focusLabel}.`;
+  agent.speech = {
+    text: 'Acabei de ter uma ideia brilhante!',
+    timer: 3.6,
+    priority: 8,
+  };
+  addDiaryEntry(
+    agent,
+    world.time,
+    `Recebeu um súbito lampejo de inspiração voltado a ${focusLabel}.`,
+    'milestone'
+  );
+  notifyProtagonistEvent(
+    world,
+    agent,
+    'milestone',
+    `${agent.name} teve uma súbita inspiração sobre ${focusLabel}.`
+  );
+  pushVisualEffectSafe(world, {
+    kind: 'mastery_glow',
+    x: agent.x,
+    y: agent.y - 26,
+  });
+  world.pendingSounds.push('discovery');
+
+  return {
+    ok: true,
+    kind: 'whisper',
+    message: `${agent.name} recebeu inspiração sobre ${focusLabel}.`,
+  };
+}
+
+/**
+ * Sussurro 2: Alento Divino
+ * Restaura saúde (+35), energia (+25) e alivia fome (-18), com chance discreta de Devoto (respeitando Cético).
+ */
+export function castWhisperComfort(
+  world: WorldState,
+  agentId: string,
+  rng?: () => number,
+  emitEvent?: DivineEventEmitter
+): DivinePowerResult {
+  const agent = world.agents.find((a) => a.id === agentId && a.alive);
+  if (!agent) {
+    return {
+      ok: false,
+      kind: 'whisper',
+      blockedReason: 'dead_or_missing',
+      message: 'Apenas habitantes vivos podem receber alento.',
+    };
+  }
+  if (agent.inDungeonId || agent.captiveInStructureId) {
+    return {
+      ok: false,
+      kind: 'whisper',
+      blockedReason: 'unavailable',
+      message: `${agent.name} está indisponível no momento.`,
+    };
+  }
+
+  const roll = (rng ?? getDivineRng(world, 23))();
+  const prevHealth = agent.needs.health;
+  const prevEnergy = agent.needs.energy;
+
+  const healAmount = Math.max(1, (agent.maxHp * 35) / 100);
+  reviveOrHealAgent(agent, healAmount, {
+    reviveAction: 'wandering',
+    reviveActionLabel: 'Desperto por alento divino',
+  });
+  agent.needs.energy = Math.min(100, agent.needs.energy + 25);
+  agent.needs.hunger = Math.max(0, agent.needs.hunger - 18);
+
+  agent.thought = 'Uma serenidade acolhedora renovou as forças.';
+  agent.speech = {
+    text: 'Sinto um alívio inesperado no peito!',
+    timer: 3.4,
+    priority: 7,
+  };
+
+  pushVisualEffectSafe(world, {
+    kind: 'heal_sparkle',
+    x: agent.x,
+    y: agent.y - 24,
+  });
+  pushSurfaceCombatVfxCue(world, {
+    kind: 'heal_blessing',
+    x: agent.x,
+    y: agent.y,
+    targetX: agent.x,
+    targetY: agent.y,
+    element: 'holy',
+    color: '#FBBF24',
+    targetEntityId: agent.id,
+  });
+  world.pendingSounds.push('heal');
+
+  let becameDevout = false;
+  if (roll < 0.28 && addAcquiredTrait(agent, 'Devoto')) {
+    becameDevout = true;
+    addDiaryEntry(
+      agent,
+      world.time,
+      'Sentiu um alento sagrado no vale e tornou-se profundamente Devoto.',
+      'milestone'
+    );
+    notifyProtagonistEvent(
+      world,
+      agent,
+      'milestone',
+      `${agent.name} despertou o traço Devoto após um alento.`
+    );
+    emitEvent?.(
+      'divine',
+      `${agent.name} sentiu uma graça silenciosa e passou a cultivar devoção.`,
+      { agentId: agent.id, x: agent.x, y: agent.y }
+    );
+  } else if (prevHealth < 70 || prevEnergy < 45) {
+    addDiaryEntry(
+      agent,
+      world.time,
+      'Recuperou o fôlego e a saúde como se guiado por uma brisa gentil.',
+      'milestone'
+    );
+    notifyProtagonistEvent(
+      world,
+      agent,
+      'milestone',
+      `${agent.name} recebeu um alento e recuperou o fôlego.`
+    );
+  }
+
+  return {
+    ok: true,
+    kind: 'whisper',
+    message: becameDevout
+      ? `${agent.name} foi revigorado e tornou-se Devoto.`
+      : `${agent.name} recebeu alento e recuperou vitalidade.`,
+  };
+}
+
+/**
+ * Sussurro 3: Despertar Dom
+ * Concede Afinidade Mágica respeitando teto (2 inatos / 4 visíveis) e bloqueia remoção se já atuar como Curandeiro.
+ */
+export function castWhisperAwakenGift(
+  world: WorldState,
+  agentId: string,
+  emitEvent?: DivineEventEmitter
+): DivinePowerResult {
+  const agent = world.agents.find((a) => a.id === agentId && a.alive);
+  if (!agent) {
+    return {
+      ok: false,
+      kind: 'whisper',
+      blockedReason: 'dead_or_missing',
+      message: 'Apenas habitantes vivos podem despertar o dom.',
+    };
+  }
+  if (agent.inDungeonId || agent.captiveInStructureId) {
+    return {
+      ok: false,
+      kind: 'whisper',
+      blockedReason: 'unavailable',
+      message: `${agent.name} está indisponível no momento.`,
+    };
+  }
+
+  if (hasMagicAffinity(agent)) {
+    if (agent.species === 'goblin' && agent.goblinRole === 'shaman') {
+      return {
+        ok: false,
+        kind: 'whisper',
+        blockedReason: 'healer_locked',
+        message: `${agent.name} já atua como Xamã Goblin — o dom não pode ser removido.`,
+      };
+    }
+    const removal = removeMagicAffinity(agent);
+    if (removal === 'healer_locked') {
+      return {
+        ok: false,
+        kind: 'whisper',
+        blockedReason: 'healer_locked',
+        message: `${agent.name} já atua como Curandeiro — o dom não pode ser removido.`,
+      };
+    }
+
+    agent.thought = 'O brilho sutil adormeceu em silêncio.';
+    addDiaryEntry(
+      agent,
+      world.time,
+      'Sentiu a centelha mística recolher-se em silêncio.',
+      'milestone'
+    );
+    return {
+      ok: true,
+      kind: 'whisper',
+      message: `Afinidade Mágica recolhida de ${agent.name}.`,
+    };
+  }
+
+  grantMagicAffinity(agent);
+  agent.thought = 'Uma centelha antiga despertou em suas mãos...';
+  agent.speech = {
+    text: 'Sinto uma energia sutil pulsar ao meu redor!',
+    timer: 3.8,
+    priority: 8,
+  };
+
+  addDiaryEntry(
+    agent,
+    world.time,
+    'Despertou uma rara Afinidade Mágica após um sussurro silencioso.',
+    'milestone'
+  );
+  notifyProtagonistEvent(
+    world,
+    agent,
+    'milestone',
+    `${agent.name} despertou Afinidade Mágica!`
+  );
+  pushVisualEffectSafe(world, {
+    kind: 'mastery_glow',
+    x: agent.x,
+    y: agent.y - 28,
+  });
+  world.pendingSounds.push('discovery');
+
+  emitEvent?.(
+    'divine',
+    `${agent.name} despertou o dom da Afinidade Mágica sob o olhar do vale.`,
+    { agentId: agent.id, x: agent.x, y: agent.y }
+  );
+
+  if (agent.species === 'goblin' && agent.lifeStage !== 'child') {
+    agent.goblinRole = 'shaman';
+    agent.heldItem = 'staff';
+    agent.stats.ast = Math.min(10, Math.max(agent.stats.ast, 6) + 1);
+    if (agent.equipment) {
+      agent.equipment.hasShield = false;
+    }
+    addDiaryEntry(
+      agent,
+      world.time,
+      `Assumiu o manto de Xamã Goblin da tribo após despertar o dom arcano.`,
+      'profession'
+    );
+  } else if (
+    agent.species === 'human' &&
+    agent.lifeStage !== 'child' &&
+    agent.profession === 'Sobrevivente' &&
+    world.discoveries.fire
+  ) {
+    assignOrSwitchProfession(agent, world, 'unlock', emitEvent);
+  }
+
+  return {
+    ok: true,
+    kind: 'whisper',
+    message:
+      agent.species === 'goblin'
+        ? `${agent.name} despertou Afinidade Mágica e tornou-se Xamã Goblin!`
+        : `Afinidade Mágica despertada em ${agent.name}.`,
+  };
+}
+
+/**
+ * Sussurro 4: Induzir Encontro
+ * Aproxima o habitante do parceiro ou de um companheiro compatível (respeitando areCloseKin e rivais extremos).
+ */
+export function castWhisperInduceMeeting(
+  world: WorldState,
+  agentId: string,
+  emitEvent?: DivineEventEmitter
+): DivinePowerResult {
+  const agent = world.agents.find((a) => a.id === agentId && a.alive);
+  if (!agent) {
+    return {
+      ok: false,
+      kind: 'whisper',
+      blockedReason: 'dead_or_missing',
+      message: 'Apenas habitantes vivos podem participar de encontros.',
+    };
+  }
+  if (agent.inDungeonId || agent.captiveInStructureId) {
+    return {
+      ok: false,
+      kind: 'whisper',
+      blockedReason: 'unavailable',
+      message: `${agent.name} está indisponível no momento.`,
+    };
+  }
+
+  const isExtremeRival = (a: Agent, b: Agent): boolean => {
+    const affAB = a.relationships[b.id]?.affinity ?? 0;
+    const affBA = b.relationships[a.id]?.affinity ?? 0;
+    return affAB <= -35 || affBA <= -35;
+  };
+
+  let companion: Agent | undefined;
+
+  if (agent.partnerId) {
+    const partner = world.agents.find(
+      (p) => p.id === agent.partnerId && p.alive && p.species === agent.species
+    );
+    if (partner && !isExtremeRival(agent, partner)) {
+      companion = partner;
+    }
+  }
+
+  if (!companion) {
+    const candidates = world.agents.filter((other) => {
+      if (other.id === agent.id || !other.alive) return false;
+      if (other.inDungeonId || other.captiveInStructureId) return false;
+      if (other.species !== agent.species) return false;
+      if (agent.species === 'goblin' && other.goblinCampId !== agent.goblinCampId) return false;
+      if (isExtremeRival(agent, other)) return false;
+      return true;
+    });
+
+    candidates.sort((a, b) => {
+      const score = (cand: Agent): number => {
+        let s = 0;
+        if (!cand.isInsideHouse) s += 30;
+        if (agent.lifeStage !== 'child' && cand.lifeStage !== 'child') s += 25;
+        if (agent.lifeStage === 'child' && cand.lifeStage === 'child') s += 25;
+        if (!areCloseKin(agent, cand)) s += 18;
+        if (!agent.partnerId && !cand.partnerId) {
+          s += 12;
+          if (agent.lifeStage !== 'child' && cand.lifeStage !== 'child' && agent.gender !== cand.gender) {
+            s += 35;
+          }
+        }
+        const aff = agent.relationships[cand.id]?.affinity ?? 0;
+        s += aff * 0.4;
+        s -= Math.hypot(cand.x - agent.x, cand.y - agent.y) * 0.04;
+        return s;
+      };
+      return score(b) - score(a);
+    });
+
+    companion = candidates[0];
+  }
+
+  if (!companion) {
+    return {
+      ok: false,
+      kind: 'whisper',
+      blockedReason: 'no_compatible_peer',
+      message: 'Nenhum companheiro compatível disponível para encontro agora.',
+    };
+  }
+
+  const stepOutOfHouse = (ag: Agent) => {
+    if (!ag.isInsideHouse) return;
+    ag.isInsideHouse = false;
+    const home = ag.homeId ? world.structures.find((s) => s.id === ag.homeId) : undefined;
+    if (home) {
+      const door = getHouseDoorPosition(home);
+      ag.x = door.x;
+      ag.y = door.y + 8;
+    }
+  };
+  stepOutOfHouse(agent);
+  stepOutOfHouse(companion);
+
+  const goblinCamp =
+    agent.species === 'goblin'
+      ? world.goblinCamps?.find((c) => c.id === agent.goblinCampId && c.state === 'active')
+      : undefined;
+  const campfire =
+    agent.species === 'human'
+      ? world.structures.find((s) => s.kind === 'campfire' && s.villageId === agent.villageId) ??
+        world.structures.find((s) => s.kind === 'campfire')
+      : undefined;
+  let meetX = goblinCamp
+    ? goblinCamp.centerX + 36
+    : campfire
+      ? campfire.x + 42
+      : (agent.x + companion.x) * 0.5;
+  let meetY = goblinCamp
+    ? goblinCamp.centerY + 18
+    : campfire
+      ? campfire.y + 16
+      : (agent.y + companion.y) * 0.5;
+  const clamped = clampWorldPoint(world, meetX, meetY);
+  meetX = clamped.x;
+  meetY = clamped.y;
+  if (isPointInWater(meetX, meetY, world.map, 16)) {
+    const village = world.villages[0];
+    meetX = village ? village.centerX + 36 : agent.x;
+    meetY = village ? village.centerY + 14 : agent.y;
+  }
+
+  agent.action = 'socializing';
+  agent.actionLabel = `Encontro com ${companion.name}`;
+  agent.heldItem = 'none';
+  agent.targetId = companion.id;
+  agent.targetPos = { x: meetX - 14, y: meetY };
+  agent.actionTimer = 6.5;
+  agent.thoughtCooldown = 6.5;
+
+  companion.action = 'socializing';
+  companion.actionLabel = `Conversando com ${agent.name}`;
+  companion.heldItem = 'none';
+  companion.targetId = agent.id;
+  companion.targetPos = { x: meetX + 14, y: meetY };
+  companion.actionTimer = 6.5;
+  companion.thoughtCooldown = 6.5;
+
+  const prevRelation = agent.relationships[companion.id]?.relation ?? 'stranger';
+  adjustAffinity(agent, companion, 14, world, 'divine');
+  const updatedAff = agent.relationships[companion.id]?.affinity ?? 0;
+
+  agent.thought = `Sentiu vontade de conversar com ${companion.name}.`;
+  agent.speech = {
+    text: `${companion.name}, vamos conversar um pouco!`,
+    timer: 3.4,
+    priority: 7,
+  };
+  companion.speech = {
+    text: `Claro, ${agent.name}!`,
+    timer: 3.0,
+    priority: 6,
+  };
+
+  const showHearts =
+    !areCloseKin(agent, companion) &&
+    (agent.partnerId === companion.id || updatedAff >= FRIEND_AFFINITY_THRESHOLD);
+
+  pushVisualEffectSafe(world, {
+    kind: showHearts ? 'love_heart' : 'heal_sparkle',
+    x: (agent.x + companion.x) * 0.5,
+    y: (agent.y + companion.y) * 0.5 - 24,
+  });
+
+  if (prevRelation === 'stranger' && updatedAff >= FRIEND_AFFINITY_THRESHOLD) {
+    emitEvent?.(
+      'divine',
+      `${agent.name} e ${companion.name} aproximaram-se em um encontro sereno.`,
+      { agentId: agent.id, x: meetX, y: meetY }
+    );
+  }
+
+  return {
+    ok: true,
+    kind: 'whisper',
+    message: `${agent.name} foi guiado ao encontro de ${companion.name}.`,
+  };
+}
+
+/**
+ * Poder de Mapa 1: Dádiva da Terra
+ * Floresce arbustos, árvores frutíferas, mudas e hortas no raio sem criar obstáculos sobre construções.
+ */
+export function castMapEarthBounty(
+  world: WorldState,
+  wx: number,
+  wy: number,
+  emitEvent?: DivineEventEmitter
+): DivinePowerResult {
+  const pos = clampWorldPoint(world, wx, wy);
+  const radius = 210;
+  let renewedCount = 0;
+
+  for (const r of world.resources) {
+    const dist = Math.hypot(r.x - pos.x, r.y - pos.y);
+    if (dist > radius) continue;
+
+    if (r.kind === 'berry_bush' || r.kind === 'fruit_tree') {
+      if (r.amount < r.maxAmount) {
+        r.amount = r.maxAmount;
+        r.regenTimer = 0;
+        r.shakeTimer = 0.25;
+        renewedCount++;
+        if (renewedCount <= 6) {
+          pushVisualEffectSafe(world, { kind: 'forage_leaves', x: r.x, y: r.y - 12 });
+        }
+      }
+    } else if (r.kind === 'tree' && r.treeStage === 'sapling') {
+      r.growthProgress = Math.min(1, r.growthProgress + 0.4);
+      if (r.growthProgress >= 1) {
+        r.treeStage = 'adult';
+        r.amount = r.maxAmount;
+      }
+      renewedCount++;
+    }
+  }
+
+  for (const plot of world.farmPlots) {
+    const dist = Math.hypot(plot.x - pos.x, plot.y - pos.y);
+    if (dist > radius) continue;
+    plot.tended = 100;
+    if (plot.stage === 'empty') {
+      plot.stage = 'planted';
+      plot.growth = 30;
+    } else {
+      plot.growth = Math.min(100, plot.growth + 40);
+      if (plot.growth >= 100) plot.stage = 'ripe';
+      else if (plot.growth >= 45) plot.stage = 'growing';
+    }
+    renewedCount++;
+    pushVisualEffectSafe(world, { kind: 'forage_leaves', x: plot.x, y: plot.y - 8 });
+  }
+
+  let nearestVillage = world.villages[0];
+  let nearestDist = Infinity;
+  for (let i = 0; i < world.villages.length; i++) {
+    const v = world.villages[i];
+    const d = Math.hypot(v.centerX - pos.x, v.centerY - pos.y);
+    if (d < nearestDist) {
+      nearestDist = d;
+      nearestVillage = v;
+    }
+  }
+  let stocked = false;
+  if (nearestVillage) {
+    if (nearestDist <= 260 || renewedCount === 0) {
+      nearestVillage.food += 6;
+      nearestVillage.wood += 4;
+      stocked = true;
+    }
+  }
+
+  recordMiracleMemory(world, 'earth_bounty', pos.x, pos.y, true);
+  pushVisualEffectSafe(world, { kind: 'divine_blessing', x: pos.x, y: pos.y });
+  world.pendingSounds.push('forage');
+  world.pendingSounds.push('heal');
+
+  emitEvent?.(
+    'divine',
+    stocked
+      ? 'Dádiva da Terra renovou frutos e reforçou as provisões da aldeia.'
+      : `Dádiva da Terra fez brotar ${renewedCount} fontes naturais no vale.`,
+    { x: pos.x, y: pos.y }
+  );
+
+  return {
+    ok: true,
+    kind: 'map',
+    message: stocked
+      ? 'Dádiva da Terra renovou a região e reforçou +6 comida / +4 madeira.'
+      : `Dádiva da Terra renovou ${renewedCount} recursos na área.`,
+  };
+}
+
+/**
+ * Poder de Mapa 2: Chuva Fértil
+ * Clima temporário de ~45s que hidrata hortas e acelera floração sem alterar o calendário anual.
+ */
+export function castMapFertileRain(
+  world: WorldState,
+  wx: number,
+  wy: number,
+  emitEvent?: DivineEventEmitter
+): DivinePowerResult {
+  const pos = clampWorldPoint(world, wx, wy);
+
+  if (world.naturalWeather?.kind === 'heatwave_drought') {
+    world.naturalWeather = null;
+    emitEvent?.(
+      'divine',
+      'A Chuva Fértil abençoada extinguiu a terrível onda de seca no vale!',
+      pos
+    );
+  }
+
+  world.divineWeather = {
+    kind: 'fertile_rain',
+    remainingSeconds: FERTILE_RAIN_DURATION_SECONDS,
+    durationSeconds: FERTILE_RAIN_DURATION_SECONDS,
+    epicenter: pos,
+  };
+
+  for (const plot of world.farmPlots) {
+    plot.tended = Math.min(100, plot.tended + 30);
+  }
+
+  recordMiracleMemory(world, 'fertile_rain', pos.x, pos.y, true);
+  pushVisualEffectSafe(world, { kind: 'divine_blessing', x: pos.x, y: pos.y });
+  pushVisualEffectSafe(world, { kind: 'water_ripple', x: pos.x, y: pos.y });
+  world.pendingSounds.push('splash');
+
+  emitEvent?.(
+    'divine',
+    `Uma Chuva Fértil desceu sobre ${world.valleyName}, nutrindo hortas e pomares.`,
+    { x: pos.x, y: pos.y }
+  );
+
+  return {
+    ok: true,
+    kind: 'map',
+    message: `Chuva Fértil iniciada por ${FERTILE_RAIN_DURATION_SECONDS}s.`,
+  };
+}
+
+/**
+ * Poder de Mapa 3: Tempestade Controlada
+ * Ameaça localizada segura: afugenta animais e aplica choque com piso health >= 25,
+ * poupando crianças, moradores abrigados em casa e estruturas construídas.
+ */
+export function castMapControlledStorm(
+  world: WorldState,
+  wx: number,
+  wy: number,
+  rng?: () => number,
+  emitEvent?: DivineEventEmitter
+): DivinePowerResult {
+  const pos = clampWorldPoint(world, wx, wy);
+  const rand = rng ?? getDivineRng(world, 47);
+  const radius = 195;
+
+  world.divineWeather = {
+    kind: 'controlled_storm',
+    remainingSeconds: CONTROLLED_STORM_DURATION_SECONDS,
+    durationSeconds: CONTROLLED_STORM_DURATION_SECONDS,
+    epicenter: pos,
+  };
+
+  let scaredAnimals = 0;
+  for (const animal of world.animals) {
+    if (animal.state === 'dead') continue;
+    const dx = animal.x - pos.x;
+    const dy = animal.y - pos.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > radius) continue;
+
+    const nx = dist > 1 ? dx / dist : 1;
+    const ny = dist > 1 ? dy / dist : 0;
+    animal.state = 'fleeing';
+    animal.stateTimer = 4.5;
+    animal.targetPos = clampWorldPoint(world, animal.x + nx * 160, animal.y + ny * 160);
+    scaredAnimals++;
+  }
+
+  let affectedAdults = 0;
+  for (const agent of world.agents) {
+    if (
+      !agent.alive ||
+      agent.isInsideHouse ||
+      agent.inDungeonId ||
+      agent.captiveInStructureId ||
+      agent.lifeStage === 'child'
+    ) {
+      continue;
+    }
+    const dist = Math.hypot(agent.x - pos.x, agent.y - pos.y);
+    if (dist > radius) continue;
+
+    affectedAdults++;
+    agent.needs.energy = Math.max(8, agent.needs.energy - 16);
+    if (agent.needs.health > STORM_SAFE_HEALTH_FLOOR) {
+      agent.needs.health = Math.max(
+        STORM_SAFE_HEALTH_FLOOR,
+        agent.needs.health - 14
+      );
+      syncAgentHpFromHealthPct(agent);
+    }
+
+    agent.thought = 'Assustou-se com o clarão repentino da tempestade.';
+    agent.speech = {
+      text: 'Que trovão repentino!',
+      timer: 3.4,
+      priority: 8,
+    };
+
+    if (rand() < 0.18 && addAcquiredTrait(agent, 'Traumatizado')) {
+      addDiaryEntry(
+        agent,
+        world.time,
+        'Sobreviveu a uma tempestade súbita e carrega o susto na memória.',
+        'milestone'
+      );
+    }
+
+    checkProtagonistDanger(world, agent);
+  }
+
+  recordMiracleMemory(world, 'controlled_storm', pos.x, pos.y, false);
+  pushVisualEffectSafe(world, { kind: 'storm_bolt', x: pos.x, y: pos.y });
+  world.pendingSounds.push('storm');
+
+  emitEvent?.(
+    'divine',
+    affectedAdults > 0
+      ? `Uma Tempestade Controlada atingiu o vale, assustando ${affectedAdults} habitante(s) ao ar livre.`
+      : 'Uma Tempestade Controlada ecoou pelo vale e dispersou a fauna local.',
+    { x: pos.x, y: pos.y }
+  );
+
+  return {
+    ok: true,
+    kind: 'map',
+    message: `Tempestade Controlada lançada (${affectedAdults} adultos e ${scaredAnimals} animais alcançados).`,
+  };
+}
+
+/**
+ * Invocação Divina de Criaturas e Chefes (v0.19.6b).
+ * Posiciona a criatura no vale respeitando piso de terreno seco e limites do mapa.
+ * Para Lich e Chefes, configura alarme e Ameaça de Chefe (activeBossThreat).
+ */
+export function summonDivineCreature(
+  world: WorldState,
+  species: SummonCreatureId,
+  wx: number,
+  wy: number,
+  isFreeMode?: boolean,
+  rng?: () => number,
+  emitEvent?: DivineEventEmitter
+): DivinePowerResult {
+  const effectiveFreeMode = isFreeMode ?? Boolean(world.freeFaithMode);
+  const cost = effectiveFreeMode ? 0 : CREATURE_SUMMON_COSTS[species];
+  const currentFaith = world.divineFaith ?? 100;
+
+  if (currentFaith < cost) {
+    return {
+      ok: false,
+      kind: 'map',
+      blockedReason: 'insufficient_faith',
+      message: `Fé insuficiente (${currentFaith}/${cost} Fé necessária).`,
+    };
+  }
+
+  const rand = rng ?? getDivineRng(world, 73);
+  let pos = clampWorldPoint(world, wx, wy);
+
+  // Evita spawn dentro de lagos profundos ou rio
+  if (isPointInWater(pos.x, pos.y, world.map, 16)) {
+    const angles = [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5, Math.PI * 0.25, Math.PI * 0.75];
+    for (const a of angles) {
+      const candX = pos.x + Math.cos(a) * 64;
+      const candY = pos.y + Math.sin(a) * 64;
+      if (!isPointInWater(candX, candY, world.map, 14)) {
+        pos = clampWorldPoint(world, candX, candY);
+        break;
+      }
+    }
+  }
+
+  const currentDay = world.time.totalDays;
+
+  if (species === 'boar') {
+    world.animals = world.animals ?? [];
+    const boar: Animal = {
+      id: `boar_summon_${world.nextId++}`,
+      species: 'boar',
+      x: pos.x,
+      y: pos.y,
+      vx: 0,
+      vy: 0,
+      facing: rand() > 0.5 ? 1 : -1,
+      walkPhase: rand() * Math.PI * 2,
+      state: 'grazing',
+      stateTimer: 0.15,
+      targetPos: null,
+      health: 48,
+      maxHealth: 48,
+      armorClass: 11,
+      combatCooldown: 0,
+      aggroTargetId: null,
+      chargeTimer: 0,
+      hasAntlers: false,
+      scale: 1.0,
+      coatColor: '#5D4432',
+      fadeTimer: 0,
+    };
+    world.animals.push(boar);
+    recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, true);
+    pushVisualEffectSafe(world, { kind: 'mastery_glow', x: pos.x, y: pos.y - 14 });
+    world.pendingSounds.push('discovery');
+
+    if (!effectiveFreeMode) {
+      world.divineFaith = Math.max(0, currentFaith - cost);
+    }
+
+    emitEvent?.(
+      'hunt',
+      `O Deus Observador materializou um Javali Silvestre nas florestas do vale!`,
+      { x: pos.x, y: pos.y }
+    );
+
+    return {
+      ok: true,
+      kind: 'map',
+      message: `Javali Silvestre invocado com sucesso (-${cost} Fé).`,
+    };
+  }
+
+  if (species === 'lich') {
+    const lich = createMonsterEntity(`boss_lich_${world.nextId++}`, 'lich', pos.x, pos.y, null, rand);
+    lich.isBoss = true;
+    lich.dangerTier = 4;
+    lich.isDivineSummon = true;
+    lich.canEnterCentralChunk = true;
+    lich.leashRadius = Math.max(lich.leashRadius, 1400);
+    lich.state = 'patrolling';
+    lich.stateTimer = 0;
+    world.monsters = world.monsters ?? [];
+    world.monsters.push(lich);
+
+    // Lacaios iniciais zumbi e esqueleto vinculados em terra seca
+    const safeMinionPos = (ox: number, oy: number) => {
+      const cand = clampWorldPoint(world, pos.x + ox, pos.y + oy);
+      return isPointInWater(cand.x, cand.y, world.map, 14) ? { x: pos.x, y: pos.y } : cand;
+    };
+    const zPos = safeMinionPos(-35, 20);
+    const z = createMonsterEntity(`min_z_${world.nextId++}`, 'zombie', zPos.x, zPos.y, null, rand);
+    z.summonedById = lich.id;
+    z.isDivineSummon = true;
+    z.canEnterCentralChunk = true;
+    z.leashRadius = Math.max(z.leashRadius, 1100);
+    z.state = 'patrolling';
+    z.stateTimer = 0;
+    const sPos = safeMinionPos(35, 20);
+    const s = createMonsterEntity(`min_s_${world.nextId++}`, 'skeleton', sPos.x, sPos.y, null, rand);
+    s.summonedById = lich.id;
+    s.isDivineSummon = true;
+    s.canEnterCentralChunk = true;
+    s.leashRadius = Math.max(s.leashRadius, 1100);
+    s.state = 'patrolling';
+    s.stateTimer = 0;
+    world.monsters.push(z, s);
+
+    const hasLivingBossThreat = Boolean(
+      world.activeBossThreat &&
+        world.activeBossThreat.state !== 'defeated' &&
+        world.monsters.some((m) => m.id === world.activeBossThreat?.bossId && m.state !== 'dead' && m.hp > 0)
+    );
+    if (!hasLivingBossThreat) {
+      world.activeBossThreat = {
+        bossId: lich.id,
+        species: 'lich',
+        chunkX: Math.floor(pos.x / CHUNK_WIDTH),
+        chunkY: Math.floor(pos.y / CHUNK_HEIGHT),
+        riftX: pos.x,
+        riftY: pos.y,
+        spawnedDay: currentDay,
+        minionIds: [z.id, s.id],
+        state: 'rift',
+        lastWaveDay: currentDay,
+      };
+    }
+    world.lastLichDay = currentDay;
+
+    recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, false);
+    pushVisualEffectSafe(world, { kind: 'storm_bolt', x: pos.x, y: pos.y, color: '#A855F7' });
+    world.pendingSounds.push('storm');
+
+    if (!effectiveFreeMode) {
+      world.divineFaith = Math.max(0, currentFaith - cost);
+    }
+
+    emitEvent?.(
+      'monster',
+      `O Deus Observador abriu uma Fenda Necromântica e invocou o Chefe Especial Lich dos Sepulcros!`,
+      { x: pos.x, y: pos.y, monsterId: lich.id }
+    );
+
+    return {
+      ok: true,
+      kind: 'map',
+      message: `Chefe Especial Lich invocado com sua hoste de mortos-vivos! (-${cost} Fé).`,
+    };
+  }
+
+  // Demais monstros: wolf, skeleton, zombie, troll, golem, dragon
+  const monster = createMonsterEntity(`mon_summon_${world.nextId++}`, species, pos.x, pos.y, null, rand);
+  monster.isDivineSummon = true;
+  monster.canEnterCentralChunk = true;
+  monster.leashRadius = Math.max(monster.leashRadius, monster.isBoss ? 1400 : 1100);
+  monster.state = 'patrolling';
+  monster.stateTimer = 0;
+  world.monsters = world.monsters ?? [];
+  world.monsters.push(monster);
+
+  // Se for Chefe Tier 4 (Golem ou Dragão) e não houver ameaça ativa de chefe, registra como ameaça
+  if (
+    monster.isBoss &&
+    monster.dangerTier >= 4 &&
+    (!world.activeBossThreat || world.activeBossThreat.state === 'defeated')
+  ) {
+    world.activeBossThreat = {
+      bossId: monster.id,
+      species,
+      chunkX: Math.floor(pos.x / CHUNK_WIDTH),
+      chunkY: Math.floor(pos.y / CHUNK_HEIGHT),
+      riftX: pos.x,
+      riftY: pos.y,
+      spawnedDay: currentDay,
+      minionIds: [],
+      state: 'rift',
+      lastWaveDay: currentDay,
+    };
+  }
+
+  recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, false);
+  pushVisualEffectSafe(world, {
+    kind: monster.isBoss ? 'storm_bolt' : 'mastery_glow',
+    x: pos.x,
+    y: pos.y - 20,
+    color: monster.isBoss ? '#EF4444' : undefined,
+  });
+
+  if (monster.isBoss) {
+    world.pendingSounds.push('storm');
+  } else {
+    world.pendingSounds.push('discovery');
+  }
+
+  if (!effectiveFreeMode) {
+    world.divineFaith = Math.max(0, currentFaith - cost);
+  }
+
+  const specLabel = monster.name;
+  emitEvent?.(
+    'monster',
+    monster.isBoss
+      ? `O Deus Observador invocou o poderoso Chefe ${specLabel} nas terras do vale!`
+      : `O Deus Observador manifestou um ${specLabel} nos ermos do vale.`,
+    { x: pos.x, y: pos.y, monsterId: monster.id }
+  );
+
+  return {
+    ok: true,
+    kind: 'map',
+    message: `${specLabel} invocado com sucesso (-${cost} Fé).`,
+  };
+}
+
+/**
+ * Invocação Divina de Clima Extremo & Catástrofes (v0.19.6b).
+ */
+export function summonDivineWeather(
+  world: WorldState,
+  kind: SummonWeatherId,
+  isFreeMode?: boolean,
+  emitEvent?: DivineEventEmitter
+): DivinePowerResult {
+  const effectiveFreeMode = isFreeMode ?? Boolean(world.freeFaithMode);
+  const cost = effectiveFreeMode ? 0 : WEATHER_SUMMON_COSTS[kind];
+  const currentFaith = world.divineFaith ?? 100;
+
+  if (currentFaith < cost) {
+    return {
+      ok: false,
+      kind: 'map',
+      blockedReason: 'insufficient_faith',
+      message: `Fé insuficiente (${currentFaith}/${cost} Fé necessária).`,
+    };
+  }
+
+  const durationSeconds = NATURAL_WEATHER_DURATIONS[kind] ?? 45;
+  const currentDay = world.time.totalDays;
+
+  if (
+    (kind === 'heatwave_drought' && world.divineWeather?.kind === 'fertile_rain') ||
+    ((kind === 'severe_storm' || kind === 'passing_hurricane') &&
+      world.divineWeather?.kind === 'controlled_storm')
+  ) {
+    world.divineWeather = null;
+  }
+
+  world.naturalWeather = {
+    kind,
+    remainingSeconds: durationSeconds,
+    durationSeconds,
+    intensity: 1.0,
+    startedDay: currentDay,
+  };
+  world.lastNaturalWeatherDay = currentDay;
+
+  const village = world.villages[0];
+  const target = village ? { x: village.centerX, y: village.centerY } : undefined;
+
+  if (kind === 'severe_storm' || kind === 'passing_hurricane') {
+    world.pendingSounds.push('storm');
+    if (village) {
+      pushVisualEffectSafe(world, {
+        kind: 'storm_bolt',
+        x: village.centerX + 40,
+        y: village.centerY - 20,
+      });
+    }
+  }
+
+  if (!effectiveFreeMode) {
+    world.divineFaith = Math.max(0, currentFaith - cost);
+  }
+
+  let label = 'Tempestade Severa';
+  let eventMsg = 'O Deus Observador fez descer uma violenta Tempestade Severa sobre o vale!';
+  if (kind === 'passing_hurricane') {
+    label = 'Furacão Passageiro';
+    eventMsg = 'O Deus Observador desencadeou ventos uivantes de um Furacão Passageiro sobre o vale!';
+  } else if (kind === 'heatwave_drought') {
+    label = 'Onda de Calor e Seca';
+    eventMsg = 'O Deus Observador fez pairar um calor tórrido e seca extrema sobre o vale!';
+  }
+
+  const weatherX = target?.x ?? world.map.width * 0.5;
+  const weatherY = target?.y ?? world.map.height * 0.5;
+  recordMiracleMemory(world, 'divine_weather', weatherX, weatherY, false);
+
+  emitEvent?.('weather', eventMsg, target);
+
+  return {
+    ok: true,
+    kind: 'map',
+    message: `${label} desencadeado sobre o vale (${durationSeconds}s, -${cost} Fé).`,
+  };
+}
+
+export {
+  castDungeonDivinePower,
+  DUNGEON_DIVINE_POWER_CATALOG,
+  getDungeonPowerCooldownRemainingMs,
+  type DungeonDivinePowerId,
+  type DungeonDivinePowerResult,
+  type DungeonDivinePowerSpec,
+} from './dungeons';
+
+

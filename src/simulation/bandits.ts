@@ -1,0 +1,1343 @@
+import {
+  getCenterChunk,
+  getMapGridDims,
+  type Agent,
+  type BanditCamp,
+  type BanditRole,
+  type Structure,
+  type WorldState,
+} from '../types/world';
+import {
+  CHUNK_HEIGHT,
+  CHUNK_WIDTH,
+  MOUNTAIN_BAND_Y,
+  createRng,
+  getChunkBiomeAt,
+  isBridgeActive,
+  isPointInCentralChunk,
+  isPointInWater,
+  isPointNearTradeRoad,
+  moveEntityTowardWithBridge,
+} from './mapGenerator';
+import { clearNaturalObstaclesInFootprint, overlapsBuiltObjects } from './placement';
+import { createDefaultBag } from './inventory';
+import {
+  computeAgentMaxHp,
+  getStatModifier,
+  syncAgentHealthPct,
+} from './combat';
+import { resolveAgentVsAgentAttack } from './goblins';
+import { updateVillageProfessions } from './professions';
+import { getAgentVillage } from './villages';
+import { spawnLootPouch } from './monsters';
+import { revealRandomFogSector } from './fogOfWar';
+import { getWorldRules } from './worldRules';
+
+export const BANDIT_MIN_DAY = 14;
+export const BANDIT_MIN_HUMAN_POP = 8;
+export const MAX_BANDIT_CAMPS = 2;
+export const BANDIT_RESPAWN_MIN_DAYS = 20;
+export const BANDIT_RESPAWN_MAX_DAYS = 30;
+export const BANDIT_TORN_MAP_DROP_CHANCE = 0.15;
+export const BANDIT_CAMP_MIN_VILLAGE_DIST = 900;
+export const BANDIT_MAX_PER_CAMP = 5;
+export const BANDIT_INITIAL_MIN = 3;
+export const BANDIT_INITIAL_MAX = 4;
+export const BANDIT_EXTORT_RADIUS = 120;
+export const BANDIT_AGGRO_RADIUS = 210;
+export const BANDIT_ATTACK_RANGE = 40;
+export const BANDIT_ARCHER_RANGE = 165;
+export const BANDIT_EXTORT_TOLL_BASE = 8;
+export const BANDIT_EXTORT_WINDOW_SEC = 4.0;
+export const BANDIT_STALEMATE_RETREAT_SEC = 10.0;
+
+interface BanditExtortSession {
+  targetId: string;
+  expiresAtSec: number;
+  startHp: number;
+  demandedToll: number;
+}
+
+interface BanditCombatStalemate {
+  targetId: string;
+  lastSelfHp: number;
+  lastTargetHp: number;
+  lastChangeSec: number;
+}
+
+const extortSessionByBandit = new WeakMap<Agent, BanditExtortSession>();
+const stalemateByBandit = new WeakMap<Agent, BanditCombatStalemate>();
+
+export function isBanditHostile(agent: Pick<Agent, 'species' | 'banditState'>): boolean {
+  return agent.species === 'bandit' && agent.banditState === 'fighting';
+}
+
+export function isBanditExtorting(agent: Pick<Agent, 'species' | 'banditState'>): boolean {
+  return agent.species === 'bandit' && agent.banditState === 'extorting';
+}
+
+export function clearBanditTransientState(bandit: Agent): void {
+  extortSessionByBandit.delete(bandit);
+  stalemateByBandit.delete(bandit);
+}
+
+const BANDIT_CAMP_NAMES = [
+  'Acampamento da Estrada Negra',
+  'Covil dos Espinhos',
+  'Refúgio da Cinza',
+  'Tenda do Salteador',
+];
+
+const BANDIT_NAMES = [
+  'Rask', 'Vexa', 'Dorn', 'Kael', 'Marek', 'Sera', 'Torn', 'Bram',
+  'Nira', 'Garr', 'Hald', 'Zed', 'Vane', 'Corv', 'Rhen', 'Joss',
+];
+
+const PERIPHERAL_CHUNKS: [number, number][] = [
+  [0, 0], [1, 0], [2, 0],
+  [0, 1],         [2, 1],
+  [0, 2], [1, 2], [2, 2],
+];
+
+export function getBanditRoleLabel(role?: BanditRole): string {
+  if (role === 'leader') return 'Capitão Bandido';
+  if (role === 'archer') return 'Salteador Arqueiro';
+  return 'Salteador';
+}
+
+export function getActiveBanditCamps(world: WorldState): BanditCamp[] {
+  return (world.banditCamps ?? []).filter((c) => c.state === 'active');
+}
+
+export function getBanditsOfCamp(world: WorldState, campId: string, aliveOnly = true): Agent[] {
+  return world.agents.filter(
+    (a) =>
+      a.species === 'bandit' &&
+      a.banditCampId === campId &&
+      (!aliveOnly || a.alive)
+  );
+}
+
+function getNearestVillageDist(world: WorldState, x: number, y: number): number {
+  let minDist = Infinity;
+  for (const v of world.villages) {
+    const d = Math.hypot(x - v.centerX, y - v.centerY);
+    if (d < minDist) minDist = d;
+  }
+  return minDist;
+}
+
+export function findDryBanditCampSite(
+  world: WorldState,
+  rng: () => number
+): { x: number; y: number; col: number; row: number; biomeTheme: BanditCamp['biomeTheme'] } | null {
+  const { cols, rows } = getMapGridDims(world.map);
+  const centerChunk = getCenterChunk(world.map);
+  const peripheralChunks: [number, number][] =
+    cols === 3 && rows === 3
+      ? PERIPHERAL_CHUNKS
+      : (() => {
+          const list: [number, number][] = [];
+          for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+              if (c === centerChunk.col && r === centerChunk.row) continue;
+              list.push([c, r]);
+            }
+          }
+          return list;
+        })();
+
+  const startOffset = Math.floor(rng() * peripheralChunks.length);
+  const rotated = [
+    ...peripheralChunks.slice(startOffset),
+    ...peripheralChunks.slice(0, startOffset),
+  ];
+
+  const isSiteValid = (x: number, y: number, strictDist: boolean): boolean => {
+    if (x < 220 || x > world.map.width - 220) return false;
+    if (y < MOUNTAIN_BAND_Y + 160 || y > world.map.height - 220) return false;
+    if (isPointInCentralChunk(x, y, 120, world.map)) return false;
+    const minDist = strictDist ? BANDIT_CAMP_MIN_VILLAGE_DIST : 740;
+    if (getNearestVillageDist(world, x, y) < minDist) return false;
+    if (isPointInWater(x, y, world.map, 95)) return false;
+    if (isPointNearTradeRoad(x, y, world.map.tradeRoad, 200)) return false;
+    if (
+      isBridgeActive(world.map.bridge) &&
+      Math.hypot(x - world.map.bridge.x, y - world.map.bridge.y) < 220
+    ) {
+      return false;
+    }
+    if ((world.dungeons ?? []).some((d) => Math.hypot(d.x - x, d.y - y) < 300)) return false;
+    if (
+      (world.goblinCamps ?? []).some(
+        (c) => c.state === 'active' && Math.hypot(c.centerX - x, c.centerY - y) < 520
+      )
+    ) {
+      return false;
+    }
+    if (
+      (world.banditCamps ?? []).some(
+        (c) => c.state === 'active' && Math.hypot(c.centerX - x, c.centerY - y) < 620
+      )
+    ) {
+      return false;
+    }
+    if (overlapsBuiltObjects(x, y, 'bandit_tent', world.structures, world.farmPlots)) {
+      return false;
+    }
+    return true;
+  };
+
+  for (const strictDist of [true, false]) {
+    for (const [col, row] of rotated) {
+      const cLeft = col * CHUNK_WIDTH;
+      const cTop = row * CHUNK_HEIGHT;
+      const minX = Math.max(220, cLeft + 240);
+      const maxX = Math.min(world.map.width - 220, cLeft + CHUNK_WIDTH - 240);
+      const minY = Math.max(MOUNTAIN_BAND_Y + 160, cTop + 220);
+      const maxY = Math.min(world.map.height - 220, cTop + CHUNK_HEIGHT - 220);
+      if (maxX <= minX || maxY <= minY) continue;
+
+      for (let attempt = 0; attempt < 36; attempt++) {
+        const x = Math.round(minX + rng() * (maxX - minX));
+        const y = Math.round(minY + rng() * (maxY - minY));
+        if (!isSiteValid(x, y, strictDist)) continue;
+        const biomeTheme = getChunkBiomeAt(x, y, world.map)?.theme ?? 'whispering_woods';
+        return { x, y, col, row, biomeTheme };
+      }
+    }
+  }
+
+  return null;
+}
+
+export function createBanditAgent(
+  world: WorldState,
+  camp: BanditCamp,
+  role: BanditRole,
+  x: number,
+  y: number,
+  homeId: string | null,
+  rng: () => number
+): Agent {
+  const id = `ban_${world.nextId++}`;
+  const baseName = BANDIT_NAMES[Math.floor(rng() * BANDIT_NAMES.length)];
+  const name = role === 'leader' ? `${baseName} o Caolho` : baseName;
+  const roll = (min: number, max: number) => min + Math.floor(rng() * (max - min + 1));
+  const isLeader = role === 'leader';
+  const isArcher = role === 'archer';
+
+  const weaponKind = isArcher ? 'bow' : isLeader ? 'sword' : rng() < 0.5 ? 'dagger' : 'mace';
+  const draft: Agent = {
+    id,
+    name,
+    gender: rng() > 0.25 ? 'male' : 'female',
+    species: 'bandit',
+    banditCampId: camp.id,
+    banditRole: role,
+    banditState: 'patrolling',
+    isProtagonist: false,
+    traits: [isLeader ? 'Ambicioso' : 'Cauteloso'],
+    personality: isLeader ? 'Corajoso' : 'Ambicioso',
+    innateTraits: isLeader ? ['Vigoroso'] : [],
+    acquiredTraits: [],
+    profession: 'Caçador',
+    mastery: isLeader ? 'Experiente' : 'Aprendiz',
+    masteryXp: 0,
+    careerHistory: [],
+    tasksCompleted: 0,
+    villageId: camp.id,
+    homeId,
+    isInsideHouse: false,
+    age: 20 + Math.floor(rng() * 18),
+    maxAge: 62 + Math.floor(rng() * 12),
+    lifeStage: 'adult',
+    alive: true,
+    x: Math.round(x),
+    y: Math.round(y),
+    vx: 0,
+    vy: 0,
+    facing: rng() > 0.5 ? 1 : -1,
+    walkPhase: rng() * Math.PI * 2,
+    action: 'wandering',
+    actionLabel: isLeader ? 'Comandando o bando' : 'Vigiando a estrada',
+    actionTimer: 0,
+    actionProgress: 0,
+    targetPos: null,
+    targetId: null,
+    carryingWood: 0,
+    carryingFood: 0,
+    carryingMeat: false,
+    carryingPelts: 0,
+    coins: isLeader ? 12 + Math.floor(rng() * 10) : 4 + Math.floor(rng() * 8),
+    equipment: {
+      weaponKind,
+      weaponTier: isLeader ? 'iron' : rng() < 0.55 ? 'stone' : 'wood',
+      armorTier: isLeader ? 'stone' : 'wood',
+      hasShield: !isArcher && isLeader,
+      ...(!isArcher && isLeader ? { shieldKind: 'buckler' as const, shieldSpriteKey: 'offhand_buckler' } : {}),
+      specialItem: null,
+    },
+    bag: createDefaultBag(),
+    activeCamp: null,
+    lastAmbushDay: 0,
+    stats: isLeader
+      ? { vig: roll(5, 7), agi: roll(3, 5), ast: roll(4, 6), cor: roll(5, 7) }
+      : { vig: roll(4, 6), agi: roll(4, 6), ast: roll(3, 5), cor: roll(4, 6) },
+    level: isLeader ? 2 : 1,
+    xp: 0,
+    hp: 24,
+    maxHp: 24,
+    combatCooldown: 0,
+    heldItem: weaponKind,
+    thought: `A estrada pertence ao ${camp.name}.`,
+    thoughtCooldown: 5 + rng() * 6,
+    speech: null,
+    speechCooldown: 8 + rng() * 10,
+    needs: { hunger: 12, energy: 85, health: 100 },
+    appearance: {
+      skinTone: '#D9B38C',
+      hairColor: '#2B221D',
+      originalHairColor: '#2B221D',
+      tunicColor: '#4A3A33',
+      tunicAccent: '#8F2D2D',
+      hairStyle: 'short',
+      beardStyle: isLeader ? 'short' : 'none',
+      outfitDetail: 'belt',
+    },
+    partnerId: null,
+    parents: null,
+    childrenIds: [],
+    clanId: null,
+    relationships: {},
+    fertilityCooldown: 999,
+    diary: [
+      {
+        id: `dia_${world.nextId++}`,
+        day: world.time.dayOfSeason,
+        year: world.time.year,
+        season: world.time.season,
+        category: 'milestone',
+        text: `Juntou-se ao ${camp.name} como ${getBanditRoleLabel(role)}.`,
+      },
+    ],
+  };
+
+  draft.maxHp = Math.max(18, Math.round(computeAgentMaxHp(draft) * (isLeader ? 1.15 : 0.92)));
+  draft.hp = draft.maxHp;
+  return draft;
+}
+
+export function foundBanditCamp(
+  world: WorldState,
+  rng: () => number,
+  forcedSite?: { x: number; y: number; col?: number; row?: number; biomeTheme?: BanditCamp['biomeTheme'] }
+): BanditCamp | null {
+  if (!Array.isArray(world.banditCamps)) {
+    world.banditCamps = [];
+  }
+  if (getActiveBanditCamps(world).length >= MAX_BANDIT_CAMPS) return null;
+
+  const site = forcedSite
+    ? {
+        x: Math.round(forcedSite.x),
+        y: Math.round(forcedSite.y),
+        col: forcedSite.col ?? Math.max(0, Math.floor(forcedSite.x / CHUNK_WIDTH)),
+        row: forcedSite.row ?? Math.max(0, Math.floor(forcedSite.y / CHUNK_HEIGHT)),
+        biomeTheme: forcedSite.biomeTheme ?? getChunkBiomeAt(forcedSite.x, forcedSite.y, world.map)?.theme ?? 'whispering_woods',
+      }
+    : findDryBanditCampSite(world, rng);
+
+  if (!site) return null;
+
+  const campId = `bcamp_${world.nextId++}`;
+  const name = BANDIT_CAMP_NAMES[(world.banditCamps.length) % BANDIT_CAMP_NAMES.length];
+  const initialBandSize = BANDIT_INITIAL_MIN + Math.floor(rng() * (BANDIT_INITIAL_MAX - BANDIT_INITIAL_MIN + 1));
+
+  const tent1: Structure = {
+    id: `btent_${world.nextId++}`,
+    kind: 'bandit_tent',
+    name: `Tenda do ${name}`,
+    villageId: campId,
+    x: site.x,
+    y: site.y,
+    buildProgress: 100,
+    complete: true,
+    level: 1,
+    targetLevel: 1,
+    upgrading: false,
+    capacity: 3,
+    roofColor: '#5B3A33',
+    woodTone: '#6E503C',
+    variant: 0,
+  };
+  clearNaturalObstaclesInFootprint(world, site.x, site.y, 'bandit_tent');
+  world.structures.push(tent1);
+
+  const tentIds: string[] = [tent1.id];
+  const t2x = site.x + 88;
+  const t2y = site.y + 30;
+  if (
+    !isPointInWater(t2x, t2y, world.map, 55) &&
+    !isPointNearTradeRoad(t2x, t2y, world.map.tradeRoad, 160) &&
+    !overlapsBuiltObjects(t2x, t2y, 'bandit_tent', world.structures, world.farmPlots)
+  ) {
+    clearNaturalObstaclesInFootprint(world, t2x, t2y, 'bandit_tent');
+    const tent2: Structure = {
+      id: `btent_${world.nextId++}`,
+      kind: 'bandit_tent',
+      name: `Abrigo do ${name}`,
+      villageId: campId,
+      x: t2x,
+      y: t2y,
+      buildProgress: 100,
+      complete: true,
+      level: 1,
+      targetLevel: 1,
+      upgrading: false,
+      capacity: 3,
+      roofColor: '#4E332D',
+      woodTone: '#644836',
+      variant: 1,
+    };
+    world.structures.push(tent2);
+    tentIds.push(tent2.id);
+  }
+
+  const respawnAfterDays =
+    BANDIT_RESPAWN_MIN_DAYS + Math.floor(rng() * (BANDIT_RESPAWN_MAX_DAYS - BANDIT_RESPAWN_MIN_DAYS + 1));
+
+  const camp: BanditCamp = {
+    id: campId,
+    name,
+    chunkCol: site.col,
+    chunkRow: site.row,
+    biomeTheme: site.biomeTheme,
+    centerX: site.x,
+    centerY: site.y,
+    tentIds,
+    plunder: 10,
+    food: 4,
+    foundedDay: world.time.totalDays,
+    lastMigrationDay: world.time.totalDays,
+    anchorChunkKey: `${site.col},${site.row}`,
+    state: 'active',
+    destroyedDay: null,
+    respawnAfterDays,
+    lastPatrolDay: world.time.totalDays,
+    lastExtortDay: 0,
+    initialBandSize,
+  };
+  world.banditCamps.push(camp);
+
+  for (let i = 0; i < initialBandSize; i++) {
+    const role: BanditRole = i === 0 ? 'leader' : i === 1 ? 'archer' : 'raider';
+    const angle = (i / Math.max(1, initialBandSize)) * Math.PI * 2;
+    const bx = site.x + Math.cos(angle) * 48;
+    const by = site.y + Math.sin(angle) * 34;
+    const bandit = createBanditAgent(world, camp, role, bx, by, tentIds[i % tentIds.length] ?? null, rng);
+    world.agents.push(bandit);
+  }
+
+  return camp;
+}
+
+/**
+ * Atualização diária dos acampamentos de Bandidos:
+ * - Nunca spawna antes do Dia 14 ou com menos de 8 humanos vivos.
+ * - Teto rígido de 2 acampamentos ativos.
+ * - Marca acampamentos sem membros vivos como 'destroyed' e controla refundação nômade (20–30 dias).
+ */
+export function updateBanditCampsDaily(
+  world: WorldState,
+  rng: () => number,
+  emitEvent?: (type: 'raid' | 'social', message: string, target?: { x: number; y: number }) => void
+): void {
+  if (!Array.isArray(world.banditCamps)) {
+    world.banditCamps = [];
+  }
+
+  const today = world.time.totalDays;
+
+  // Marca acampamentos dizimados como destruídos
+  let activeCount = 0;
+  for (const camp of world.banditCamps) {
+    if (camp.state !== 'active') continue;
+    const alive = getBanditsOfCamp(world, camp.id, true);
+    if (alive.length === 0) {
+      camp.state = 'destroyed';
+      camp.destroyedDay = today;
+      world.lastBanditRespawnDay = today;
+      // Remove tendas abandonadas do acampamento destruído
+      world.structures = world.structures.filter((s) => !(s.kind === 'bandit_tent' && s.villageId === camp.id));
+      emitEvent?.('raid', `O ${camp.name} foi desmantelado e seus salteadores fugiram da região!`, {
+        x: camp.centerX,
+        y: camp.centerY,
+      });
+    } else {
+      activeCount++;
+      // Recuperação leve de HP no acampamento durante a virada do dia
+      for (const b of alive) {
+        if (b.hp < b.maxHp) {
+          b.hp = Math.min(b.maxHp, b.hp + Math.ceil(b.maxHp * 0.25));
+          syncAgentHealthPct(b);
+        }
+        if (b.banditState === 'retreating' && alive.length >= 2) {
+          b.banditState = 'patrolling';
+        }
+      }
+    }
+  }
+
+  if (!getWorldRules(world).banditsEnabled) {
+    return;
+  }
+
+  const aliveHumans = world.agents.filter((a) => a.alive && a.species === 'human').length;
+  if (today < BANDIT_MIN_DAY || aliveHumans < BANDIT_MIN_HUMAN_POP) {
+    return;
+  }
+
+  // Se todos os acampamentos foram destruídos, respeita cooldown nômade de 20–30 dias
+  if (activeCount === 0 && world.banditCamps.length > 0) {
+    const lastDestroyed = world.lastBanditRespawnDay ?? Math.max(0, ...world.banditCamps.map((c) => c.destroyedDay ?? 0));
+    const minWait = Math.max(BANDIT_RESPAWN_MIN_DAYS, world.banditCamps[world.banditCamps.length - 1]?.respawnAfterDays ?? BANDIT_RESPAWN_MIN_DAYS);
+    if (today - lastDestroyed < minWait) {
+      return;
+    }
+  }
+
+  // Teto rígido de 2 acampamentos (spawna o 1º no Dia >= 14; 2º apenas com >= 12 humanos e Dia >= 24)
+  const targetCap = aliveHumans >= 12 && today >= 24 ? MAX_BANDIT_CAMPS : 1;
+  if (activeCount < targetCap) {
+    const created = foundBanditCamp(world, rng);
+    if (created) {
+      emitEvent?.('raid', `Rumores apontam salteadores montando o ${created.name} além da estrada!`, {
+        x: created.centerX,
+        y: created.centerY,
+      });
+    }
+  }
+
+  // Migração nômade: acampamentos que permanecem tempo demais ou sem recursos locais levantam tendas e mudam de setor
+  for (const camp of world.banditCamps) {
+    if (camp.state !== 'active') continue;
+    const daysAtSite = today - (camp.lastMigrationDay ?? camp.foundedDay);
+    if (daysAtSite >= 12) {
+      tryMigrateNomadicBanditCamp(world, camp, rng, emitEvent);
+    }
+  }
+}
+
+/**
+ * Migra um acampamento bandido nômade (apenas suas tendas provisórias + bando vivo) para outro chunk periférico seco.
+ * Nunca cria estruturas permanentes.
+ */
+export function tryMigrateNomadicBanditCamp(
+  world: WorldState,
+  camp: BanditCamp,
+  rng: () => number,
+  emitEvent?: (type: 'raid' | 'social', message: string, target?: { x: number; y: number }) => void
+): boolean {
+  if (camp.state !== 'active') return false;
+  const aliveBandits = getBanditsOfCamp(world, camp.id, true);
+  if (aliveBandits.length === 0) return false;
+  if (aliveBandits.some((b) => b.banditState === 'fighting' || b.banditState === 'extorting')) {
+    return false;
+  }
+
+  let nextSite: ReturnType<typeof findDryBanditCampSite> = null;
+  for (let i = 0; i < 4; i++) {
+    const cand = findDryBanditCampSite(world, rng);
+    if (!cand) break;
+    if (cand.col !== camp.chunkCol || cand.row !== camp.chunkRow) {
+      nextSite = cand;
+      break;
+    }
+    if (!nextSite) nextSite = cand;
+  }
+  if (!nextSite) return false;
+
+  camp.centerX = nextSite.x;
+  camp.centerY = nextSite.y;
+  camp.chunkCol = nextSite.col;
+  camp.chunkRow = nextSite.row;
+  camp.biomeTheme = nextSite.biomeTheme;
+  camp.anchorChunkKey = `${nextSite.col},${nextSite.row}`;
+  camp.lastMigrationDay = world.time.totalDays;
+  camp.food = Math.max(camp.food ?? 0, 2);
+
+  // Move apenas tendas improvisadas existentes (`bandit_tent`), nunca estruturas permanentes
+  const tents = world.structures.filter((s) => s.kind === 'bandit_tent' && s.villageId === camp.id);
+  if (tents[0]) {
+    tents[0].x = nextSite.x;
+    tents[0].y = nextSite.y;
+  }
+  if (tents[1]) {
+    const t2x = nextSite.x + 88;
+    const t2y = nextSite.y + 30;
+    if (!isPointInWater(t2x, t2y, world.map, 45)) {
+      tents[1].x = t2x;
+      tents[1].y = t2y;
+    } else {
+      tents[1].x = nextSite.x - 76;
+      tents[1].y = nextSite.y + 22;
+    }
+  }
+
+  for (let i = 0; i < aliveBandits.length; i++) {
+    const b = aliveBandits[i];
+    const ang = (i / Math.max(1, aliveBandits.length)) * Math.PI * 2;
+    b.x = Math.round(nextSite.x + Math.cos(ang) * 46);
+    b.y = Math.round(nextSite.y + Math.sin(ang) * 32);
+    b.targetPos = null;
+    b.targetId = null;
+    b.banditState = 'patrolling';
+    b.action = 'wandering';
+    b.actionLabel = 'Montando acampamento nômade';
+    b.thought = 'Esse trecho secou — levantando acampamento para terras novas!';
+    if (i === 0) {
+      b.speech = {
+        text: 'Levantem as tendas! Vamos montar pouso noutro trecho.',
+        timer: 3.8,
+        priority: 5,
+      };
+    }
+  }
+
+  emitEvent?.('social', `O bando nômade do ${camp.name} levantou tendas e mudou de região.`, {
+    x: nextSite.x,
+    y: nextSite.y,
+  });
+  return true;
+}
+
+const handledDefeatedBanditIdsFallback = new Set<string>();
+
+/**
+ * Drop ao derrotar bandido por humano/caravana: gera loot_pouch com moedas e ~15% de chance de Mapa Rasgado.
+ * Idempotente por ID persistido no acampamento (sobrevive a save/reload) e limpa o acampamento caso este fosse o último salteador vivo.
+ */
+export function handleBanditDefeatedByHuman(
+  world: WorldState,
+  bandit: Agent,
+  rng: () => number,
+  forceTornMap = false,
+  emitEvent?: (type: 'raid' | 'death' | 'social', message: string, target?: { x: number; y: number }) => void
+): void {
+  const campForGuard =
+    bandit.banditCampId && Array.isArray(world.banditCamps)
+      ? world.banditCamps.find((c) => c.id === bandit.banditCampId) ?? null
+      : null;
+  if (!forceTornMap) {
+    if (campForGuard?.defeatedBanditIds?.includes(bandit.id)) {
+      return;
+    }
+    if (!campForGuard && handledDefeatedBanditIdsFallback.has(bandit.id)) {
+      return;
+    }
+  }
+  if (campForGuard) {
+    if (!Array.isArray(campForGuard.defeatedBanditIds)) {
+      campForGuard.defeatedBanditIds = [];
+    }
+    if (!campForGuard.defeatedBanditIds.includes(bandit.id)) {
+      campForGuard.defeatedBanditIds.push(bandit.id);
+    }
+  } else {
+    handledDefeatedBanditIdsFallback.add(bandit.id);
+  }
+
+  const dropTornMap = forceTornMap || rng() < BANDIT_TORN_MAP_DROP_CHANCE;
+  const coins = Math.max(3, Math.round(bandit.coins * 0.8 + 4));
+  const pouch = spawnLootPouch(world, {
+    x: bandit.x,
+    y: bandit.y,
+    coins,
+    rarity: dropTornMap ? 'Raro' : 'Comum',
+    isHighRarity: dropTornMap,
+    sourceName: bandit.name,
+    expireDays: 3,
+  });
+  if (dropTornMap) {
+    pouch.tornMap = true;
+  }
+
+  // Se era o último bandido vivo do acampamento, desmantela o acampamento imediatamente
+  if (bandit.banditCampId && Array.isArray(world.banditCamps)) {
+    const camp = world.banditCamps.find((c) => c.id === bandit.banditCampId && c.state === 'active');
+    if (camp) {
+      const remaining = getBanditsOfCamp(world, camp.id, true);
+      if (remaining.length === 0) {
+        camp.state = 'destroyed';
+        camp.destroyedDay = world.time.totalDays;
+        world.lastBanditRespawnDay = world.time.totalDays;
+        world.structures = world.structures.filter(
+          (s) => !(s.kind === 'bandit_tent' && s.villageId === camp.id)
+        );
+        emitEvent?.('raid', `O ${camp.name} foi desmantelado após a queda de seus salteadores!`, {
+          x: camp.centerX,
+          y: camp.centerY,
+        });
+      }
+    }
+  }
+}
+
+/**
+ * Revela um setor periférico não explorado usando um Mapa Rasgado.
+ */
+export function revealSectorWithTornMap(world: WorldState, rng: () => number): boolean {
+  return revealRandomFogSector(world, rng, MOUNTAIN_BAND_Y + 180, 460);
+}
+
+/**
+ * Avalia se um bandido deve entrar em recuo tático (perda >= 50% do bando).
+ */
+export function shouldBanditRetreat(world: WorldState, bandit: Agent): boolean {
+  if (!bandit.banditCampId) return bandit.hp <= bandit.maxHp * 0.25;
+  const camp = (world.banditCamps ?? []).find((c) => c.id === bandit.banditCampId);
+  const aliveCount = getBanditsOfCamp(world, bandit.banditCampId, true).length;
+  const baseline = Math.max(2, camp?.initialBandSize ?? BANDIT_INITIAL_MIN);
+  return aliveCount <= Math.floor(baseline * 0.5) || bandit.hp <= bandit.maxHp * 0.22;
+}
+
+/**
+ * Tenta extorquir pedágio de um humano isolado antes de escalar para combate mortal.
+ * Retorna 'paid' se pagou e evitou combate, 'fight' se recusou/sem moedas/em vantagem.
+ */
+export function attemptBanditExtortion(
+  world: WorldState,
+  bandit: Agent,
+  victim: Agent,
+  camp: BanditCamp | null
+): 'paid' | 'fight' {
+  const nearbyArmedDefenders = world.agents.filter(
+    (a) =>
+      a.alive &&
+      a.id !== victim.id &&
+      a.species === 'human' &&
+      a.lifeStage !== 'child' &&
+      a.lifeStage !== 'youth' &&
+      a.personality !== 'Pacífico' &&
+      !a.isInsideHouse &&
+      a.needs.health > 40 &&
+      Math.hypot(a.x - victim.x, a.y - victim.y) <= 180
+  );
+  const nearbyBandits = world.agents.filter(
+    (a) =>
+      a.alive &&
+      a.species === 'bandit' &&
+      a.banditState !== 'retreating' &&
+      Math.hypot(a.x - bandit.x, a.y - bandit.y) <= 220
+  );
+  const storytellerId = world.storytellerId;
+  const villageOutgunsBandits =
+    nearbyArmedDefenders.length >= Math.max(2, nearbyBandits.length + 1);
+  // Humanos em escolta ou claramente mais fortes recusam pagar (salvo Vale Sereno com moedas)
+  if (victim.partyId || (villageOutgunsBandits && storytellerId !== 'serene')) {
+    return 'fight';
+  }
+  const toll = Math.min(victim.coins, BANDIT_EXTORT_TOLL_BASE);
+  if (toll >= 3) {
+    victim.coins -= toll;
+    bandit.coins += toll;
+    if (camp) {
+      camp.plunder += toll;
+      camp.lastExtortDay = world.time.totalDays;
+    }
+    bandit.banditExtortCooldownUntilDay = world.time.totalDays + 1;
+    bandit.banditState = 'retreating';
+    bandit.action = 'retreating';
+    bandit.actionLabel = 'Recuando com o pedágio';
+    clearBanditTransientState(bandit);
+    victim.speech = { text: 'Levem as moedas e vão embora!', timer: 3.5, priority: 6 };
+    bandit.speech = { text: 'Pedágio pago! Estamos saindo.', timer: 3.5, priority: 6 };
+    bandit.thought = `Conseguiu ${toll} moedas de pedágio de ${victim.name}.`;
+    victim.thought = `Pagou ${toll} moedas de pedágio para evitar um massacre.`;
+    world.pendingCombatTexts?.push({
+      id: world.nextId++,
+      x: victim.x,
+      y: victim.y - 24,
+      text: `-${toll}m Pedágio`,
+      outcome: 'hit',
+      targetAgentId: victim.id,
+    });
+    return 'paid';
+  }
+  return 'fight';
+}
+
+/**
+ * Abre janela explícita de negociação de pedágio (`banditState: 'extorting'`, ~4s).
+ * Durante a janela, a defesa fica em alerta mas NÃO ataca prematuramente.
+ */
+export function startBanditExtortionWindow(
+  world: WorldState,
+  bandit: Agent,
+  victim: Agent,
+  durationSec = BANDIT_EXTORT_WINDOW_SEC
+): void {
+  const nowSec = world.elapsedRealSeconds ?? 0;
+  const demandedToll = BANDIT_EXTORT_TOLL_BASE;
+  bandit.banditState = 'extorting';
+  bandit.action = 'wandering';
+  bandit.actionLabel = 'Cobrando pedágio';
+  bandit.facing = victim.x >= bandit.x ? 1 : -1;
+  bandit.speech = {
+    text: `Alto! Paguem ${demandedToll} moedas de pedágio!`,
+    timer: Math.min(4.2, durationSec + 0.2),
+    priority: 7,
+  };
+  bandit.thought = `Exigindo pedágio de ${victim.name}.`;
+  extortSessionByBandit.set(bandit, {
+    targetId: victim.id,
+    expiresAtSec: nowSec + Math.max(3, Math.min(5, durationSec)),
+    startHp: bandit.hp,
+    demandedToll,
+  });
+}
+
+/**
+ * Tenta interceptar a Caravana com extorsão/emboscada de patrulha real de Bandidos.
+ */
+export function tryBanditAmbushCaravan(
+  world: WorldState,
+  caravanX: number,
+  caravanY: number
+): { bandits: Agent[]; demandedToll: number; paid: boolean } | null {
+  if (!getWorldRules(world).banditsEnabled) return null;
+  const activeCamps = getActiveBanditCamps(world);
+  if (activeCamps.length === 0) return null;
+
+  const nearbyBandits = world.agents.filter(
+    (a) =>
+      a.alive &&
+      a.species === 'bandit' &&
+      a.banditState !== 'retreating' &&
+      Math.hypot(a.x - caravanX, a.y - caravanY) <= 580
+  );
+  const chosen =
+    nearbyBandits.length > 0
+      ? nearbyBandits.slice(0, 3)
+      : getBanditsOfCamp(world, activeCamps[0].id, true).slice(0, 2);
+
+  if (chosen.length === 0) return null;
+
+  const caravan = world.merchantCaravan;
+  // Move patrulha para perto da Caravana em terra seca e limpa estados transitórios
+  for (let i = 0; i < chosen.length; i++) {
+    const b = chosen[i];
+    const baseAngle = (i / Math.max(1, chosen.length)) * Math.PI * 2;
+    let tx = Math.round(caravanX + Math.cos(baseAngle) * 72);
+    let ty = Math.round(caravanY + Math.sin(baseAngle) * 48);
+    if (isPointInWater(tx, ty, world.map, 16)) {
+      let placed = false;
+      for (let k = 1; k <= 8; k++) {
+        const ang = baseAngle + (k * Math.PI) / 4;
+        const cx = Math.round(caravanX + Math.cos(ang) * 72);
+        const cy = Math.round(caravanY + Math.sin(ang) * 48);
+        if (!isPointInWater(cx, cy, world.map, 16)) {
+          tx = cx;
+          ty = cy;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        tx = Math.round(caravanX);
+        ty = Math.round(caravanY);
+      }
+    }
+    b.isInsideHouse = false;
+    b.activeCamp = null;
+    b.x = tx;
+    b.y = ty;
+    b.banditState = 'extorting';
+    b.action = 'raiding';
+    b.actionLabel = 'Interceptando Caravana';
+    b.speech = { text: 'Alto! Pedágio da estrada!', timer: 4, priority: 3 };
+  }
+
+  const demandedToll = 12;
+  // Se não houver escolta e a caravana tiver moedas, exige pedágio (não mata automaticamente)
+  if (caravan && !caravan.escortPartyId && caravan.coins >= demandedToll) {
+    return { bandits: chosen, demandedToll, paid: false };
+  }
+  return { bandits: chosen, demandedToll, paid: false };
+}
+
+function moveBanditToward(world: WorldState, bandit: Agent, tx: number, ty: number, speed: number, dt: number): void {
+  const dist = Math.hypot(tx - bandit.x, ty - bandit.y);
+  if (dist <= 4) {
+    bandit.vx = 0;
+    bandit.vy = 0;
+    return;
+  }
+  moveEntityTowardWithBridge(bandit, tx, ty, speed, dt, world);
+}
+
+function maybeEmitBanditFlavorSpeech(
+  world: WorldState,
+  bandit: Agent,
+  mode: 'forage' | 'rest' | 'patrol'
+): void {
+  if (bandit.speech && bandit.speech.timer > 0) return;
+  if ((bandit.speechCooldown ?? 0) > 0) return;
+  const subRng = createRng(
+    (world.seed ^
+      (bandit.id.length * 2654435761) ^
+      Math.floor((world.elapsedRealSeconds ?? 0) * 10) ^
+      Math.floor(world.time.totalDays * 131)) >>>
+      0
+  );
+  if (subRng() > 0.22) {
+    bandit.speechCooldown = 4.5 + subRng() * 4;
+    return;
+  }
+  const pool =
+    mode === 'forage'
+      ? [
+          'Hora de caçar algo antes que a noite aperte.',
+          'Frutas e carne garantem mais um dia na estrada.',
+        ]
+      : mode === 'rest'
+        ? [
+            'Fogueira baixa, turno curto. Olhos abertos.',
+            'Descansar perto da tenda antes da próxima ronda.',
+          ]
+        : [
+            'Olhos na estrada — o ouro não anda sozinho.',
+            'Território nosso enquanto durar a lua.',
+          ];
+  bandit.speech = {
+    text: pool[Math.floor(subRng() * pool.length)],
+    timer: 3.6,
+    priority: 3,
+  };
+  bandit.speechCooldown = 14 + subRng() * 12;
+}
+
+/**
+ * Passo de IA da Facção Bandidos dentro de `stepWorld`.
+ * - Mantém ciclo real de sobrevivência nômade (fome, energia, coleta/caça, descanso na fogueira) mesmo distante no 5×5.
+ * - Patrulha perto do acampamento ou estrada comercial.
+ * - Exige pedágio de humanos isolados antes de atacar.
+ * - Recua taticamente para o acampamento ao perder >= 50% do bando.
+ * - Entra em escaramuça contra goblins/hobgoblins SEM dropar loot_pouch em NPC-vs-NPC.
+ */
+export function stepBanditWorld(
+  world: WorldState,
+  dt: number,
+  rng: () => number,
+  emitEvent?: (type: 'raid' | 'death' | 'social', message: string, target?: { x: number; y: number }) => void
+): void {
+  if (!getWorldRules(world).banditsEnabled) return;
+  const activeBandits = world.agents.filter((a) => a.alive && a.species === 'bandit');
+  if (activeBandits.length === 0) return;
+
+  const nowSec = world.elapsedRealSeconds ?? 0;
+
+  for (const bandit of activeBandits) {
+    bandit.vx = 0;
+    bandit.vy = 0;
+    if ((bandit.combatCooldown ?? 0) > 0) {
+      bandit.combatCooldown = Math.max(0, (bandit.combatCooldown ?? 0) - dt);
+    }
+    if (bandit.speech) {
+      bandit.speech.timer -= dt;
+      if (bandit.speech.timer <= 0) bandit.speech = null;
+    }
+    if ((bandit.speechCooldown ?? 0) > 0) {
+      bandit.speechCooldown = Math.max(0, (bandit.speechCooldown ?? 0) - dt);
+    }
+    const camp = (world.banditCamps ?? []).find((c) => c.id === bandit.banditCampId) ?? null;
+
+    // Metabolismo nômade contínuo (nunca hiberna mesmo em chunks fora da tela)
+    const isActiveFight = bandit.banditState === 'fighting' || bandit.banditState === 'extorting';
+    bandit.needs.hunger = Math.min(100, bandit.needs.hunger + (isActiveFight ? 0.55 : 0.34) * dt);
+    if (bandit.action === 'resting') {
+      bandit.needs.energy = Math.min(100, bandit.needs.energy + 5.2 * dt);
+      if (bandit.hp < bandit.maxHp) {
+        bandit.hp = Math.min(bandit.maxHp, bandit.hp + 0.6 * dt);
+      }
+    } else {
+      bandit.needs.energy = Math.max(5, bandit.needs.energy - (isActiveFight ? 0.45 : 0.24) * dt);
+    }
+    syncAgentHealthPct(bandit);
+
+    // Alimentação automática da reserva pessoal ou do estoque da fogueira do acampamento
+    if (bandit.needs.hunger >= 55) {
+      if ((bandit.carryingFood ?? 0) >= 1) {
+        bandit.carryingFood -= 1;
+        bandit.needs.hunger = Math.max(0, bandit.needs.hunger - 48);
+      } else if (camp && (camp.food ?? 0) >= 1) {
+        camp.food = (camp.food ?? 0) - 1;
+        bandit.needs.hunger = Math.max(0, bandit.needs.hunger - 48);
+        bandit.thought = 'Comendo provisões do acampamento.';
+      }
+    }
+
+    // 0. Janela explícita de negociação de pedágio ('extorting'): segura combate até decisão
+    if (bandit.banditState === 'extorting') {
+      let session = extortSessionByBandit.get(bandit);
+      if (!session) {
+        const nearbyVictim = world.agents.find(
+          (a) =>
+            a.alive &&
+            a.species === 'human' &&
+            !a.isInsideHouse &&
+            Math.hypot(a.x - bandit.x, a.y - bandit.y) <= BANDIT_AGGRO_RADIUS
+        );
+        if (!nearbyVictim) {
+          bandit.banditState = 'patrolling';
+          bandit.action = 'wandering';
+          continue;
+        }
+        startBanditExtortionWindow(world, bandit, nearbyVictim, BANDIT_EXTORT_WINDOW_SEC);
+        session = extortSessionByBandit.get(bandit)!;
+      }
+
+      const victim = world.agents.find((a) => a.id === session!.targetId && a.alive && !a.isInsideHouse);
+      if (!victim) {
+        extortSessionByBandit.delete(bandit);
+        bandit.banditState = 'patrolling';
+        continue;
+      }
+      bandit.facing = victim.x >= bandit.x ? 1 : -1;
+      bandit.action = 'wandering';
+      bandit.actionLabel = 'Aguardando pedágio';
+
+      // Se o bandido for atacado durante a cobrança, rompe negociação e parte para o combate
+      if (bandit.hp < session.startHp) {
+        extortSessionByBandit.delete(bandit);
+        bandit.banditState = 'fighting';
+        bandit.action = 'raiding';
+        bandit.actionLabel = 'Em combate';
+        continue;
+      }
+
+      // Fim da janela: resolve explicitamente Pagar vs. Recusar
+      if (nowSec >= session.expiresAtSec) {
+        const result = attemptBanditExtortion(world, bandit, victim, camp);
+        extortSessionByBandit.delete(bandit);
+        if (result === 'paid') {
+          bandit.banditState = 'retreating';
+          bandit.action = 'retreating';
+          bandit.actionLabel = 'Recuando com o pedágio';
+          emitEvent?.('social', `${victim.name} pagou pedágio ao bando de ${bandit.name}, que se afastou.`, {
+            x: bandit.x,
+            y: bandit.y,
+          });
+        } else {
+          bandit.banditState = 'fighting';
+          bandit.action = 'raiding';
+          bandit.actionLabel = 'Em combate';
+          victim.speech = {
+            text: 'Não pagamos nada a salteadores!',
+            timer: 3.6,
+            priority: 8,
+          };
+          bandit.speech = {
+            text: 'Então será à força!',
+            timer: 3.2,
+            priority: 7,
+          };
+        }
+      }
+      continue;
+    }
+
+    // 1. Checagem de recuo tático (perdeu >= 50% do bando, HP crítico ou já em retirada)
+    if (bandit.banditState === 'retreating' || shouldBanditRetreat(world, bandit)) {
+      bandit.banditState = 'retreating';
+      bandit.action = 'retreating';
+      bandit.actionLabel = 'Recuando ao acampamento';
+      clearBanditTransientState(bandit);
+      if (camp) {
+        const distCamp = Math.hypot(camp.centerX - bandit.x, camp.centerY - bandit.y);
+        if (distCamp <= 68 && !shouldBanditRetreat(world, bandit)) {
+          bandit.banditState = 'patrolling';
+          bandit.action = 'wandering';
+          bandit.actionLabel = 'Patrulhando a área';
+        } else {
+          moveBanditToward(world, bandit, camp.centerX, camp.centerY, 54, dt);
+        }
+      } else {
+        const village = getAgentVillage(world, bandit);
+        const awayX = bandit.x + (bandit.x - (village?.centerX ?? world.map.width / 2));
+        const awayY = bandit.y + (bandit.y - (village?.centerY ?? world.map.height / 2));
+        moveBanditToward(world, bandit, awayX, awayY, 54, dt);
+      }
+      continue;
+    }
+
+    // 2. Procura alvo próximo: humano adulto consciente (extorsão/combate) ou goblin (escaramuça NPC-vs-NPC)
+    let nearestTarget: Agent | null = null;
+    let nearestDist = BANDIT_AGGRO_RADIUS;
+    for (const other of world.agents) {
+      if (!other.alive || other.unconscious || other.id === bandit.id || other.species === 'bandit') continue;
+      if (other.isInsideHouse || other.action === 'captive' || other.inDungeonId) continue;
+      if (other.species === 'human' && (other.lifeStage === 'child' || other.lifeStage === 'youth')) continue;
+      const d = Math.hypot(other.x - bandit.x, other.y - bandit.y);
+      if (d < nearestDist) {
+        nearestDist = d;
+        nearestTarget = other;
+      }
+    }
+
+    if (nearestTarget) {
+      const range = bandit.banditRole === 'archer' ? BANDIT_ARCHER_RANGE : BANDIT_ATTACK_RANGE;
+      let alreadyFightingGoblin = false;
+      if (bandit.banditState === 'fighting') {
+        for (let i = 0; i < world.agents.length; i++) {
+          const g = world.agents[i];
+          if (
+            g.alive &&
+            !g.unconscious &&
+            g.species === 'goblin' &&
+            !g.isInsideHouse &&
+            Math.hypot(g.x - bandit.x, g.y - bandit.y) <= BANDIT_AGGRO_RADIUS
+          ) {
+            alreadyFightingGoblin = true;
+            break;
+          }
+        }
+      }
+      // Extorsão apenas em humanos (fora de cooldown e fora de briga ativa contra goblins)
+      if (
+        nearestTarget.species === 'human' &&
+        nearestDist <= BANDIT_EXTORT_RADIUS &&
+        (bandit.banditExtortCooldownUntilDay ?? 0) <= world.time.totalDays &&
+        bandit.banditState !== 'fighting' &&
+        !alreadyFightingGoblin
+      ) {
+        startBanditExtortionWindow(world, bandit, nearestTarget, BANDIT_EXTORT_WINDOW_SEC);
+        continue;
+      }
+
+      // Em combate contra humanos, avalia desvantagem numérica isolada ou empate prolongado
+      if (nearestTarget.species === 'human' && bandit.banditState === 'fighting') {
+        let nearbyBanditAllies = 0;
+        for (let i = 0; i < activeBandits.length; i++) {
+          const b = activeBandits[i];
+          if (
+            b.id !== bandit.id &&
+            b.banditState !== 'retreating' &&
+            Math.hypot(b.x - bandit.x, b.y - bandit.y) <= 150
+          ) {
+            nearbyBanditAllies++;
+          }
+        }
+        let nearbyHostileHumans = 0;
+        for (let i = 0; i < world.agents.length; i++) {
+          const h = world.agents[i];
+          if (
+            h.alive &&
+            h.species === 'human' &&
+            !h.isInsideHouse &&
+            h.personality !== 'Pacífico' &&
+            Math.hypot(h.x - bandit.x, h.y - bandit.y) <= 140
+          ) {
+            nearbyHostileHumans++;
+          }
+        }
+
+        let stalemate = stalemateByBandit.get(bandit);
+        if (!stalemate || stalemate.targetId !== nearestTarget.id) {
+          stalemate = {
+            targetId: nearestTarget.id,
+            lastSelfHp: bandit.hp,
+            lastTargetHp: nearestTarget.hp,
+            lastChangeSec: nowSec,
+          };
+          stalemateByBandit.set(bandit, stalemate);
+        } else if (
+          Math.abs(bandit.hp - stalemate.lastSelfHp) >= 1 ||
+          Math.abs(nearestTarget.hp - stalemate.lastTargetHp) >= 1
+        ) {
+          stalemate.lastSelfHp = bandit.hp;
+          stalemate.lastTargetHp = nearestTarget.hp;
+          stalemate.lastChangeSec = nowSec;
+        }
+
+        const isOutnumberedAndHurt =
+          nearbyBanditAllies === 0 &&
+          nearbyHostileHumans >= 2 &&
+          bandit.hp <= bandit.maxHp * 0.72;
+        const isProlongedStalemate =
+          nowSec - stalemate.lastChangeSec >= BANDIT_STALEMATE_RETREAT_SEC;
+
+        if (isOutnumberedAndHurt || isProlongedStalemate) {
+          bandit.banditState = 'retreating';
+          bandit.action = 'retreating';
+          bandit.actionLabel = 'Recuando da desvantagem';
+          bandit.speech = { text: 'Não compensa! Recuem!', timer: 3.0, priority: 6 };
+          clearBanditTransientState(bandit);
+          continue;
+        }
+      }
+
+      if (nearestDist > range) {
+        bandit.action = 'raiding';
+        bandit.actionLabel = nearestTarget.species === 'goblin' ? 'Enfrentando goblins' : 'Perseguindo alvo';
+        moveBanditToward(world, bandit, nearestTarget.x, nearestTarget.y, 46, dt);
+      } else {
+        bandit.facing = nearestTarget.x >= bandit.x ? 1 : -1;
+        bandit.action = 'raiding';
+        bandit.actionLabel = 'Em combate';
+        bandit.actionProgress += dt * 5.2;
+        if ((bandit.combatCooldown ?? 0) <= 0) {
+          bandit.combatCooldown = bandit.banditRole === 'leader' ? 1.0 : 1.25;
+          const isArcher = bandit.banditRole === 'archer';
+          const forwardedEmit = emitEvent
+            ? (
+                type: string,
+                message: string,
+                target?: { x: number; y: number }
+              ) => {
+                if (type === 'raid' || type === 'death' || type === 'social') {
+                  emitEvent(type, message, target);
+                }
+              }
+            : undefined;
+
+          const combatRes = resolveAgentVsAgentAttack(
+            bandit,
+            nearestTarget,
+            world,
+            rng,
+            {
+              isRanged: isArcher,
+              onHumanKilled: (victim, killer) => {
+                const stolen = Math.min(victim.coins, 8);
+                victim.coins -= stolen;
+                killer.coins += stolen;
+                if (camp) camp.plunder += stolen;
+                updateVillageProfessions(world);
+              },
+            },
+            forwardedEmit
+          );
+
+          if (combatRes.died) {
+            bandit.banditState = 'patrolling';
+            clearBanditTransientState(bandit);
+          }
+        }
+      }
+      continue;
+    }
+
+    // 3. Sobrevivência nômade: forrageio/caça quando com fome e estoque baixo, ou descanso noturno junto à tenda
+    const campFood = camp?.food ?? 0;
+    if (bandit.needs.hunger >= 45 && campFood < 2) {
+      const originX = camp?.centerX ?? bandit.x;
+      const originY = camp?.centerY ?? bandit.y;
+      let bestFoodNode: (typeof world.resources)[number] | null = null;
+      let bestNodeDist = 720;
+      for (const r of world.resources) {
+        if ((r.kind !== 'berry_bush' && r.kind !== 'fruit_tree') || r.amount <= 0) continue;
+        const d = Math.hypot(r.x - originX, r.y - originY);
+        if (d < bestNodeDist) {
+          bestNodeDist = d;
+          bestFoodNode = r;
+        }
+      }
+      let bestPrey: (typeof world.animals)[number] | null = null;
+      let bestPreyDist = 720;
+      for (const ani of world.animals) {
+        if (ani.state === 'dead' || (ani.species !== 'rabbit' && ani.species !== 'deer')) continue;
+        const d = Math.hypot(ani.x - originX, ani.y - originY);
+        if (d < bestPreyDist) {
+          bestPreyDist = d;
+          bestPrey = ani;
+        }
+      }
+
+      if (bestFoodNode && (!bestPrey || bestNodeDist <= bestPreyDist)) {
+        bandit.banditState = 'patrolling';
+        bandit.action = 'foraging';
+        bandit.actionLabel = 'Coletando comida na mata';
+        bandit.thought = 'Colhendo frutos silvestres para não passar fome.';
+        maybeEmitBanditFlavorSpeech(world, bandit, 'forage');
+        const dist = Math.hypot(bestFoodNode.x - bandit.x, bestFoodNode.y - bandit.y);
+        if (dist > 34) {
+          moveBanditToward(world, bandit, bestFoodNode.x, bestFoodNode.y, 34, dt);
+        } else {
+          bandit.actionProgress += dt;
+          if (bandit.actionProgress >= 1.1) {
+            bandit.actionProgress = 0;
+            bestFoodNode.amount = Math.max(0, bestFoodNode.amount - 1);
+            bandit.needs.hunger = Math.max(0, bandit.needs.hunger - 45);
+            if (camp) camp.food = (camp.food ?? 0) + 1;
+          }
+        }
+        continue;
+      }
+
+      if (bestPrey) {
+        bandit.banditState = 'patrolling';
+        bandit.action = 'hunting';
+        bandit.actionLabel = 'Caçando para o bando';
+        bandit.thought = 'Caçando presa selvagem para abastecer o acampamento.';
+        maybeEmitBanditFlavorSpeech(world, bandit, 'forage');
+        const dist = Math.hypot(bestPrey.x - bandit.x, bestPrey.y - bandit.y);
+        const huntRange = bandit.banditRole === 'archer' ? 120 : 38;
+        if (dist > huntRange) {
+          moveBanditToward(world, bandit, bestPrey.x, bestPrey.y, 44, dt);
+        } else if ((bandit.combatCooldown ?? 0) <= 0) {
+          bandit.combatCooldown = 1.15;
+          bandit.facing = bestPrey.x >= bandit.x ? 1 : -1;
+          const dmg = 6 + getStatModifier(bandit.stats.vig);
+          bestPrey.health = Math.max(0, bestPrey.health - dmg);
+          if (bestPrey.health <= 0) {
+            bestPrey.state = 'dead';
+            bestPrey.fadeTimer = 30;
+            const gainedFood = bestPrey.species === 'deer' ? 3 : 1;
+            bandit.needs.hunger = Math.max(0, bandit.needs.hunger - 52);
+            if (camp) camp.food = (camp.food ?? 0) + gainedFood;
+          }
+        }
+        continue;
+      }
+    }
+
+    if (
+      (world.time.dayPhase === 'Noite' || bandit.needs.energy < 28) &&
+      camp
+    ) {
+      const distCamp = Math.hypot(camp.centerX - bandit.x, camp.centerY - bandit.y);
+      bandit.banditState = 'patrolling';
+      if (distCamp > 62) {
+        bandit.action = 'wandering';
+        bandit.actionLabel = 'Voltando à fogueira';
+        moveBanditToward(world, bandit, camp.centerX, camp.centerY, 32, dt);
+      } else {
+        bandit.action = 'resting';
+        bandit.actionLabel = 'Descansando junto à tenda';
+        bandit.thought = 'Descansando perto do fogo antes da próxima vigília.';
+        maybeEmitBanditFlavorSpeech(world, bandit, 'rest');
+      }
+      continue;
+    }
+
+    // 4. Patrulha ao redor do acampamento ou próximo à tradeRoad
+    bandit.banditState = 'patrolling';
+    bandit.action = 'wandering';
+    bandit.actionLabel = 'Patrulhando a área';
+    bandit.thought = `Vigiando os arredores do ${camp?.name ?? 'acampamento'}.`;
+    maybeEmitBanditFlavorSpeech(world, bandit, 'patrol');
+    clearBanditTransientState(bandit);
+    if (!bandit.targetPos || Math.hypot(bandit.targetPos.x - bandit.x, bandit.targetPos.y - bandit.y) < 18) {
+      const originX = camp?.centerX ?? bandit.x;
+      const originY = camp?.centerY ?? bandit.y;
+      const angle = rng() * Math.PI * 2;
+      const radius = 60 + rng() * 140;
+      const tx = Math.max(200, Math.min(world.map.width - 200, originX + Math.cos(angle) * radius));
+      const ty = Math.max(MOUNTAIN_BAND_Y + 120, Math.min(world.map.height - 200, originY + Math.sin(angle) * radius));
+      bandit.targetPos = { x: Math.round(tx), y: Math.round(ty) };
+    }
+    moveBanditToward(world, bandit, bandit.targetPos.x, bandit.targetPos.y, 26, dt);
+  }
+}

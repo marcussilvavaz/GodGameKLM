@@ -1,0 +1,2159 @@
+import type {
+  Agent,
+  AgentStats,
+  Animal,
+  AnimalSpecies,
+  ArmorCategory,
+  ArmorTier,
+  BasePersonality,
+  CivilizedRace,
+  CombatOutcomeKind,
+  CombatTextCue,
+  CraftedItem,
+  EquipRequirements,
+  EquipmentTier,
+  GuildClass,
+  InnateTrait,
+  LifeStage,
+  ShieldKind,
+  SurfaceCombatVfxCue,
+  SurfaceCombatVfxKind,
+  VisualEffectCue,
+  WeaponKind,
+  WorldEventTarget,
+  WorldEventType,
+  WorldState,
+} from '../types/world';
+import { addAcquiredTrait, addDiaryEntry, hasInnateTrait } from './traits';
+import { notifyProtagonistEvent } from './protagonists';
+import { syncAgentEquipmentSlots } from './equipmentSets';
+import { clearHeirloomBreakFlag, notifyHeirloomBroken } from './lifeMilestones';
+import {
+  canAgentUseShield,
+  canAgentUseWeaponKind,
+  getAllowedArmorCategoriesForAgent,
+  GUILD_RANK_ORDER,
+  inferArmorCategory,
+  isWeaponTwoHanded,
+  PRICE_ANCHORS,
+  UNIQUE_SUNBLADE_ID,
+} from './economyTable';
+import {
+  applyRacialStatBonuses,
+  getAgentRace,
+  getDarknessCombatAttackDelta,
+  getRaceBowAttackBonus,
+  getRaceBowDamageBonus,
+  getRaceMaxHpBonus,
+  getRaceMeleeDamageBonus,
+  getRaceXpMultiplier,
+  removeRacialStatBonuses,
+  tryTriggerRelentlessEndurance,
+} from './races';
+import { getWorldRules } from './worldRules';
+import { resolveIntactExplicitSetBonuses } from './equipmentSets';
+
+export const MIN_STAT = 1;
+export const MAX_STAT = 10;
+export const MAX_AGENT_LEVEL = 10;
+export const HUNTER_RETREAT_HEALTH_PCT = 38;
+export const LOW_POP_PROTECTION_MAX_ALIVE = 6;
+export const LOW_POP_SAFE_HP_FLOOR_PCT = 25;
+export const BOW_HUNTER_RANGE = 102;
+export const SPEAR_HUNTER_RANGE = 34;
+
+export function clampStat(value: number): number {
+  return Math.max(MIN_STAT, Math.min(MAX_STAT, Math.round(value)));
+}
+
+/**
+ * Modificador direto D&D enxuto: `Math.floor(atributo / 2)` (+0 a +5).
+ */
+export function getStatModifier(value: number): number {
+  return Math.floor(clampStat(value) / 2);
+}
+
+/**
+ * Curva progressiva de XP por nível (v0.19.2):
+ * - Primeiros dias do Ano 1: Nv. 1–2 (80 XP para Nv. 2)
+ * - ~1 Ano ativo / caça: Nv. 4–5 (470–830 XP acumulado)
+ * - Nv. 7–10: veteranos, Guilda e caçadores de monstros/chefes (2070–5880 XP acumulado)
+ */
+const XP_TO_NEXT_LEVEL_TABLE = [80, 150, 240, 360, 520, 720, 960, 1250, 1600] as const;
+
+export function getXpForNextLevel(level: number): number {
+  const clamped = Math.max(1, Math.min(MAX_AGENT_LEVEL - 1, Math.floor(level)));
+  return XP_TO_NEXT_LEVEL_TABLE[clamped - 1] ?? 1600;
+}
+
+export interface CanEquipCheck {
+  ok: boolean;
+  label: string;
+  missing: string[];
+}
+
+const STAT_LABELS_SHORT: Record<keyof AgentStats, string> = {
+  vig: 'VIG',
+  agi: 'AGI',
+  ast: 'AST',
+  cor: 'COR',
+};
+
+export function formatEquipRequirements(req?: EquipRequirements | null): string {
+  if (!req) return '';
+  const parts: string[] = [];
+  for (const key of ['vig', 'agi', 'ast', 'cor'] as const) {
+    const val = req[key];
+    if (typeof val === 'number' && val > 0) {
+      if (key === 'agi' && typeof req.dwarfVig === 'number' && req.dwarfVig > 0) {
+        parts.push(`AGI ${val} ou VIG ${req.dwarfVig} (Anão)`);
+      } else {
+        parts.push(`${STAT_LABELS_SHORT[key]} ${val}`);
+      }
+    }
+  }
+  if (req.orStats) {
+    const orParts: string[] = [];
+    for (const key of ['vig', 'agi', 'ast', 'cor'] as const) {
+      const val = req.orStats[key];
+      if (typeof val === 'number' && val > 0) {
+        orParts.push(`${STAT_LABELS_SHORT[key]} ${val}`);
+      }
+    }
+    if (orParts.length > 0) {
+      parts.push(orParts.join(' ou '));
+    }
+  }
+  if (req.minGuildRank) {
+    parts.push(`Rank ${req.minGuildRank}`);
+  }
+  return parts.length > 0 ? `Req: ${parts.join(' · ')}` : '';
+}
+
+/**
+ * Trava pura e única de equipagem (`canEquip`) com proficiência D&D por classe.
+ * Usada na Barraca, Caravana, Guilda, `loot_pouch` e na UI para garantir zero loop de IA.
+ */
+export function canEquip(
+  agent: Pick<Agent, 'stats' | 'lifeStage'> &
+    Partial<
+      Pick<
+        Agent,
+        'equipment' | 'profession' | 'heldItem' | 'guildClass' | 'guildRank' | 'race' | 'innateTraits'
+      >
+    >,
+  item:
+    | {
+        slot?: 'weapon' | 'armor' | 'shield' | 'tool';
+        weaponKind?: WeaponKind;
+        tier?: EquipmentTier | ArmorTier;
+        requirements?: EquipRequirements | null;
+        armorCategory?: ArmorCategory;
+        twoHanded?: boolean;
+        requiresShieldProficiency?: boolean;
+        shieldKind?: ShieldKind;
+        recipeId?: string;
+        spriteKey?: string;
+        name?: string;
+      }
+    | CraftedItem,
+  options?: { strictClassProficiency?: boolean }
+): CanEquipCheck {
+  const req = item.requirements ?? {};
+  const label = formatEquipRequirements(req);
+  if (agent.lifeStage === 'child' || agent.lifeStage === 'youth') {
+    return { ok: false, label: label || 'Req: Adulto', missing: ['Adulto'] };
+  }
+  const strictProficiency = options?.strictClassProficiency !== false;
+
+  // 1. Proficiência de armadura por classe D&D
+  if (strictProficiency && item.slot === 'armor') {
+    const category = inferArmorCategory({
+      armorCategory: item.armorCategory,
+      recipeId: 'recipeId' in item ? item.recipeId : undefined,
+      spriteKey: 'spriteKey' in item ? item.spriteKey : undefined,
+      tier: item.tier,
+      name: 'name' in item ? item.name : undefined,
+    });
+    const allowed = getAllowedArmorCategoriesForAgent(agent);
+    if (!allowed.includes(category)) {
+      return {
+        ok: false,
+        label: label || `Proficiência (${category})`,
+        missing: [`Proficiência de armadura (${category})`],
+      };
+    }
+  }
+
+  // 2. Proficiência de escudo & bloqueio por arma de 2 mãos
+  if (item.slot === 'shield' || item.requiresShieldProficiency) {
+    const usesTwoHanded =
+      isWeaponTwoHanded(agent.equipment?.weaponKind, agent.equipment?.weaponTwoHanded) ||
+      agent.heldItem === 'bow' ||
+      agent.heldItem === 'crossbow' ||
+      agent.heldItem === 'greataxe';
+    if (usesTwoHanded) {
+      return { ok: false, label: label || 'Bloqueado (2 mãos)', missing: ['Sem arma 2 mãos'] };
+    }
+    const inferredShieldKind: ShieldKind =
+      item.shieldKind ??
+      (('spriteKey' in item && item.spriteKey === 'offhand_buckler') ||
+      ('name' in item && typeof item.name === 'string' && item.name.toLowerCase().includes('broquel'))
+        ? 'buckler'
+        : 'shield');
+    if (strictProficiency && !canAgentUseShield(agent, inferredShieldKind)) {
+      return {
+        ok: false,
+        label: label || 'Proficiência de escudo',
+        missing: ['Proficiência de escudo'],
+      };
+    }
+  }
+
+  // 3. Proficiência de arma por classe D&D
+  if (
+    strictProficiency &&
+    item.slot === 'weapon' &&
+    item.weaponKind &&
+    !canAgentUseWeaponKind(agent, item.weaponKind)
+  ) {
+    return {
+      ok: false,
+      label: label || 'Proficiência de arma',
+      missing: ['Proficiência de arma'],
+    };
+  }
+
+  const missing: string[] = [];
+  for (const key of ['vig', 'agi', 'ast', 'cor'] as const) {
+    const minVal = req[key];
+    if (typeof minVal === 'number' && minVal > 0) {
+      if (
+        key === 'agi' &&
+        typeof req.dwarfVig === 'number' &&
+        req.dwarfVig > 0 &&
+        agent.race === 'dwarf' &&
+        (agent.stats?.vig ?? 4) >= req.dwarfVig
+      ) {
+        continue;
+      }
+      const cur = agent.stats?.[key] ?? 4;
+      if (cur < minVal) {
+        missing.push(`${STAT_LABELS_SHORT[key]} ${minVal}`);
+      }
+    }
+  }
+
+  if (req.orStats) {
+    const entries = (['vig', 'agi', 'ast', 'cor'] as const)
+      .map((k) => [k, req.orStats?.[k]] as const)
+      .filter(([, v]) => typeof v === 'number' && v > 0);
+    if (entries.length > 0) {
+      const satisfiedAny = entries.some(([k, minVal]) => (agent.stats?.[k] ?? 4) >= (minVal ?? 0));
+      if (!satisfiedAny) {
+        missing.push(entries.map(([k, v]) => `${STAT_LABELS_SHORT[k]} ${v}`).join(' ou '));
+      }
+    }
+  }
+
+  if (req.minGuildRank) {
+    const currentRank = agent.guildRank ?? 'Bronze';
+    if (GUILD_RANK_ORDER[currentRank] < GUILD_RANK_ORDER[req.minGuildRank]) {
+      missing.push(`Rank ${req.minGuildRank}`);
+    }
+  }
+
+  return {
+    ok: missing.length === 0,
+    label,
+    missing,
+  };
+}
+
+/**
+ * Limpa todos os metadados opcionais de um slot de equipamento ao substituir/remover uma peça,
+ * evitando "itens Frankenstein" (nome, sprite, bônus, durabilidade, requisitos, criador ou herança residuais).
+ */
+export function clearEquipmentSlotMetadata(
+  eq: NonNullable<Agent['equipment']>,
+  slot: 'weapon' | 'armor' | 'shield'
+): void {
+  if (slot === 'weapon') {
+    eq.weaponName = undefined;
+    eq.weaponSpriteKey = undefined;
+    eq.weaponCraftedBy = undefined;
+    eq.weaponDurability = undefined;
+    eq.weaponMaxDurability = undefined;
+    eq.weaponBonuses = undefined;
+    eq.weaponRequirements = undefined;
+    eq.weaponHeirloomFrom = undefined;
+    eq.weaponDamageDie = undefined;
+    eq.weaponTwoHanded = undefined;
+    return;
+  }
+  if (slot === 'armor') {
+    eq.armorName = undefined;
+    eq.armorSpriteKey = undefined;
+    eq.armorCraftedBy = undefined;
+    eq.armorDurability = undefined;
+    eq.armorMaxDurability = undefined;
+    eq.armorBonuses = undefined;
+    eq.armorRequirements = undefined;
+    eq.armorHeirloomFrom = undefined;
+    return;
+  }
+  eq.hasShield = false;
+  eq.shieldKind = undefined;
+  eq.shieldSpriteKey = undefined;
+  eq.shieldName = undefined;
+  eq.shieldCraftedBy = undefined;
+  eq.shieldRarity = undefined;
+  eq.shieldDurability = undefined;
+  eq.shieldMaxDurability = undefined;
+  eq.shieldBonuses = undefined;
+  eq.shieldRequirements = undefined;
+  eq.shieldHeirloomFrom = undefined;
+}
+
+function preserveRemovedEquippedItem(agent: Agent, item: CraftedItem): void {
+  if (item.rarity === 'Comum') return;
+  const bag: NonNullable<Agent['bag']> = agent.bag ?? {
+    travelRations: 0,
+    dungeonLoot: 0,
+    hasCampTent: false,
+    spareRelic: null,
+    spareCraftedItem: null,
+  };
+  agent.bag = bag;
+  if (!bag.spareCraftedItem) {
+    bag.spareCraftedItem = item;
+  } else {
+    // Evita destruição silenciosa caso a bolsa já tenha um item sobressalente
+    agent.coins = (agent.coins ?? 0) + Math.max(4, Math.round(item.baseValue * 0.5));
+  }
+}
+
+/**
+ * Sanitizador defensivo de proficiência: remove/rebaixa armadura, escudo ou arma incompatível
+ * com a classe atual do agente (usado na migração de saves e na entrada na Guilda).
+ */
+export function enforceAgentEquipmentProficiency(
+  agent: Agent,
+  options?: { strictClassProficiency?: boolean }
+): boolean {
+  const eq = agent.equipment;
+  if (!eq || agent.species !== 'human') return false;
+  const strictProficiency = options?.strictClassProficiency !== false;
+  let changed = false;
+
+  // 1. Sanitiza arma incompatível com a classe
+  if (strictProficiency && !canAgentUseWeaponKind(agent, eq.weaponKind)) {
+    if (eq.weaponRarity && eq.weaponRarity !== 'Comum' && eq.weaponName) {
+      preserveRemovedEquippedItem(agent, {
+        id: `saved_wep_${agent.id}`,
+        recipeId: '',
+        name: eq.weaponName,
+        slot: 'weapon',
+        weaponKind: eq.weaponKind,
+        tier: eq.weaponTier,
+        rarity: eq.weaponRarity,
+        craftedByName: eq.weaponCraftedBy,
+        heirloomFromName: eq.weaponHeirloomFrom,
+        durability: eq.weaponDurability ?? 60,
+        maxDurability: eq.weaponMaxDurability ?? 60,
+        baseValue: eq.weaponTier === 'iron' ? 28 : 16,
+        price: eq.weaponTier === 'iron' ? 42 : 24,
+        bonuses: { ...(eq.weaponBonuses ?? {}) },
+        requirements: { ...(eq.weaponRequirements ?? {}) },
+        spriteKey: eq.weaponSpriteKey,
+        twoHanded: eq.weaponTwoHanded,
+        damageDie: eq.weaponDamageDie,
+      });
+    }
+    const fallbackWeapon: WeaponKind =
+      agent.guildClass === 'Mago' || agent.goblinRole === 'shaman'
+        ? 'staff'
+        : agent.guildClass === 'Ladrão'
+          ? 'dagger'
+          : agent.guildClass === 'Arqueiro'
+            ? 'bow'
+            : agent.guildClass === 'Clérigo'
+              ? 'mace'
+              : 'sword';
+    clearEquipmentSlotMetadata(eq, 'weapon');
+    eq.weaponKind = fallbackWeapon;
+    eq.weaponTwoHanded = isWeaponTwoHanded(fallbackWeapon);
+    eq.weaponRarity = 'Comum';
+    changed = true;
+  }
+
+  const twoHanded = isWeaponTwoHanded(eq.weaponKind, eq.weaponTwoHanded);
+  if (twoHanded && !eq.weaponTwoHanded) {
+    eq.weaponTwoHanded = true;
+  }
+
+  // 2. Sanitiza escudo quando arma é de 2 mãos ou classe não possui proficiência de escudo
+  if (eq.hasShield) {
+    const shieldKind: ShieldKind =
+      eq.shieldKind ??
+      (eq.shieldSpriteKey === 'offhand_buckler' ||
+      (eq.shieldName ?? '').toLowerCase().includes('broquel')
+        ? 'buckler'
+        : 'shield');
+    if (twoHanded || (strictProficiency && !canAgentUseShield(agent, shieldKind))) {
+      if (eq.shieldRarity && eq.shieldRarity !== 'Comum' && eq.shieldName) {
+        preserveRemovedEquippedItem(agent, {
+          id: `saved_shd_${agent.id}`,
+          recipeId: '',
+          name: eq.shieldName,
+          slot: 'shield',
+          shieldKind,
+          tier: 'iron',
+          rarity: eq.shieldRarity,
+          craftedByName: eq.shieldCraftedBy,
+          heirloomFromName: eq.shieldHeirloomFrom,
+          durability: eq.shieldDurability ?? 60,
+          maxDurability: eq.shieldMaxDurability ?? 60,
+          baseValue: 22,
+          price: 34,
+          bonuses: { ...(eq.shieldBonuses ?? {}) },
+          requirements: { ...(eq.shieldRequirements ?? {}) },
+          spriteKey: eq.shieldSpriteKey,
+          requiresShieldProficiency: true,
+        });
+      }
+      clearEquipmentSlotMetadata(eq, 'shield');
+      changed = true;
+    }
+  }
+
+  // 3. Sanitiza armadura incompatível com a proficiência de classe
+  if (strictProficiency && eq.armorTier !== 'none') {
+    const currentCat = inferArmorCategory({
+      armorCategory: eq.armorCategory,
+      spriteKey: eq.armorSpriteKey,
+      tier: eq.armorTier,
+      name: eq.armorName,
+    });
+    const allowed = getAllowedArmorCategoriesForAgent(agent);
+    if (!allowed.includes(currentCat)) {
+      if (eq.armorRarity && eq.armorRarity !== 'Comum' && eq.armorName) {
+        preserveRemovedEquippedItem(agent, {
+          id: `saved_arm_${agent.id}`,
+          recipeId: '',
+          name: eq.armorName,
+          slot: 'armor',
+          armorCategory: currentCat,
+          tier: eq.armorTier,
+          rarity: eq.armorRarity,
+          craftedByName: eq.armorCraftedBy,
+          heirloomFromName: eq.armorHeirloomFrom,
+          durability: eq.armorDurability ?? 60,
+          maxDurability: eq.armorMaxDurability ?? 60,
+          baseValue: eq.armorTier === 'iron' ? 32 : 18,
+          price: eq.armorTier === 'iron' ? 48 : 28,
+          bonuses: { ...(eq.armorBonuses ?? {}) },
+          requirements: { ...(eq.armorRequirements ?? {}) },
+          spriteKey: eq.armorSpriteKey,
+        });
+      }
+      clearEquipmentSlotMetadata(eq, 'armor');
+      if (allowed.includes('medium')) {
+        eq.armorTier = 'stone';
+        eq.armorCategory = 'medium';
+      } else if (allowed.includes('light')) {
+        eq.armorTier = 'wood';
+        eq.armorCategory = 'light';
+      } else {
+        eq.armorTier = 'none';
+        eq.armorCategory = 'none';
+      }
+      eq.armorRarity = eq.armorTier === 'none' ? undefined : 'Comum';
+      changed = true;
+    } else if (!eq.armorCategory) {
+      eq.armorCategory = currentCat;
+    }
+  }
+
+  if (changed) {
+    syncAgentEquipmentSlots(agent, 'all');
+    agent.maxHp = computeAgentMaxHp(agent);
+    if (agent.hp > agent.maxHp) {
+      agent.hp = agent.maxHp;
+      syncAgentHealthPct(agent);
+    }
+  }
+  return changed;
+}
+
+export function isEquipmentSlotIntact(
+  agent: Partial<Pick<Agent, 'equipment'>>,
+  slot: 'weapon' | 'armor' | 'shield'
+): boolean {
+  const eq = agent.equipment;
+  if (!eq) return true;
+  const dur =
+    slot === 'weapon'
+      ? eq.weaponDurability
+      : slot === 'armor'
+        ? eq.armorDurability
+        : eq.shieldDurability;
+  return dur === undefined || dur > 0;
+}
+
+export function getAgentDamageReduction(agent: Partial<Pick<Agent, 'equipment'>>): number {
+  const eq = agent.equipment;
+  if (!eq) return 0;
+  let dr = 0;
+  if (isEquipmentSlotIntact(agent, 'armor')) {
+    dr += eq.armorBonuses?.damageReduction ?? 0;
+  }
+  if (eq.hasShield && isEquipmentSlotIntact(agent, 'shield')) {
+    dr += eq.shieldBonuses?.damageReduction ?? 0;
+  }
+  return Math.max(0, Math.min(3, Math.floor(dr)));
+}
+
+export function getAgentColdResist(
+  agent: Partial<Pick<Agent, 'equipment' | 'equipmentSlots'>>
+): number {
+  const eq = agent.equipment;
+  const itemCold = eq && isEquipmentSlotIntact(agent, 'armor') ? (eq.armorBonuses?.coldResist ?? 0) : 0;
+  const setCold = resolveIntactExplicitSetBonuses(agent).totals.coldResist;
+  return Math.max(0, Math.min(0.65, itemCold + setCold));
+}
+
+export function getAgentMagicPowerBonus(
+  agent: Partial<Pick<Agent, 'equipment' | 'equipmentSlots'>>,
+  weaponOverride?: WeaponKind
+): number {
+  const eq = agent.equipment;
+  const weapon = weaponOverride ?? eq?.weaponKind;
+  const weaponIntact = isEquipmentSlotIntact(agent, 'weapon');
+  const itemMagic = weaponIntact
+    ? (eq?.weaponBonuses?.magicPowerBonus ?? (weapon === 'staff' ? 0.2 : 0))
+    : 0;
+  const setMagic = resolveIntactExplicitSetBonuses(agent).totals.magicPowerBonus;
+  return Math.max(0, Math.min(0.6, itemMagic + setMagic));
+}
+
+export function wearEquipmentDurability(
+  agent: Agent,
+  slot: 'weapon' | 'armor' | 'shield',
+  wear = 2,
+  world?: Pick<WorldState, 'rules'> & Partial<Pick<WorldState, 'time'>>
+): void {
+  if (world && !getWorldRules(world).durabilityEnabled) return;
+  const eq = agent.equipment;
+  if (!eq || wear <= 0) return;
+  const timeCtx = world?.time ? { time: world.time } : undefined;
+  if (slot === 'weapon' && typeof eq.weaponDurability === 'number') {
+    const prev = eq.weaponDurability;
+    const next = Math.max(0, prev - wear);
+    eq.weaponDurability = next;
+    if (next > 0) {
+      clearHeirloomBreakFlag(agent, 'weapon');
+    } else if (prev > 0 && eq.weaponHeirloomFrom) {
+      notifyHeirloomBroken(agent, 'weapon', eq.weaponHeirloomFrom, eq.weaponName, timeCtx);
+    }
+  } else if (slot === 'armor' && eq.armorTier !== 'none' && typeof eq.armorDurability === 'number') {
+    const prev = eq.armorDurability;
+    const next = Math.max(0, prev - wear);
+    eq.armorDurability = next;
+    if (next > 0) {
+      clearHeirloomBreakFlag(agent, 'armor');
+    } else if (prev > 0 && eq.armorHeirloomFrom) {
+      notifyHeirloomBroken(agent, 'armor', eq.armorHeirloomFrom, eq.armorName, timeCtx);
+    }
+  } else if (slot === 'shield' && eq.hasShield && typeof eq.shieldDurability === 'number') {
+    const prev = eq.shieldDurability;
+    const next = Math.max(0, prev - wear);
+    eq.shieldDurability = next;
+    if (next > 0) {
+      clearHeirloomBreakFlag(agent, 'shield');
+    } else if (prev > 0 && eq.shieldHeirloomFrom) {
+      notifyHeirloomBroken(agent, 'shield', eq.shieldHeirloomFrom, eq.shieldName, timeCtx);
+    }
+  }
+}
+
+export function computeAgentMaxHp(
+  agent: Pick<Agent, 'stats' | 'level' | 'innateTraits' | 'lifeStage'> &
+    Partial<Pick<Agent, 'equipment' | 'equipmentSlots' | 'race' | 'species'>>
+): number {
+  const vig = clampStat(agent.stats?.vig ?? 4);
+  const lvl = Math.max(1, Math.min(MAX_AGENT_LEVEL, Math.round(agent.level ?? 1)));
+  let raw = 12 + vig * 2 + (lvl - 1) * 4 + getRaceMaxHpBonus(agent);
+  if (agent.innateTraits?.includes('Vigoroso')) raw += 4;
+  if (agent.equipment) {
+    if (isEquipmentSlotIntact(agent, 'armor')) {
+      raw += agent.equipment.armorBonuses?.maxHpBonus ?? 0;
+    }
+    if (agent.equipment.hasShield && isEquipmentSlotIntact(agent, 'shield')) {
+      raw += agent.equipment.shieldBonuses?.maxHpBonus ?? 0;
+    }
+  }
+  raw += resolveIntactExplicitSetBonuses(agent).totals.maxHpBonus;
+  if (agent.lifeStage === 'child') return Math.max(10, Math.round(raw * 0.72));
+  if (agent.lifeStage === 'youth') return Math.max(12, Math.round(raw * 0.86));
+  if (agent.lifeStage === 'elder') return Math.max(14, Math.round(raw * 0.88));
+  return raw;
+}
+
+export function getAgentEquipmentDefense(
+  agent: Pick<Agent, 'profession' | 'lifeStage'> &
+    Partial<Pick<Agent, 'equipment' | 'heldItem'>>
+): { armorBonus: number; shieldBonus: number } {
+  const eq = agent.equipment;
+  const armorIntact = isEquipmentSlotIntact(agent, 'armor');
+  const armorBonus = !armorIntact
+    ? 0
+    : eq?.armorTier === 'iron'
+      ? 3
+      : eq?.armorTier === 'stone'
+        ? 2
+        : eq?.armorTier === 'wood'
+          ? 1
+          : 0;
+
+  const usesTwoHanded =
+    isWeaponTwoHanded(eq?.weaponKind, eq?.weaponTwoHanded, eq?.weaponSpriteKey) ||
+    agent.heldItem === 'bow' ||
+    agent.heldItem === 'crossbow' ||
+    agent.heldItem === 'greataxe';
+
+  const isBuckler =
+    eq?.shieldKind === 'buckler' || eq?.shieldSpriteKey === 'offhand_buckler';
+
+  const shieldBonus =
+    agent.lifeStage !== 'child' &&
+    agent.lifeStage !== 'youth' &&
+    Boolean(eq?.hasShield) &&
+    isEquipmentSlotIntact(agent, 'shield') &&
+    !usesTwoHanded
+      ? isBuckler
+        ? 1
+        : 2
+      : 0;
+
+  return { armorBonus, shieldBonus };
+}
+
+export function computeAgentArmorClass(
+  agent: Pick<Agent, 'stats' | 'profession' | 'lifeStage'> &
+    Partial<Pick<Agent, 'equipment' | 'equipmentSlots' | 'heldItem' | 'species' | 'level'>>
+): number {
+  const agiMod = getStatModifier(agent.stats?.agi ?? 4);
+  const { armorBonus, shieldBonus } = getAgentEquipmentDefense(agent);
+  const baseAc = 10 + armorBonus + shieldBonus + agiMod;
+
+  const eq = agent.equipment;
+  const setBonuses = resolveIntactExplicitSetBonuses(agent).totals;
+  let rarityAcBonus = setBonuses.armorClassBonus + setBonuses.dodgeBonus;
+  if (eq && isEquipmentSlotIntact(agent, 'armor')) {
+    rarityAcBonus += (eq.armorBonuses?.armorClassBonus ?? 0) + (eq.armorBonuses?.dodgeBonus ?? 0);
+  }
+  if (eq?.hasShield && isEquipmentSlotIntact(agent, 'shield')) {
+    rarityAcBonus += eq.shieldBonuses?.armorClassBonus ?? 0;
+  }
+  const rawAc =
+    rarityAcBonus <= 0
+      ? baseAc
+      : Math.min(Math.max(baseAc, PRICE_ANCHORS.humanArmorClassSoftCap), baseAc + rarityAcBonus);
+  // Bandidos de nível baixo (Nv. 1–2) em couro nunca inflam para CA 17+
+  if (agent.species === 'bandit' && (agent.level ?? 1) <= 2) {
+    return Math.min(15, rawAc);
+  }
+  return rawAc;
+}
+
+export function syncAgentHealthPct(agent: Pick<Agent, 'hp' | 'maxHp' | 'needs'>): void {
+  const maxHp = Math.max(1, agent.maxHp);
+  agent.hp = Math.max(0, Math.min(maxHp, agent.hp));
+  agent.needs.health = Math.max(0, Math.min(100, (agent.hp / maxHp) * 100));
+}
+
+export function syncAgentHpFromHealthPct(agent: Pick<Agent, 'hp' | 'maxHp' | 'needs'>): void {
+  const maxHp = Math.max(1, agent.maxHp);
+  const clampedPct = Math.max(0, Math.min(100, agent.needs.health));
+  agent.needs.health = clampedPct;
+  agent.hp = Math.max(0, Math.min(maxHp, (clampedPct / 100) * maxHp));
+}
+
+/**
+ * Aplica variação de HP absoluto (combate) mantendo `needs.health` (%) sempre sincronizado.
+ * Respeita qualquer mutação externa de `needs.health` feita antes do passo.
+ */
+export function applyAgentHpDelta(
+  agent: Pick<Agent, 'hp' | 'maxHp' | 'needs'>,
+  deltaHp: number,
+  minHpFloor = 0
+): number {
+  const maxHp = Math.max(1, agent.maxHp);
+  const expectedHp = (Math.max(0, Math.min(100, agent.needs.health)) / 100) * maxHp;
+  if (Math.abs(agent.hp - expectedHp) > 0.6) {
+    agent.hp = expectedHp;
+  }
+  const prevHp = agent.hp;
+  agent.hp = Math.max(minHpFloor, Math.min(maxHp, agent.hp + deltaHp));
+  syncAgentHealthPct(agent);
+  return agent.hp - prevHp;
+}
+
+/**
+ * Aplica cura válida e, se o agente estiver inconsciente e ficar com HP > 0,
+ * encerra o estado de inconsciência e limpa os Death Saves de forma unificada.
+ */
+export function reviveOrHealAgent(
+  agent: Agent,
+  deltaHp: number,
+  options?: {
+    reviveAction?: Agent['action'];
+    reviveActionLabel?: string;
+  }
+): { healed: number; wokeFromUnconscious: boolean } {
+  if (!agent.alive || deltaHp <= 0) {
+    return { healed: 0, wokeFromUnconscious: false };
+  }
+  const wasUnconscious = Boolean(agent.unconscious);
+  const healed = applyAgentHpDelta(agent, deltaHp);
+  if (wasUnconscious && agent.hp > 0) {
+    agent.unconscious = false;
+    agent.unconsciousTimer = 0;
+    agent.deathSaves = null;
+    agent.downedByLabel = null;
+    if (agent.action === 'unconscious') {
+      agent.action = options?.reviveAction ?? 'wandering';
+      agent.actionLabel = options?.reviveActionLabel ?? 'Recobrando forças';
+    }
+    return { healed, wokeFromUnconscious: true };
+  }
+  return { healed, wokeFromUnconscious: false };
+}
+
+function getTraitStatDeltas(
+  personality: BasePersonality,
+  innateTraits: InnateTrait[],
+  lifeStage: LifeStage
+): AgentStats {
+  const delta: AgentStats = { vig: 0, agi: 0, ast: 0, cor: 0 };
+
+  switch (personality) {
+    case 'Corajoso':
+      delta.vig += 1;
+      delta.cor += 2;
+      break;
+    case 'Cauteloso':
+      delta.agi += 1;
+      delta.ast += 1;
+      break;
+    case 'Curioso':
+      delta.ast += 2;
+      delta.agi += 1;
+      break;
+    case 'Sociável':
+      delta.cor += 2;
+      delta.ast += 1;
+      break;
+    case 'Ambicioso':
+      delta.cor += 1;
+      delta.vig += 1;
+      break;
+    case 'Pacífico':
+      delta.ast += 1;
+      delta.cor += 1;
+      break;
+  }
+
+  for (const trait of innateTraits) {
+    switch (trait) {
+      case 'Vigoroso':
+        delta.vig += 2;
+        break;
+      case 'Trabalhador':
+        delta.vig += 1;
+        break;
+      case 'Preguiçoso':
+        delta.vig -= 1;
+        break;
+      case 'Generoso':
+        delta.cor += 1;
+        break;
+      case 'Ganancioso':
+        delta.ast += 1;
+        break;
+      case 'Afinidade Mágica':
+        delta.ast += 1;
+        delta.cor += 1;
+        break;
+    }
+  }
+
+  if (lifeStage === 'child') {
+    delta.vig -= 1;
+    delta.cor -= 1;
+  } else if (lifeStage === 'youth') {
+    delta.cor -= 1;
+  } else if (lifeStage === 'elder') {
+    delta.vig -= 1;
+    delta.ast += 1;
+  }
+
+  return delta;
+}
+
+/**
+ * Gera atributos individuais (1–10) coerentes com Personalidade Base, Traços Inatos e estágio de vida.
+ */
+export function rollAgentStats(
+  personality: BasePersonality,
+  innateTraits: InnateTrait[],
+  lifeStage: LifeStage,
+  rng: () => number,
+  race: CivilizedRace = 'human'
+): AgentStats {
+  const delta = getTraitStatDeltas(personality, innateTraits, lifeStage);
+  const rollBase = () => 3 + Math.floor(rng() * 3); // 3..5
+
+  return applyRacialStatBonuses(
+    {
+      vig: clampStat(rollBase() + delta.vig),
+      agi: clampStat(rollBase() + delta.agi),
+      ast: clampStat(rollBase() + delta.ast),
+      cor: clampStat(rollBase() + delta.cor),
+    },
+    race
+  );
+}
+
+/**
+ * Herança genética de atributos (40% pai / 40% mãe / 20% variação inédita) com ajuste de traços.
+ */
+export function inheritAgentStats(
+  father: Pick<Agent, 'stats' | 'race' | 'species'> | undefined,
+  mother: Pick<Agent, 'stats' | 'race' | 'species'> | undefined,
+  personality: BasePersonality,
+  innateTraits: InnateTrait[],
+  lifeStage: LifeStage,
+  rng: () => number,
+  race: CivilizedRace = 'human'
+): AgentStats {
+  if (!father?.stats || !mother?.stats) {
+    return rollAgentStats(personality, innateTraits, lifeStage, rng, race);
+  }
+
+  const pickGene = (fv: number, mv: number): number => {
+    const roll = rng();
+    const jitter = rng() < 0.28 ? -1 : rng() > 0.72 ? 1 : 0;
+    if (roll < 0.4) return fv + jitter;
+    if (roll < 0.8) return mv + jitter;
+    return 3 + Math.floor(rng() * 4);
+  };
+
+  // Remove o bônus racial dos pais antes da mistura genética para não acumular +2 por geração
+  const fBase = removeRacialStatBonuses(father.stats, getAgentRace(father));
+  const mBase = removeRacialStatBonuses(mother.stats, getAgentRace(mother));
+  const delta = getTraitStatDeltas(personality, innateTraits, lifeStage);
+  return applyRacialStatBonuses(
+    {
+      vig: clampStat(pickGene(fBase.vig, mBase.vig) + Math.round(delta.vig * 0.5)),
+      agi: clampStat(pickGene(fBase.agi, mBase.agi) + Math.round(delta.agi * 0.5)),
+      ast: clampStat(pickGene(fBase.ast, mBase.ast) + Math.round(delta.ast * 0.5)),
+      cor: clampStat(pickGene(fBase.cor, mBase.cor) + Math.round(delta.cor * 0.5)),
+    },
+    race
+  );
+}
+
+export function hydrateLegacyAgentCombatFields(agent: Agent): AgentStats {
+  let hash = 0;
+  for (let i = 0; i < agent.id.length; i++) {
+    hash = ((hash << 5) - hash + agent.id.charCodeAt(i)) | 0;
+  }
+  const pseudo = (offset: number) => {
+    const x = Math.sin((hash + offset) * 12.9898) * 43758.5453;
+    return x - Math.floor(x);
+  };
+
+  const delta = getTraitStatDeltas(
+    agent.personality ?? 'Curioso',
+    agent.innateTraits ?? [],
+    agent.lifeStage ?? 'adult'
+  );
+  const stats: AgentStats = {
+    vig: clampStat(3 + Math.floor(pseudo(1) * 3) + delta.vig),
+    agi: clampStat(3 + Math.floor(pseudo(2) * 3) + delta.agi),
+    ast: clampStat(3 + Math.floor(pseudo(3) * 3) + delta.ast),
+    cor: clampStat(3 + Math.floor(pseudo(4) * 3) + delta.cor),
+  };
+  return applyRacialStatBonuses(stats, getAgentRace(agent));
+}
+
+/**
+ * Concede XP individual e promove Nível (1–10) com ganho orgânico de HP e atributo-chave.
+ */
+export function grantCharacterXp(
+  agent: Agent,
+  amount: number,
+  world: WorldState,
+  emitEvent?: (type: WorldEventType, message: string, target?: WorldEventTarget) => void
+): boolean {
+  if (!agent.alive || amount <= 0 || agent.level >= MAX_AGENT_LEVEL) return false;
+
+  const astBonus = 1 + getStatModifier(agent.stats.ast) * 0.05;
+  const inspirationMult =
+    agent.inspiration?.kind === 'xp_surge' && world.time.totalDays <= agent.inspiration.expiresDay
+      ? 1.5
+      : 1.0;
+  const raceXpMult = getRaceXpMultiplier(agent);
+  agent.xp += Math.max(1, Math.round(amount * astBonus * inspirationMult * raceXpMult));
+
+  let leveledUp = false;
+  while (agent.level < MAX_AGENT_LEVEL && agent.xp >= getXpForNextLevel(agent.level)) {
+    agent.xp -= getXpForNextLevel(agent.level);
+    agent.level += 1;
+    leveledUp = true;
+
+    // Crescimento coerente de atributo por profissão e nível
+    const boostOrder: Array<keyof AgentStats> =
+      agent.profession === 'Caçador'
+        ? ['agi', 'vig', 'cor', 'ast']
+        : agent.profession === 'Curandeiro'
+          ? ['ast', 'cor', 'agi', 'vig']
+          : agent.profession === 'Construtor'
+            ? ['vig', 'cor', 'ast', 'agi']
+            : agent.profession === 'Pescador'
+              ? ['agi', 'ast', 'cor', 'vig']
+              : ['vig', 'ast', 'cor', 'agi'];
+
+    const picked =
+      boostOrder.find((k, idx) => (agent.level + idx) % 2 === 0 && agent.stats[k] < MAX_STAT) ??
+      boostOrder.find((k) => agent.stats[k] < MAX_STAT);
+    if (picked) {
+      agent.stats[picked] = clampStat(agent.stats[picked] + 1);
+    }
+
+    const oldMax = agent.maxHp;
+    agent.maxHp = computeAgentMaxHp(agent);
+    const hpGain = Math.max(2, agent.maxHp - oldMax);
+    applyAgentHpDelta(agent, hpGain);
+
+    addDiaryEntry(
+      agent,
+      world.time,
+      `Alcançou o Nível ${agent.level} após suas vivências no vale.`,
+      'milestone'
+    );
+    notifyProtagonistEvent(
+      world,
+      agent,
+      'milestone',
+      `${agent.name} alcançou o Nível ${agent.level}!`
+    );
+    pushVisualEffectCue(world, {
+      kind: 'mastery_glow',
+      x: agent.x,
+      y: agent.y - 28,
+    });
+    if (emitEvent && agent.level >= 3) {
+      const homeVillage =
+        world.villages.find((v) => v.id === agent.villageId) ?? world.villages[0];
+      emitEvent(
+        'settlement',
+        `${agent.name} alcançou o Nível ${agent.level} em ${homeVillage?.name ?? 'a aldeia'}.`,
+        { agentId: agent.id, x: agent.x, y: agent.y }
+      );
+    }
+  }
+
+  return leveledUp;
+}
+
+export const UNCONSCIOUS_BASE_SECONDS = 9.5; // ~1.5h simuladas (150s = 24h)
+
+export function isAgentHoldingSunblade(agent: Partial<Pick<Agent, 'equipment'>>): boolean {
+  const eq = agent.equipment;
+  if (!eq) return false;
+  return (
+    eq.weaponSpriteKey === 'weapon_sunblade' ||
+    eq.weaponName === 'Lâmina Solar'
+  );
+}
+
+export function isMassiveBossLethalHit(
+  agent: Pick<Agent, 'maxHp'>,
+  damage: number,
+  isBoss: boolean
+): boolean {
+  return isBoss && damage >= Math.max(12, agent.maxHp * 0.85);
+}
+
+/**
+ * Concede XP de Toughness (Kenshi) ao sobreviver a quedas/combates críticos.
+ * Aumenta VIG ou COR ao atingir o limiar e pode despertar Cicatrizado/Veterano.
+ */
+export function grantToughnessAndSurvivalTraits(
+  agent: Agent,
+  world: WorldState,
+  rng: () => number,
+  xpGain = 35
+): boolean {
+  if (!agent.alive || agent.species !== 'human') return false;
+  agent.toughnessXp = (agent.toughnessXp ?? 0) + xpGain;
+  let improved = false;
+  if (agent.toughnessXp >= 70) {
+    agent.toughnessXp -= 70;
+    if (agent.stats.vig < MAX_STAT || agent.stats.cor < MAX_STAT) {
+      const targetStat: 'vig' | 'cor' =
+        agent.stats.vig <= agent.stats.cor && agent.stats.vig < MAX_STAT ? 'vig' : 'cor';
+      if (agent.stats[targetStat] < MAX_STAT) {
+        agent.stats[targetStat] = clampStat(agent.stats[targetStat] + 1);
+        const prevMax = agent.maxHp;
+        agent.maxHp = computeAgentMaxHp(agent);
+        if (agent.maxHp > prevMax) {
+          applyAgentHpDelta(agent, agent.maxHp - prevMax);
+        }
+        improved = true;
+        pushCombatTextCue(world, {
+          x: agent.x,
+          y: agent.y - 42,
+          text: `+1 ${targetStat.toUpperCase()}`,
+          outcome: 'heal',
+          targetAgentId: agent.id,
+        });
+      }
+    }
+  }
+
+  if (rng() < 0.35) {
+    addAcquiredTrait(agent, 'Cicatrizado');
+  } else if (agent.level >= 2 && rng() < 0.2) {
+    addAcquiredTrait(agent, 'Veterano');
+  }
+  return improved;
+}
+
+/**
+ * Coloca um agente humano no estado Inconsciente (Kenshi) com Death Saves D&D 5e (0/3).
+ */
+export function enterUnconsciousState(
+  agent: Agent,
+  world: WorldState,
+  attackerLabel = 'um golpe severo',
+  durationSeconds = UNCONSCIOUS_BASE_SECONDS
+): void {
+  if (!agent.alive || agent.species !== 'human' || agent.unconscious) return;
+  agent.hp = 0;
+  syncAgentHealthPct(agent);
+  agent.unconscious = true;
+  agent.unconsciousTimer = durationSeconds;
+  agent.downedByLabel = attackerLabel;
+  agent.isInsideHouse = false;
+  agent.action = 'unconscious';
+  agent.actionLabel = 'Inconsciente';
+  agent.vx = 0;
+  agent.vy = 0;
+  agent.targetPos = null;
+  agent.targetId = null;
+  agent.deathSaves = {
+    successes: 0,
+    failures: 0,
+    stable: false,
+    rollTimer: 2.2,
+  };
+
+  pushCombatTextCue(world, {
+    x: agent.x,
+    y: agent.y - 38,
+    text: 'Inconsciente!',
+    outcome: 'crit',
+    targetAgentId: agent.id,
+  });
+  notifyProtagonistEvent(
+    world,
+    agent,
+    'danger',
+    `${agent.name} caiu inconsciente após enfrentar ${attackerLabel}!`
+  );
+}
+
+/**
+ * Recupera um agente do estado Inconsciente (por estabilização, aliado de party ou Curandeiro).
+ */
+export function recoverFromUnconscious(
+  agent: Agent,
+  world: WorldState,
+  rng: () => number,
+  rescuerName?: string
+): void {
+  if (!agent.alive || !agent.unconscious) return;
+  agent.unconscious = false;
+  agent.unconsciousTimer = 0;
+  agent.deathSaves = null;
+  agent.downedByLabel = null;
+  agent.action = 'wandering';
+  agent.actionLabel = rescuerName ? `Socorrido por ${rescuerName}` : 'Recobrando forças';
+  const healHp = Math.max(2, Math.round(agent.maxHp * 0.24));
+  agent.hp = 0;
+  applyAgentHpDelta(agent, healHp);
+  grantToughnessAndSurvivalTraits(agent, world, rng, rescuerName ? 40 : 35);
+
+  addDiaryEntry(
+    agent,
+    world.time,
+    rescuerName
+      ? `Foi resgatado inconsciente por ${rescuerName} e resistiu à morte.`
+      : `Despertou após ficar inconsciente à beira da morte.`,
+    'milestone'
+  );
+  pushCombatTextCue(world, {
+    x: agent.x,
+    y: agent.y - 34,
+    text: `+${healHp} HP`,
+    outcome: 'heal',
+    targetAgentId: agent.id,
+  });
+}
+
+/**
+ * D&D 5e: golpe direto em criatura já Inconsciente aplica 1 falha de Death Save (2 se crítico).
+ * Retorna `true` se atingiu 3 falhas e morreu de fato.
+ */
+export function applyHitToUnconsciousAgent(
+  agent: Agent,
+  isCrit: boolean,
+  world: WorldState
+): boolean {
+  if (!agent.alive || !agent.unconscious) return false;
+  if (!agent.deathSaves) {
+    agent.deathSaves = { successes: 0, failures: 0, stable: false, rollTimer: 2.2 };
+  }
+  agent.deathSaves.failures = Math.min(3, agent.deathSaves.failures + (isCrit ? 2 : 1));
+  pushCombatTextCue(world, {
+    x: agent.x,
+    y: agent.y - 40,
+    text: isCrit ? '✗✗' : '✗',
+    outcome: 'crit',
+    targetAgentId: agent.id,
+  });
+  return agent.deathSaves.failures >= 3;
+}
+
+/**
+ * Avança Death Saves silenciosos e o timer de Inconsciente.
+ * Retorna `'none' | 'stabilized' | 'woke' | 'died'`.
+ */
+export function stepUnconsciousAgent(
+  agent: Agent,
+  simDt: number,
+  world: WorldState,
+  rng: () => number
+): 'none' | 'stabilized' | 'woke' | 'died' {
+  if (!agent.alive || !agent.unconscious) return 'none';
+  if (!agent.deathSaves) {
+    agent.deathSaves = { successes: 0, failures: 0, stable: false, rollTimer: 2.2 };
+  }
+
+  agent.vx = 0;
+  agent.vy = 0;
+  agent.action = 'unconscious';
+  agent.actionLabel = agent.deathSaves.stable ? 'Estabilizado (Inconsciente)' : 'Inconsciente';
+  agent.unconsciousTimer = Math.max(0, (agent.unconsciousTimer ?? UNCONSCIOUS_BASE_SECONDS) - simDt);
+
+  if (!agent.deathSaves.stable) {
+    agent.deathSaves.rollTimer -= simDt;
+    if (agent.deathSaves.rollTimer <= 0) {
+      agent.deathSaves.rollTimer = 2.2;
+      const roll = rollD20(rng);
+      if (roll === 20) {
+        recoverFromUnconscious(agent, world, rng);
+        return 'woke';
+      }
+      if (roll === 1) {
+        agent.deathSaves.failures = Math.min(3, agent.deathSaves.failures + 2);
+      } else if (roll >= 10) {
+        agent.deathSaves.successes = Math.min(3, agent.deathSaves.successes + 1);
+      } else {
+        agent.deathSaves.failures = Math.min(3, agent.deathSaves.failures + 1);
+      }
+
+      if (agent.deathSaves.failures >= 3) {
+        return 'died';
+      }
+      if (agent.deathSaves.successes >= 3) {
+        agent.deathSaves.stable = true;
+        return 'stabilized';
+      }
+    }
+  }
+
+  if (agent.unconsciousTimer <= 0) {
+    if (agent.deathSaves.stable || agent.deathSaves.successes >= agent.deathSaves.failures) {
+      recoverFromUnconscious(agent, world, rng);
+      return 'woke';
+    }
+    return 'died';
+  }
+
+  return 'none';
+}
+
+export { UNIQUE_SUNBLADE_ID };
+
+export function getHunterWeapon(
+  agent: Pick<Agent, 'profession' | 'mastery' | 'stats' | 'lifeStage'> &
+    Partial<Pick<Agent, 'equipment'>>
+): WeaponKind {
+  if (agent.lifeStage === 'child' || agent.lifeStage === 'youth') return 'spear';
+  const eqWeapon = agent.equipment?.weaponKind;
+  if (eqWeapon === 'crossbow') return 'crossbow';
+  const agi = agent.stats?.agi ?? 4;
+  if (
+    agent.profession === 'Caçador' &&
+    (eqWeapon === 'bow' ||
+      agent.mastery === 'Experiente' ||
+      agent.mastery === 'Mestre' ||
+      agi >= 6)
+  ) {
+    return 'bow';
+  }
+  if (eqWeapon && eqWeapon !== 'bow') {
+    return eqWeapon;
+  }
+  return 'spear';
+}
+
+export function getAnimalCombatProfile(species: AnimalSpecies): {
+  armorClass: number;
+  attackBonus: number;
+  damageDie: number;
+  damageBonus: number;
+  cooldown: number;
+} {
+  switch (species) {
+    case 'rabbit':
+      return { armorClass: 12, attackBonus: 0, damageDie: 1, damageBonus: 0, cooldown: 2.0 };
+    case 'deer':
+      return { armorClass: 12, attackBonus: 2, damageDie: 4, damageBonus: 0, cooldown: 1.65 };
+    case 'boar':
+    default:
+      return { armorClass: 11, attackBonus: 3, damageDie: 4, damageBonus: 1, cooldown: 1.55 };
+  }
+}
+
+export function rollD20(rng: () => number): number {
+  return 1 + Math.floor(rng() * 20);
+}
+
+export function rollDie(sides: number, rng: () => number): number {
+  return 1 + Math.floor(rng() * Math.max(1, sides));
+}
+
+export type RollAdvantageMode = 'normal' | 'advantage' | 'disadvantage';
+
+export interface AttackResolution {
+  d20: number;
+  total: number;
+  outcome: Exclude<CombatOutcomeKind, 'heal'>;
+  damage: number;
+  advantageUsed?: RollAdvantageMode;
+}
+
+/**
+ * Resolução D&D 5e enxuta:
+ * - Suporta Vantagem (`2d20` maior) e Desvantagem (`2d20` menor)
+ * - `20` natural = crítico automático (dobra o dado de dano)
+ * - `1` natural = falha crítica (erro automático)
+ * - `total >= targetAc` = acerto (`damageDie + damageBonus`)
+ * - `total < targetAc` = diferencia `'block'` (armadura/escudo segurou), `'dodge'` (AGI segurou) ou `'miss'`
+ */
+export function resolveAttackRoll(
+  params: {
+    attackBonus: number;
+    damageDie: number;
+    damageBonus: number;
+    targetAc: number;
+    targetArmorAndShield?: number;
+    targetAgiMod?: number;
+    advantage?: RollAdvantageMode;
+    /** Limiar mínimo do d20 para crítico (padrão 20; Machado de Batalha 18/19) */
+    critMinRoll?: number;
+  },
+  rng: () => number
+): AttackResolution {
+  const mode: RollAdvantageMode = params.advantage ?? 'normal';
+  const r1 = rollD20(rng);
+  const d20 =
+    mode === 'advantage'
+      ? Math.max(r1, rollD20(rng))
+      : mode === 'disadvantage'
+        ? Math.min(r1, rollD20(rng))
+        : r1;
+  const total = d20 + params.attackBonus;
+
+  if (d20 === 1) {
+    return { d20, total, outcome: 'miss', damage: 0, advantageUsed: mode };
+  }
+
+  const critMin = Math.max(17, Math.min(20, params.critMinRoll ?? 20));
+  if (d20 >= critMin) {
+    const rawDmg =
+      rollDie(params.damageDie, rng) +
+      rollDie(params.damageDie, rng) +
+      params.damageBonus;
+    return { d20, total, outcome: 'crit', damage: Math.max(1, rawDmg), advantageUsed: mode };
+  }
+
+  if (total >= params.targetAc) {
+    const rawDmg = rollDie(params.damageDie, rng) + params.damageBonus;
+    return { d20, total, outcome: 'hit', damage: Math.max(1, rawDmg), advantageUsed: mode };
+  }
+
+  const armorAndShield = params.targetArmorAndShield ?? 0;
+  const agiMod = params.targetAgiMod ?? 0;
+  const baseAc = 10;
+
+  if (armorAndShield > 0 && total >= baseAc + agiMod) {
+    return { d20, total, outcome: 'block', damage: 0, advantageUsed: mode };
+  }
+  if (total >= baseAc) {
+    return { d20, total, outcome: 'dodge', damage: 0, advantageUsed: mode };
+  }
+  return { d20, total, outcome: 'miss', damage: 0, advantageUsed: mode };
+}
+
+export function pushVisualEffectCue(
+  world: WorldState,
+  cue: VisualEffectCue
+): void {
+  world.pendingEffects.push(cue);
+  if (world.pendingEffects.length > 60) {
+    world.pendingEffects.splice(0, world.pendingEffects.length - 60);
+  }
+}
+
+export function pushCombatTextCue(
+  world: WorldState,
+  cue: Omit<CombatTextCue, 'id'>
+): void {
+  world.pendingCombatTexts.push({
+    id: world.nextId++,
+    ...cue,
+  });
+  if (world.pendingCombatTexts.length > 24) {
+    world.pendingCombatTexts.splice(0, world.pendingCombatTexts.length - 24);
+  }
+}
+
+export const SURFACE_VFX_MAX_QUEUE = 48;
+
+export function pushSurfaceCombatVfxCue(
+  world: WorldState,
+  cue: SurfaceCombatVfxCue
+): void {
+  if (!world.pendingSurfaceVfx) {
+    world.pendingSurfaceVfx = [];
+  }
+  world.pendingSurfaceVfx.push(cue);
+  if (world.pendingSurfaceVfx.length > SURFACE_VFX_MAX_QUEUE) {
+    world.pendingSurfaceVfx.splice(0, world.pendingSurfaceVfx.length - SURFACE_VFX_MAX_QUEUE);
+  }
+}
+
+export function resolveWeaponVfxKind(
+  weapon: WeaponKind | undefined,
+  isRanged = false,
+  isMagic = false
+): SurfaceCombatVfxKind {
+  if (isMagic || weapon === 'staff') return 'magic_cast';
+  if (isRanged || weapon === 'bow' || weapon === 'crossbow' || weapon === 'spear' || weapon === 'dagger') {
+    return 'pierce_thrust';
+  }
+  if (weapon === 'greataxe' || weapon === 'mace') {
+    return 'heavy_impact';
+  }
+  return 'slash';
+}
+
+export interface HeroAttackMetrics {
+  weapon: WeaponKind;
+  isRanged: boolean;
+  isBowAttack: boolean;
+  isMeleeAttack: boolean;
+  usesAgi: boolean;
+  usesAst: boolean;
+  attrMod: number;
+  masteryBonus: number;
+  levelBonus: number;
+  baseDie: number;
+  attackBonus: number;
+  damageBonus: number;
+  critChanceBonus: number;
+  critMinRoll: number;
+  armorPiercing: number;
+  magicPowerBonus: number;
+  sunbladeEquipped: boolean;
+  sunbladeUndeadDamageBonus: number;
+  specialEffect: NonNullable<Agent['equipment']>['specialItem'] extends infer _S
+    ? 'lifesteal' | 'fire_damage' | 'thorns' | 'swift' | null
+    : null;
+}
+
+/**
+ * Resolve de forma unificada todas as métricas ofensivas D&D de um herói/habitante
+ * (superfície + masmorras profundas), incluindo `AGI`, `AST`, `critChanceBonus`,
+ * `armorPiercing`, `magicPowerBonus`, `specialEffect` e `Lâmina Solar`.
+ */
+export function resolveHeroAttackMetrics(
+  attacker: Agent,
+  options?: {
+    weaponOverride?: WeaponKind;
+    isTargetUndead?: boolean;
+    isDarkCombat?: boolean;
+  }
+): HeroAttackMetrics {
+  const eq = attacker.equipment;
+  const weapon: WeaponKind =
+    options?.weaponOverride ??
+    eq?.weaponKind ??
+    (attacker.heldItem === 'bow'
+      ? 'bow'
+      : attacker.heldItem === 'crossbow'
+        ? 'crossbow'
+        : attacker.heldItem === 'greataxe'
+          ? 'greataxe'
+          : attacker.heldItem === 'staff'
+            ? 'staff'
+            : 'sword');
+
+  const isRanged = weapon === 'bow' || weapon === 'crossbow';
+  const isBowAttack = weapon === 'bow';
+  const isMeleeAttack =
+    !isRanged &&
+    weapon !== 'staff' &&
+    attacker.guildClass !== 'Arqueiro' &&
+    attacker.guildClass !== 'Mago';
+
+  const usesAst =
+    (weapon === 'staff' || attacker.guildClass === 'Mago') &&
+    (attacker.guildClass === 'Mago' ||
+      attacker.guildClass === 'Clérigo' ||
+      (attacker.stats?.ast ?? 4) > (attacker.stats?.vig ?? 4));
+  const usesAgi =
+    !usesAst &&
+    (weapon === 'bow' ||
+      weapon === 'dagger' ||
+      (weapon === 'crossbow' &&
+        !(attacker.race === 'dwarf' && (attacker.stats?.vig ?? 4) > (attacker.stats?.agi ?? 4))) ||
+      ((attacker.guildClass === 'Ladrão' || attacker.guildClass === 'Arqueiro') &&
+        (attacker.stats?.agi ?? 4) >= (attacker.stats?.vig ?? 4)));
+
+  const attrVal = usesAst
+    ? (attacker.stats?.ast ?? 4)
+    : usesAgi
+      ? (attacker.stats?.agi ?? 4)
+      : (attacker.stats?.vig ?? 4);
+  const attrMod = getStatModifier(attrVal);
+  const masteryBonus =
+    attacker.mastery === 'Mestre' ? 2 : attacker.mastery === 'Experiente' ? 1 : 0;
+  const levelBonus = Math.floor((attacker.level ?? 1) / 2);
+
+  const sunbladeEquipped = isAgentHoldingSunblade(attacker);
+  const tier = eq?.weaponTier ?? 'wood';
+  const baseDie = sunbladeEquipped
+    ? 10
+    : eq?.weaponDamageDie
+      ? eq.weaponDamageDie
+      : weapon === 'greataxe'
+        ? 10
+        : weapon === 'crossbow'
+          ? 8
+          : weapon === 'staff' || (weapon === 'spear' && tier !== 'iron')
+            ? 6
+            : tier === 'iron'
+              ? 8
+              : tier === 'stone'
+                ? 6
+                : 4;
+
+  const weaponAtkBonus =
+    weapon === 'sword' || weapon === 'dagger' || weapon === 'spear' ? 1 : 0;
+  const weaponDmgBonus = weapon === 'mace' || weapon === 'sword' || weapon === 'greataxe' ? 1 : 0;
+
+  const weaponIntact = isEquipmentSlotIntact(attacker, 'weapon');
+  const forgedAtkBonus = weaponIntact ? (eq?.weaponBonuses?.attackBonus ?? 0) : 0;
+  const forgedDmgBonus = weaponIntact ? (eq?.weaponBonuses?.damageBonus ?? 0) : 0;
+  const critChanceBonus = weaponIntact
+    ? (eq?.weaponBonuses?.critChanceBonus ?? (weapon === 'greataxe' ? 0.1 : 0))
+    : 0;
+  const critMinRoll =
+    critChanceBonus > 0 ? Math.max(18, 20 - Math.round(critChanceBonus * 20)) : 20;
+  const armorPiercing = weaponIntact
+    ? (eq?.weaponBonuses?.armorPiercing ?? (weapon === 'crossbow' ? 1 : 0))
+    : 0;
+  const setBonuses = resolveIntactExplicitSetBonuses(attacker).totals;
+  const magicPowerBonus = getAgentMagicPowerBonus(attacker, weapon);
+
+  const raceDarknessAtk =
+    options?.isDarkCombat !== undefined
+      ? getDarknessCombatAttackDelta(attacker, options.isDarkCombat)
+      : 0;
+  const raceWeaponAtk = isBowAttack ? getRaceBowAttackBonus(attacker) : 0;
+  const raceWeaponDmg =
+    (isBowAttack ? getRaceBowDamageBonus(attacker) : 0) +
+    getRaceMeleeDamageBonus(attacker, !isRanged);
+  const sunbladeUndeadDamageBonus = sunbladeEquipped && options?.isTargetUndead ? 2 : 0;
+
+  const attackBonus =
+    attrMod +
+    masteryBonus +
+    weaponAtkBonus +
+    forgedAtkBonus +
+    raceDarknessAtk +
+    raceWeaponAtk +
+    (hasInnateTrait(attacker, 'Vigoroso') && !usesAgi && !usesAst ? 1 : 0);
+
+  const armorDmgBonus = isEquipmentSlotIntact(attacker, 'armor')
+    ? (eq?.armorBonuses?.damageBonus ?? 0)
+    : 0;
+  const damageBonus =
+    Math.max(1, Math.floor(attrMod * 0.8)) +
+    weaponDmgBonus +
+    forgedDmgBonus +
+    armorDmgBonus +
+    setBonuses.damageBonus +
+    raceWeaponDmg +
+    (sunbladeEquipped ? 2 : 0) +
+    sunbladeUndeadDamageBonus;
+
+  return {
+    weapon,
+    isRanged,
+    isBowAttack,
+    isMeleeAttack,
+    usesAgi,
+    usesAst,
+    attrMod,
+    masteryBonus,
+    levelBonus,
+    baseDie,
+    attackBonus,
+    damageBonus,
+    critChanceBonus,
+    critMinRoll,
+    armorPiercing,
+    magicPowerBonus,
+    sunbladeEquipped,
+    sunbladeUndeadDamageBonus,
+    specialEffect: eq?.specialItem?.effect ?? null,
+  };
+}
+
+function getRarityScore(rarity?: string): number {
+  if (rarity === 'Único') return 50;
+  if (rarity === 'Lendário') return 30;
+  if (rarity === 'Raro') return 16;
+  return 6;
+}
+
+function getTierScore(tier?: EquipmentTier | ArmorTier): number {
+  if (tier === 'iron') return 12;
+  if (tier === 'stone') return 6;
+  if (tier === 'wood') return 2;
+  return 0;
+}
+
+function getClassItemAffinityScore(
+  agent: Pick<Agent, 'guildClass' | 'profession'>,
+  item: {
+    slot: CraftedItem['slot'];
+    weaponKind?: WeaponKind;
+    spriteKey?: string;
+    armorCategory?: ArmorCategory;
+    shieldKind?: ShieldKind;
+    bonuses?: Partial<{
+      dodgeBonus: number;
+      magicPowerBonus: number;
+      critChanceBonus: number;
+      armorPiercing: number;
+    }>;
+  }
+): number {
+  const cls = agent.guildClass;
+  let score = 0;
+  if (item.slot === 'weapon') {
+    if (cls === 'Mago' && item.weaponKind === 'staff') score += 14;
+    else if (cls === 'Clérigo' && (item.weaponKind === 'mace' || item.weaponKind === 'staff')) score += 10;
+    else if (cls === 'Arqueiro' && (item.weaponKind === 'bow' || item.weaponKind === 'crossbow')) score += 12;
+    else if (cls === 'Ladrão' && item.weaponKind === 'dagger') score += 10;
+    else if (
+      (cls === 'Cavaleiro' || cls === 'Paladino') &&
+      (item.weaponKind === 'sword' || item.weaponKind === 'greataxe' || item.weaponKind === 'spear')
+    ) {
+      score += 8;
+    } else if (!cls && agent.profession === 'Caçador' && (item.weaponKind === 'bow' || item.weaponKind === 'crossbow')) {
+      score += 8;
+    }
+    if ((cls === 'Mago' || cls === 'Clérigo') && (item.bonuses?.magicPowerBonus ?? 0) > 0) {
+      score += 6;
+    }
+  } else if (item.slot === 'armor') {
+    if ((cls === 'Ladrão' || cls === 'Arqueiro') && item.armorCategory === 'light') score += 8;
+    if ((cls === 'Ladrão' || cls === 'Arqueiro') && (item.bonuses?.dodgeBonus ?? 0) > 0) score += 6;
+    if (cls === 'Clérigo' && item.armorCategory === 'medium') score += 8;
+    if ((cls === 'Cavaleiro' || cls === 'Paladino') && item.armorCategory === 'heavy') score += 8;
+  } else if (item.slot === 'shield') {
+    if (cls === 'Clérigo' && item.shieldKind === 'buckler') score += 8;
+  }
+  return score;
+}
+
+/**
+ * Pontuação unificada de valor de item forjado/dropado por classe e atributos reais
+ * (usada tanto na Barraca da Vila quanto na coleta de `LootPouch`).
+ */
+export function scoreCraftedItemForAgent(agent: Pick<Agent, 'guildClass' | 'profession'>, item: CraftedItem): number {
+  const r = getRarityScore(item.rarity);
+  const t = getTierScore(item.tier);
+  const b =
+    (item.bonuses.attackBonus ?? 0) * 4 +
+    (item.bonuses.damageBonus ?? 0) * 4 +
+    (item.bonuses.maxHpBonus ?? 0) +
+    (item.bonuses.damageReduction ?? 0) * 5 +
+    (item.bonuses.armorClassBonus ?? 0) * 4 +
+    (item.bonuses.dodgeBonus ?? 0) * 6 +
+    (item.bonuses.magicPowerBonus ?? 0) * 25 +
+    (item.bonuses.critChanceBonus ?? 0) * 40 +
+    (item.bonuses.armorPiercing ?? 0) * 5 +
+    (item.slot === 'weapon' ? Math.max(0, (item.damageDie ?? 6) - 6) * 2 : 0);
+  const affinity = getClassItemAffinityScore(agent, {
+    slot: item.slot,
+    weaponKind: item.weaponKind,
+    spriteKey: item.spriteKey,
+    armorCategory: inferArmorCategory(item),
+    shieldKind: item.shieldKind,
+    bonuses: item.bonuses,
+  });
+  return r + t + b + affinity;
+}
+
+export function scoreEquippedSlotForAgent(
+  agent: Pick<Agent, 'guildClass' | 'profession' | 'equipment'>,
+  slot: CraftedItem['slot']
+): number {
+  const eq = agent.equipment;
+  if (!eq) return 0;
+  if (slot === 'weapon') {
+    const r = getRarityScore(eq.weaponRarity);
+    const t = getTierScore(eq.weaponTier);
+    const b =
+      (eq.weaponBonuses?.attackBonus ?? 0) * 4 +
+      (eq.weaponBonuses?.damageBonus ?? 0) * 4 +
+      (eq.weaponBonuses?.magicPowerBonus ?? 0) * 25 +
+      (eq.weaponBonuses?.critChanceBonus ?? 0) * 40 +
+      (eq.weaponBonuses?.armorPiercing ?? 0) * 5 +
+      Math.max(0, (eq.weaponDamageDie ?? (eq.weaponTier === 'iron' ? 8 : eq.weaponTier === 'stone' ? 6 : 4)) - 6) * 2;
+    const affinity = getClassItemAffinityScore(agent, {
+      slot: 'weapon',
+      weaponKind: eq.weaponKind,
+      spriteKey: eq.weaponSpriteKey,
+      bonuses: eq.weaponBonuses,
+    });
+    return r + t + b + affinity;
+  }
+  if (slot === 'armor') {
+    if (eq.armorTier === 'none') return 0;
+    const r = getRarityScore(eq.armorRarity);
+    const t = getTierScore(eq.armorTier);
+    const b =
+      (eq.armorBonuses?.maxHpBonus ?? 0) +
+      (eq.armorBonuses?.damageReduction ?? 0) * 5 +
+      (eq.armorBonuses?.armorClassBonus ?? 0) * 4 +
+      (eq.armorBonuses?.dodgeBonus ?? 0) * 6;
+    const affinity = getClassItemAffinityScore(agent, {
+      slot: 'armor',
+      spriteKey: eq.armorSpriteKey,
+      armorCategory: inferArmorCategory({
+        armorCategory: eq.armorCategory,
+        spriteKey: eq.armorSpriteKey,
+        tier: eq.armorTier,
+        name: eq.armorName,
+      }),
+      bonuses: eq.armorBonuses,
+    });
+    return r + t + b + affinity;
+  }
+  if (slot === 'shield') {
+    if (!eq.hasShield) return 0;
+    const r = getRarityScore(eq.shieldRarity);
+    const base = eq.shieldKind === 'buckler' || eq.shieldSpriteKey === 'offhand_buckler' ? 6 : 10;
+    const b =
+      (eq.shieldBonuses?.damageReduction ?? 0) * 5 +
+      (eq.shieldBonuses?.maxHpBonus ?? 0) +
+      (eq.shieldBonuses?.armorClassBonus ?? 0) * 4;
+    const affinity = getClassItemAffinityScore(agent, {
+      slot: 'shield',
+      shieldKind: eq.shieldKind ?? (eq.shieldSpriteKey === 'offhand_buckler' ? 'buckler' : 'shield'),
+      spriteKey: eq.shieldSpriteKey,
+      bonuses: eq.shieldBonuses,
+    });
+    return r + base + b + affinity;
+  }
+  return 999;
+}
+
+export function resolveAgentWeaponAttack(
+  attacker: Agent,
+  targetAnimal: Animal,
+  weapon: WeaponKind,
+  world: WorldState,
+  rng: () => number
+): AttackResolution {
+  const metrics = resolveHeroAttackMetrics(attacker, { weaponOverride: weapon });
+
+  const advantage: RollAdvantageMode =
+    attacker.needs.energy < 15 || (attacker.slowTimer ?? 0) > 0
+      ? 'disadvantage'
+      : attacker.acquiredTraits.includes('Veterano') && attacker.profession === 'Caçador'
+        ? 'advantage'
+        : 'normal';
+
+  const rawTargetAc = targetAnimal.armorClass || 11;
+  const effectiveTargetAc =
+    metrics.armorPiercing > 0 && rawTargetAc <= 15
+      ? Math.max(10, rawTargetAc - metrics.armorPiercing)
+      : rawTargetAc;
+
+  const res = resolveAttackRoll(
+    {
+      attackBonus: metrics.attackBonus,
+      damageDie: metrics.baseDie,
+      damageBonus: metrics.damageBonus,
+      targetAc: effectiveTargetAc,
+      targetArmorAndShield: 0,
+      targetAgiMod: targetAnimal.species === 'rabbit' ? 2 : 1,
+      advantage,
+      critMinRoll: metrics.critMinRoll,
+    },
+    rng
+  );
+  wearEquipmentDurability(attacker, 'weapon', 1, world);
+
+  if (metrics.isRanged) {
+    pushVisualEffectCue(world, {
+      kind: 'arrow_shot',
+      x: attacker.x + attacker.facing * 8,
+      y: attacker.y - 22,
+      toX: targetAnimal.x,
+      toY: targetAnimal.y - 10,
+      direction: attacker.facing,
+    });
+  }
+
+  const specialEffect = attacker.equipment?.specialItem?.effect;
+  let totalDamage = res.damage;
+
+  if (totalDamage > 0) {
+    if (specialEffect === 'fire_damage' && isEquipmentSlotIntact(attacker, 'weapon')) {
+      const fireBonus = rollDie(4, rng);
+      totalDamage += fireBonus;
+      pushVisualEffectCue(world, {
+        kind: 'heal_sparkle',
+        x: targetAnimal.x,
+        y: targetAnimal.y - 12,
+        color: '#E67E22',
+      });
+    }
+
+    targetAnimal.health = Math.max(0, targetAnimal.health - totalDamage);
+    targetAnimal.hitAnimTimer = 0.28;
+    pushCombatTextCue(world, {
+      x: targetAnimal.x,
+      y: targetAnimal.y - 24,
+      text: res.outcome === 'crit' ? `-${totalDamage}!` : `-${totalDamage}`,
+      outcome: res.outcome,
+      targetAgentId: attacker.id,
+    });
+    if (!attacker.inDungeonId) {
+      pushSurfaceCombatVfxCue(world, {
+        kind: resolveWeaponVfxKind(metrics.weapon, metrics.isRanged, false),
+        x: attacker.x,
+        y: attacker.y,
+        targetX: targetAnimal.x,
+        targetY: targetAnimal.y,
+        facing: targetAnimal.x >= attacker.x ? 1 : -1,
+        isCrit: res.outcome === 'crit',
+        element: specialEffect === 'fire_damage' ? 'fire' : undefined,
+      });
+    }
+
+    if (specialEffect === 'lifesteal' && attacker.hp < attacker.maxHp) {
+      const healed = applyAgentHpDelta(attacker, 2);
+      if (healed > 0) {
+        pushCombatTextCue(world, {
+          x: attacker.x,
+          y: attacker.y - 36,
+          text: `+${Math.round(healed)}`,
+          outcome: 'heal',
+          targetAgentId: attacker.id,
+        });
+        if (!attacker.inDungeonId) {
+          pushSurfaceCombatVfxCue(world, {
+            kind: 'heal_blessing',
+            x: attacker.x,
+            y: attacker.y,
+            targetX: attacker.x,
+            targetY: attacker.y,
+            element: 'holy',
+            targetEntityId: attacker.id,
+          });
+        }
+      }
+    }
+  } else {
+    pushCombatTextCue(world, {
+      x: targetAnimal.x,
+      y: targetAnimal.y - 22,
+      text: res.outcome === 'dodge' ? 'Esquiva' : 'Errou',
+      outcome: res.outcome,
+      targetAgentId: attacker.id,
+    });
+    if (!attacker.inDungeonId && res.outcome === 'dodge') {
+      pushSurfaceCombatVfxCue(world, {
+        kind: 'dodge_ghost',
+        x: attacker.x,
+        y: attacker.y,
+        targetX: targetAnimal.x,
+        targetY: targetAnimal.y,
+        facing: targetAnimal.facing,
+      });
+    }
+  }
+
+  return {
+    ...res,
+    damage: totalDamage,
+  };
+}
+
+export function resolveAnimalRetaliationAttack(
+  animal: Animal,
+  defender: Agent,
+  world: WorldState,
+  rng: () => number
+): { resolution: AttackResolution; preventedDeath: boolean; died: boolean } {
+  const profile = getAnimalCombatProfile(animal.species);
+  const targetAc = computeAgentArmorClass(defender);
+  const { armorBonus, shieldBonus } = getAgentEquipmentDefense(defender);
+  const agiMod = getStatModifier(defender.stats.agi);
+
+  const res = resolveAttackRoll(
+    {
+      attackBonus: profile.attackBonus,
+      damageDie: profile.damageDie,
+      damageBonus: profile.damageBonus,
+      targetAc,
+      targetArmorAndShield: armorBonus + shieldBonus,
+      targetAgiMod: agiMod,
+    },
+    rng
+  );
+
+  if (res.damage <= 0) {
+    pushCombatTextCue(world, {
+      x: defender.x,
+      y: defender.y - 34,
+      text:
+        res.outcome === 'block'
+          ? 'Bloqueio'
+          : res.outcome === 'dodge'
+            ? 'Esquiva'
+            : 'Errou',
+      outcome: res.outcome,
+      targetAgentId: defender.id,
+    });
+    if (!defender.inDungeonId && (res.outcome === 'block' || res.outcome === 'dodge')) {
+      pushSurfaceCombatVfxCue(world, {
+        kind: res.outcome === 'block' ? 'block_parry' : 'dodge_ghost',
+        x: animal.x,
+        y: animal.y,
+        targetX: defender.x,
+        targetY: defender.y,
+        facing: defender.facing,
+        targetEntityId: defender.id,
+      });
+    }
+    return { resolution: res, preventedDeath: false, died: false };
+  }
+
+  const aliveCount = world.agents.filter((a) => a.alive && a.species === 'human').length;
+  const lowPopProtected =
+    getWorldRules(world).earlyDeathProtection &&
+    defender.species === 'human' &&
+    aliveCount <= LOW_POP_PROTECTION_MAX_ALIVE;
+  const minFloor = lowPopProtected
+    ? Math.max(1, Math.ceil((defender.maxHp * LOW_POP_SAFE_HP_FLOOR_PCT) / 100))
+    : 0;
+
+  const dr = getAgentDamageReduction(defender);
+  const effectiveDamage = Math.max(1, res.damage - dr);
+  wearEquipmentDurability(defender, 'armor', 1, world);
+  if (defender.equipment?.hasShield) wearEquipmentDurability(defender, 'shield', 1, world);
+
+  const expectedHp = (Math.max(0, Math.min(100, defender.needs.health)) / 100) * defender.maxHp;
+  const rawRemaining = (Math.abs(defender.hp - expectedHp) > 0.6 ? expectedHp : defender.hp) - effectiveDamage;
+  const preventedDeath = lowPopProtected && rawRemaining <= minFloor;
+
+  applyAgentHpDelta(defender, -effectiveDamage, minFloor);
+
+  pushCombatTextCue(world, {
+    x: defender.x,
+    y: defender.y - 34,
+    text: res.outcome === 'crit' ? `-${effectiveDamage}!` : `-${effectiveDamage}`,
+    outcome: res.outcome,
+    targetAgentId: defender.id,
+  });
+  if (!defender.inDungeonId) {
+    pushSurfaceCombatVfxCue(world, {
+      kind: animal.species === 'boar' ? 'heavy_impact' : 'slash',
+      x: animal.x,
+      y: animal.y,
+      targetX: defender.x,
+      targetY: defender.y,
+      facing: defender.x >= animal.x ? 1 : -1,
+      isCrit: res.outcome === 'crit',
+      targetEntityId: defender.id,
+    });
+  }
+
+  if (
+    defender.equipment?.specialItem?.effect === 'thorns' &&
+    defender.equipment.hasShield &&
+    isEquipmentSlotIntact(defender, 'shield') &&
+    animal.health > 0
+  ) {
+    const reflected = rollDie(2, rng);
+    animal.health = Math.max(0, animal.health - reflected);
+    pushCombatTextCue(world, {
+      x: animal.x,
+      y: animal.y - 22,
+      text: `-${reflected}`,
+      outcome: 'hit',
+      targetAgentId: defender.id,
+    });
+  }
+
+  if (defender.unconscious) {
+    if (lowPopProtected) {
+      return { resolution: res, preventedDeath: true, died: false };
+    }
+    const killedWhileDown = applyHitToUnconsciousAgent(defender, res.outcome === 'crit', world);
+    return { resolution: res, preventedDeath: false, died: killedWhileDown };
+  }
+
+  let died = false;
+  if (!lowPopProtected && defender.hp <= 0) {
+    if (!tryTriggerRelentlessEndurance(defender, world, lowPopProtected)) {
+      const speciesLabel = animal.species === 'boar' ? 'um javali' : 'um animal selvagem';
+      enterUnconsciousState(defender, world, speciesLabel);
+    }
+    died = false;
+  }
+  return { resolution: res, preventedDeath, died };
+}
+
+export interface GuildSkillRollOutcome {
+  skillUsed: GuildClass | null;
+  effectiveAdvantage: RollAdvantageMode;
+  physicalBonusDamage: number;
+  arcaneMagicDamage: number;
+  cauterizeTroll: boolean;
+  applyTargetDisadvantageSec: number;
+  paladinSelfHeal: number;
+  emitArrowShot: boolean;
+  emitMagicBolt: boolean;
+  cooldownSec: number;
+}
+
+/**
+ * Avalia e aciona a habilidade ativa das 6 classes da Guilda (CD 8–12s), mantendo CA <= 16.
+ * Centralizada em combat.ts para evitar duplicação entre combate vs monstros e vs goblins.
+ * Quando `deferCooldown` é `true`, o chamador deve aplicar `cooldownSec` apenas após confirmar acerto.
+ */
+export function prepareGuildClassSkillOnAttack(params: {
+  attacker: Agent;
+  hasFlankingAlly: boolean;
+  isTargetUndead: boolean;
+  baseAdvantage: RollAdvantageMode;
+  rng: () => number;
+  deferCooldown?: boolean;
+}): GuildSkillRollOutcome {
+  const { attacker, hasFlankingAlly, isTargetUndead, baseAdvantage, rng, deferCooldown = false } = params;
+  const result: GuildSkillRollOutcome = {
+    skillUsed: null,
+    effectiveAdvantage: baseAdvantage,
+    physicalBonusDamage: 0,
+    arcaneMagicDamage: 0,
+    cauterizeTroll: false,
+    applyTargetDisadvantageSec: 0,
+    paladinSelfHeal: 0,
+    emitArrowShot: false,
+    emitMagicBolt: false,
+    cooldownSec: 0,
+  };
+
+  if (!attacker.guildMember || !attacker.guildClass || (attacker.classSkillCooldown ?? 0) > 0) {
+    return result;
+  }
+
+  switch (attacker.guildClass) {
+    case 'Cavaleiro': {
+      result.skillUsed = 'Cavaleiro';
+      result.physicalBonusDamage = rollDie(4, rng);
+      result.applyTargetDisadvantageSec = 3;
+      result.cooldownSec = 10;
+      break;
+    }
+    case 'Arqueiro': {
+      result.skillUsed = 'Arqueiro';
+      result.effectiveAdvantage = baseAdvantage === 'disadvantage' ? 'normal' : 'advantage';
+      result.physicalBonusDamage = 2;
+      result.emitArrowShot = true;
+      result.cooldownSec = 9;
+      break;
+    }
+    case 'Mago': {
+      result.skillUsed = 'Mago';
+      const baseMagic = rollDie(6, rng) + getStatModifier(attacker.stats.ast);
+      const staffMult = 1 + getAgentMagicPowerBonus(attacker);
+      result.arcaneMagicDamage = Math.max(1, Math.round(baseMagic * staffMult));
+      result.cauterizeTroll = true;
+      result.emitMagicBolt = true;
+      result.cooldownSec = 8;
+      break;
+    }
+    case 'Paladino': {
+      result.skillUsed = 'Paladino';
+      result.physicalBonusDamage = rollDie(6, rng) + (isTargetUndead ? 2 : 0);
+      result.paladinSelfHeal = rollDie(4, rng);
+      result.cooldownSec = 12;
+      break;
+    }
+    case 'Ladrão': {
+      if (hasFlankingAlly || baseAdvantage === 'advantage') {
+        result.skillUsed = 'Ladrão';
+        result.physicalBonusDamage = rollDie(6, rng);
+        result.cooldownSec = 8;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  if (!deferCooldown && result.cooldownSec > 0) {
+    attacker.classSkillCooldown = result.cooldownSec;
+  }
+
+  return result;
+}
+
+/**
+ * Habilidade ativa do Clérigo: Prece de Cura (CD 10s, cura 1d8 + mod(COR) no aliado mais ferido a <= 180px).
+ */
+export function tryCastClericHealingPrayer(
+  cleric: Agent,
+  world: WorldState,
+  rng: () => number,
+  options?: {
+    allowSameDungeonRoom?: boolean;
+    roomMemberIds?: string[];
+    onHealed?: (target: Agent, amount: number) => void;
+  }
+): Agent | null {
+  const allowDungeonRoom = Boolean(options?.allowSameDungeonRoom);
+  if (
+    !cleric.alive ||
+    cleric.unconscious ||
+    cleric.isInsideHouse ||
+    cleric.species !== 'human' ||
+    !cleric.guildMember ||
+    cleric.guildClass !== 'Clérigo' ||
+    (cleric.classSkillCooldown ?? 0) > 0 ||
+    (!allowDungeonRoom && cleric.inDungeonId)
+  ) {
+    return null;
+  }
+
+  let lowestTarget: Agent | null = null;
+  let lowestRatio = 0.9;
+
+  for (const ally of world.agents) {
+    if (
+      !ally.alive ||
+      ally.species !== 'human' ||
+      ally.isInsideHouse
+    ) {
+      continue;
+    }
+    if (allowDungeonRoom) {
+      if (!cleric.inDungeonId || ally.inDungeonId !== cleric.inDungeonId) continue;
+      if (options?.roomMemberIds && !options.roomMemberIds.includes(ally.id)) continue;
+    } else {
+      if (ally.inDungeonId) continue;
+      if (Math.hypot(ally.x - cleric.x, ally.y - cleric.y) > 180) continue;
+    }
+    const maxHp = Math.max(1, ally.maxHp);
+    const ratio = ally.unconscious ? -1 : ally.hp / maxHp;
+    if ((ally.unconscious || ally.hp < maxHp) && ratio < lowestRatio) {
+      lowestRatio = ratio;
+      lowestTarget = ally;
+    }
+  }
+
+  if (!lowestTarget) return null;
+
+  const rawHeal = Math.max(1, rollDie(8, rng) + getStatModifier(cleric.stats.cor));
+  const staffMult = 1 + getAgentMagicPowerBonus(cleric);
+  const healAmt = Math.max(1, Math.round(rawHeal * staffMult));
+  const { healed, wokeFromUnconscious } = reviveOrHealAgent(lowestTarget, healAmt, {
+    reviveAction: 'wandering',
+    reviveActionLabel: `Socorrido por ${cleric.name}`,
+  });
+
+  if (healed <= 0 && !wokeFromUnconscious) {
+    return null;
+  }
+
+  cleric.classSkillCooldown = 10;
+  const roundedHeal = Math.round(healed);
+  options?.onHealed?.(lowestTarget, roundedHeal);
+  pushCombatTextCue(world, {
+    x: lowestTarget.x,
+    y: lowestTarget.y - 36,
+    text: `+${roundedHeal}`,
+    outcome: 'heal',
+    targetAgentId: lowestTarget.id,
+  });
+  pushVisualEffectCue(world, {
+    kind: 'heal_sparkle',
+    x: lowestTarget.x,
+    y: lowestTarget.y - 18,
+    color: '#FBBF24',
+  });
+  if (!allowDungeonRoom && !lowestTarget.inDungeonId) {
+    pushSurfaceCombatVfxCue(world, {
+      kind: 'heal_blessing',
+      x: cleric.x,
+      y: cleric.y,
+      targetX: lowestTarget.x,
+      targetY: lowestTarget.y,
+      element: 'holy',
+      color: '#FBBF24',
+      targetEntityId: lowestTarget.id,
+    });
+  }
+
+  return lowestTarget;
+}
+

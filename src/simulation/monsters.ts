@@ -1,0 +1,4663 @@
+import type {
+  Agent,
+  AgentStats,
+  Animal,
+  BiomeMaterialId,
+  ChunkBiomeRegion,
+  CraftedItem,
+  DungeonKind,
+  DungeonSite,
+  DungeonTheme,
+  ItemRarity,
+  LootPouch,
+  Monster,
+  MonsterSpecies,
+  SpecialItem,
+  WeaponKind,
+  WorldCorpse,
+  WorldEventTarget,
+  WorldEventType,
+  WorldState,
+} from '../types/world';
+import {
+  CHUNK_HEIGHT,
+  CHUNK_WIDTH,
+  WORLD_WIDTH_TOTAL,
+  getCenterChunk,
+  getMapGridDims,
+} from '../types/world';
+import {
+  getCachedFogBytes,
+  isWorldPointExplored,
+  revealRandomFogSector,
+} from './fogOfWar';
+import { syncAgentEquipmentSlots } from './equipmentSets';
+import {
+  arePointsSameSideOfRiver,
+  createRng,
+  getBridgeCrossingAxis,
+  getChunkBiomeAt,
+  isBridgeActive,
+  isPointInCentralChunk,
+  isPointInLake,
+  isPointInRiver,
+  isPointInWater,
+  isPointNearTradeRoad,
+  isPointOnBridge,
+  isPointOutsideIsland,
+  makeBerryBushNode,
+  makeOreVeinNode,
+  makeTreeNode,
+  MOUNTAIN_BAND_Y,
+  pickBiomeTreeVariant,
+  populatePeripheralBiomeDecorForChunk,
+} from './mapGenerator';
+import { isNearCompletedOutpost } from './settlement6A';
+import {
+  applyAgentHpDelta,
+  applyHitToUnconsciousAgent,
+  canEquip,
+  clearEquipmentSlotMetadata,
+  computeAgentArmorClass,
+  computeAgentMaxHp,
+  enterUnconsciousState,
+  getAgentDamageReduction,
+  getAgentEquipmentDefense,
+  getStatModifier,
+  grantCharacterXp,
+  HUNTER_RETREAT_HEALTH_PCT,
+  isAgentHoldingSunblade,
+  isEquipmentSlotIntact,
+  isMassiveBossLethalHit,
+  LOW_POP_PROTECTION_MAX_ALIVE,
+  LOW_POP_SAFE_HP_FLOOR_PCT,
+  prepareGuildClassSkillOnAttack,
+  pushCombatTextCue,
+  pushSurfaceCombatVfxCue,
+  pushVisualEffectCue,
+  resolveAttackRoll,
+  resolveHeroAttackMetrics,
+  resolveWeaponVfxKind,
+  rollDie,
+  scoreCraftedItemForAgent,
+  scoreEquippedSlotForAgent,
+  syncAgentHealthPct,
+  wearEquipmentDurability,
+  type AttackResolution,
+  type RollAdvantageMode,
+} from './combat';
+import { buildCraftedItemFromRecipe, ensureAgentEquipment, rollSpecialItem } from './economy';
+import {
+  canAgentUseWeaponKind,
+  FORGE_RECIPES,
+  inferArmorCategory,
+  isWeaponTwoHanded,
+  MONSTER_DROP_TABLE,
+} from './economyTable';
+import { getWorldRules } from './worldRules';
+import { MONSTER_CATALOG, monsterHasTag, type MonsterCatalogEntry } from './monsterCatalog';
+export { MONSTER_CATALOG };
+export type MonsterSpeciesSpec = MonsterCatalogEntry;
+import {
+  addDungeonLootToBag,
+  addMaterialToBag,
+  addSpareCraftedItemToBag,
+  addSpareRelicToBag,
+  ALL_BIOME_MATERIAL_IDS,
+  canFitInAgentBag,
+  packAgentCampTent,
+} from './inventory';
+import { addDiaryEntry, hasInnateTrait } from './traits';
+import { notifyProtagonistEvent } from './protagonists';
+import { hydrateGoblinCamps } from './goblins';
+import {
+  applyPoisonOrToxicResistance,
+  getDarknessCombatAttackDelta,
+  getRaceBowAttackBonus,
+  getRaceBowDamageBonus,
+  getRaceMeleeDamageBonus,
+  hasDwarvenResilience,
+  tryTriggerRelentlessEndurance,
+} from './races';
+import { syncClanBanners } from './clans';
+import { tryRollUniqueSunblade } from './guild';
+import {
+  canStartMajorCrisis,
+  getCrisisProbabilityMultiplier,
+  markMajorCrisisTriggered,
+} from './storytellers';
+import { addMoodMemory } from './mood';
+import { tryInflictSevereWound } from './medicine';
+
+export const CARNIVORE_MONSTER_SPECIES = new Set<MonsterSpecies>([
+  'wolf',
+  'spider',
+  'troll',
+  'zombie',
+  'alpha_wolf',
+  'spider_matriarch',
+  'ghoul',
+  'ancient_troll',
+]);
+
+/** Espécies predadoras vivas que sentem fome (0–100); mortos-vivos e construtos não sentem fome. */
+export const PREDATOR_HUNGER_SPECIES = new Set<MonsterSpecies>([
+  'wolf',
+  'alpha_wolf',
+  'spider',
+  'spider_matriarch',
+  'troll',
+  'ancient_troll',
+]);
+export const ELITE_MINI_BOSS_SPECIES: readonly MonsterSpecies[] = [
+  'king_slime',
+  'alpha_wolf',
+  'spider_matriarch',
+  'skeleton_knight',
+];
+export const ELITE_MIN_DAY = 12;
+export const ELITE_MIN_ALIVE_HUMANS = 7;
+export const MAX_WORLD_CORPSES = 16;
+export const CORPSE_DEFAULT_TTL_SEC = 22;
+
+/**
+ * Registra um corpo transitório na simulação (cap 16, não salvo no localStorage)
+ * para interação de carnívoros (Lobo, Aranha, Troll, Zumbi).
+ */
+export function registerWorldCorpse(
+  world: WorldState,
+  data: Omit<WorldCorpse, 'id' | 'ttl'> & { ttl?: number }
+): WorldCorpse {
+  if (!world.corpses) world.corpses = [];
+  const existing = world.corpses.find((c) => c.entityId === data.entityId);
+  if (existing) return existing;
+
+  const ttl = Math.max(12, Math.min(30, data.ttl ?? CORPSE_DEFAULT_TTL_SEC));
+  const corpse: WorldCorpse = {
+    id: `corpse_${world.nextId++}`,
+    entityId: data.entityId,
+    kind: data.kind,
+    ...(data.subKind ? { subKind: data.subKind } : {}),
+    x: data.x,
+    y: data.y,
+    ttl,
+  };
+  world.corpses.push(corpse);
+  if (world.corpses.length > MAX_WORLD_CORPSES) {
+    world.corpses.splice(0, world.corpses.length - MAX_WORLD_CORPSES);
+  }
+  return corpse;
+}
+
+/**
+ * Decrementa TTL dos corpos transitórios da simulação.
+ */
+export function updateWorldCorpses(world: WorldState, dt: number): void {
+  if (!world.corpses || world.corpses.length === 0) return;
+  for (let i = world.corpses.length - 1; i >= 0; i--) {
+    world.corpses[i].ttl -= dt;
+    if (world.corpses[i].ttl <= 0) {
+      world.corpses.splice(i, 1);
+    }
+  }
+}
+
+// MONSTER_CATALOG e MonsterSpeciesSpec agora vêm de ./monsterCatalog (fonte única de verdade v0.28.2).
+
+export const TROLL_REGEN_INTERVAL_SEC = 4.0;
+export const TROLL_REGEN_AMOUNT = 3;
+export const TROLL_FIRE_SUPPRESS_SEC = 8.0;
+export const DRAGON_BREATH_RANGE = 95;
+export const VILLAGE_MONSTER_SAFE_RADIUS = 920;
+
+export type EventEmitterFn = (
+  type: WorldEventType,
+  message: string,
+  target?: WorldEventTarget
+) => void;
+
+export function getMaxRoamingMonsters(world?: Pick<WorldState, 'map'> | null): number {
+  const { cols } = getMapGridDims(world?.map);
+  return cols >= 7 ? 18 : MAX_ROAMING_MONSTERS;
+}
+
+export function getMaxGlobalMonsters(
+  world?: Pick<WorldState, 'rules' | 'map'> | null
+): number {
+  const rulesLimit = getWorldRules(world).maxGlobalMonsters;
+  const { cols } = getMapGridDims(world?.map);
+  if (cols >= 7 && world?.rules?.maxGlobalMonsters === undefined) {
+    return Math.max(44, rulesLimit);
+  }
+  return rulesLimit;
+}
+
+export function createMonsterEntity(
+  id: string,
+  species: MonsterSpecies,
+  x: number,
+  y: number,
+  dungeonId: string | null,
+  rng: () => number,
+  statMultiplier = 1
+): Monster {
+  const spec = MONSTER_CATALOG[species];
+  const mult = Math.max(0.5, Math.min(2.0, statMultiplier));
+  const scaledHp = mult === 1 ? spec.maxHp : Math.max(6, Math.round(spec.maxHp * mult));
+  const scaledAtk =
+    mult === 1 ? spec.attackBonus : Math.max(0, Math.round(spec.attackBonus * (0.65 + mult * 0.35)));
+  const scaledDmg = mult === 1 ? spec.damageBonus : Math.max(0, Math.round(spec.damageBonus * mult));
+
+  return {
+    id,
+    species,
+    name: spec.label,
+    isBoss: spec.isBoss,
+    dangerTier: spec.dangerTier,
+    dungeonId,
+    homeX: x,
+    homeY: y,
+    leashRadius: spec.leashRadius,
+    x,
+    y,
+    vx: 0,
+    vy: 0,
+    facing: rng() > 0.5 ? 1 : -1,
+    walkPhase: rng() * Math.PI * 2,
+    state: 'idle',
+    stateTimer: 1.5 + rng() * 3.0,
+    targetPos: null,
+    aggroTargetId: null,
+    stats: { ...spec.stats },
+    hp: scaledHp,
+    maxHp: scaledHp,
+    armorClass: spec.armorClass,
+    attackBonus: scaledAtk,
+    damageDie: spec.damageDie,
+    damageBonus: scaledDmg,
+    attackCooldownMax: spec.attackCooldown,
+    combatCooldown: 0,
+    attackAnimTimer: 0,
+    hitAnimTimer: 0,
+    attackCount: 0,
+    regenTimer: 0,
+    fireSuppressedTimer: 0,
+    fadeTimer: 0,
+    ...(PREDATOR_HUNGER_SPECIES.has(species)
+      ? { hunger: Math.round(18 + rng() * 24) }
+      : {}),
+  };
+}
+
+interface DungeonBlueprint {
+  col: number;
+  row: number;
+  kind: DungeonKind;
+  name: string;
+  biomeTheme: ChunkBiomeRegion['theme'];
+  species: MonsterSpecies;
+  count: number;
+  isBossLair: boolean;
+  minVillageDist: number;
+  preferredRelX: number;
+  preferredRelY: number;
+  theme?: DungeonTheme;
+  isInfinitePortal?: boolean;
+  dangerTierOverride?: 1 | 2 | 3 | 4;
+}
+
+function resolveChunkCoordsByBiome(
+  world: WorldState,
+  theme: ChunkBiomeRegion['theme'],
+  occurrenceIndex: number,
+  fallbackCol: number,
+  fallbackRow: number,
+  preferOuterRing = false
+): { col: number; row: number } {
+  const { cols, rows } = getMapGridDims(world.map);
+  const center = getCenterChunk(world.map);
+  const matches = (world.map.chunks ?? [])
+    .filter((c) => !(c.col === center.col && c.row === center.row) && c.theme === theme)
+    .sort((a, b) => a.row - b.row || a.col - b.col);
+  if (matches.length > 0) {
+    if (preferOuterRing && cols >= 5) {
+      const outer = matches.filter(
+        (c) => c.col === 0 || c.col === cols - 1 || c.row === 0 || c.row === rows - 1
+      );
+      if (outer.length > 0) {
+        const picked = outer[occurrenceIndex % outer.length];
+        return { col: picked.col, row: picked.row };
+      }
+    }
+    const picked = matches[occurrenceIndex % matches.length];
+    return { col: picked.col, row: picked.row };
+  }
+  return {
+    col: Math.max(0, Math.min(cols - 1, fallbackCol)),
+    row: Math.max(0, Math.min(rows - 1, fallbackRow)),
+  };
+}
+
+/**
+ * v0.27.0a (Passo 6C): Divisão Superfície vs. Subsolo.
+ * - 4 Portais Temáticos Infinitos (sem Chefes/Trolls/Elites soltos na superfície; tudo ocorre dentro das salas instanciadas).
+ * - 2 Covis Rasos T1 de Fauna na superfície (`Toca da Matilha` com Lobo / Lobo Alfa opcional e `Ruínas da Planície` com Slime).
+ */
+const PERIPHERAL_DUNGEON_BLUEPRINTS: DungeonBlueprint[] = [
+  {
+    col: 2,
+    row: 1,
+    kind: 'cave',
+    name: 'Toca das Aranhas',
+    biomeTheme: 'whispering_woods',
+    species: 'spider',
+    count: 0,
+    isBossLair: false,
+    minVillageDist: 1080,
+    preferredRelX: 0.36,
+    preferredRelY: 0.54,
+    theme: 'spider_den',
+    isInfinitePortal: true,
+    dangerTierOverride: 2,
+  },
+  {
+    col: 0,
+    row: 1,
+    kind: 'ruins',
+    name: 'Cripta Amaldiçoada',
+    biomeTheme: 'rocky_ridges',
+    species: 'skeleton',
+    count: 0,
+    isBossLair: false,
+    minVillageDist: 1080,
+    preferredRelX: 0.62,
+    preferredRelY: 0.48,
+    theme: 'cursed_crypt',
+    isInfinitePortal: true,
+    dangerTierOverride: 2,
+  },
+  {
+    col: 0,
+    row: 0,
+    kind: 'cave',
+    name: 'Caverna Vulcânica',
+    biomeTheme: 'northern_mountains',
+    species: 'dragon',
+    count: 0,
+    isBossLair: false,
+    minVillageDist: 1420,
+    preferredRelX: 0.54,
+    preferredRelY: 0.62,
+    theme: 'volcanic_cavern',
+    isInfinitePortal: true,
+    dangerTierOverride: 3,
+  },
+  {
+    col: 0,
+    row: 2,
+    kind: 'cave',
+    name: 'Fosso Tóxico',
+    biomeTheme: 'sunken_marshes',
+    species: 'troll',
+    count: 0,
+    isBossLair: false,
+    minVillageDist: 1220,
+    preferredRelX: 0.6,
+    preferredRelY: 0.44,
+    theme: 'toxic_pit',
+    isInfinitePortal: true,
+    dangerTierOverride: 3,
+  },
+  {
+    col: 1,
+    row: 0,
+    kind: 'cave',
+    name: 'Toca da Matilha',
+    biomeTheme: 'pine_highlands',
+    species: 'wolf',
+    count: 2,
+    isBossLair: false,
+    minVillageDist: 1050,
+    preferredRelX: 0.45,
+    preferredRelY: 0.62,
+    isInfinitePortal: false,
+    dangerTierOverride: 1,
+  },
+  {
+    col: 2,
+    row: 2,
+    kind: 'ruins',
+    name: 'Ruínas da Planície',
+    biomeTheme: 'beast_plains',
+    species: 'slime',
+    count: 2,
+    isBossLair: false,
+    minVillageDist: 980,
+    preferredRelX: 0.38,
+    preferredRelY: 0.42,
+    isInfinitePortal: false,
+    dangerTierOverride: 1,
+  },
+];
+
+/**
+ * Encontra um ponto seco e seguro em um chunk periférico (jamais no Chunk Central 1,1),
+ * respeitando `!isPointInWater` (fundamental no arquétipo Ilha Verde) e distância mínima da aldeia.
+ */
+export function findDryPeripheralSpotInChunk(
+  world: WorldState,
+  col: number,
+  row: number,
+  preferredRelX: number,
+  preferredRelY: number,
+  minVillageDist: number,
+  existingDungeons: DungeonSite[],
+  rng: () => number,
+  options?: { avoidTradeRoadHalfWidth?: number }
+): { x: number; y: number } | null {
+  const center = getCenterChunk(world.map);
+  if (col === center.col && row === center.row) return null;
+
+  const villages = world.villages ?? [];
+  const chunkLeft = col * CHUNK_WIDTH;
+  const chunkTop = row * CHUNK_HEIGHT;
+  const minY = row === 0 ? MOUNTAIN_BAND_Y + 135 : chunkTop + 150;
+  const maxY = Math.min(world.map.height - 170, chunkTop + CHUNK_HEIGHT - 150);
+  const minX = Math.max(170, chunkLeft + 150);
+  const maxX = Math.min(world.map.width - 170, chunkLeft + CHUNK_WIDTH - 150);
+
+  const isSpotValid = (x: number, y: number, strictDist: boolean): boolean => {
+    if (x < minX || x > maxX || y < minY || y > maxY) return false;
+    if (isPointInCentralChunk(x, y, 70, world.map)) return false;
+    const distThreshold = strictDist ? minVillageDist : VILLAGE_MONSTER_SAFE_RADIUS;
+    if (villages.length > 0) {
+      for (const v of villages) {
+        if (Math.hypot(x - v.centerX, y - v.centerY) < distThreshold) return false;
+      }
+    } else if (Math.hypot(x - world.map.width * 0.5, y - world.map.height * 0.5) < distThreshold) {
+      return false;
+    }
+    if (isPointInWater(x, y, world.map, 85)) return false;
+    if (isBridgeActive(world.map.bridge) && Math.hypot(x - world.map.bridge.x, y - world.map.bridge.y) < 180) {
+      return false;
+    }
+    if (
+      strictDist &&
+      options?.avoidTradeRoadHalfWidth &&
+      isPointNearTradeRoad(x, y, world.map.tradeRoad, options.avoidTradeRoadHalfWidth)
+    ) {
+      return false;
+    }
+    if (existingDungeons.some((d) => Math.hypot(d.x - x, d.y - y) < 380)) return false;
+    return true;
+  };
+
+  // Passo 1: tenta perto do ponto preferencial do chunk
+  const prefX = chunkLeft + CHUNK_WIDTH * preferredRelX;
+  const prefY = Math.max(minY + 20, chunkTop + CHUNK_HEIGHT * preferredRelY);
+  for (let attempt = 0; attempt < 26; attempt++) {
+    const spread = attempt < 8 ? 220 : 540;
+    const x = prefX + (rng() - 0.5) * spread;
+    const y = prefY + (rng() - 0.5) * spread * 0.8;
+    if (isSpotValid(x, y, true)) {
+      return { x: Math.round(x), y: Math.round(y) };
+    }
+  }
+
+  // Passo 2: varre o chunk inteiro (inclui borda interna seca na Ilha Verde)
+  for (const strictDist of [true, false]) {
+    for (let attempt = 0; attempt < 48; attempt++) {
+      const x = minX + rng() * Math.max(40, maxX - minX);
+      const y = minY + rng() * Math.max(40, maxY - minY);
+      if (isSpotValid(x, y, strictDist)) {
+        return { x: Math.round(x), y: Math.round(y) };
+      }
+    }
+  }
+
+  return null;
+}
+
+const PORTAL_ENTRY_GUARD_POOLS: Record<DungeonTheme, readonly MonsterSpecies[]> = {
+  spider_den: ['spiderling', 'stirge'],
+  cursed_crypt: ['skeleton', 'shadow'],
+  volcanic_cavern: ['kobold', 'magmin'],
+  toxic_pit: ['giant_leech', 'bullywug', 'mud_mephit'],
+};
+
+const PORTAL_THEME_COMMON_MATERIALS: Record<DungeonTheme, readonly BiomeMaterialId[]> = {
+  spider_den: ['fiber', 'monsterPart'],
+  cursed_crypt: ['ironOre', 'monsterPart'],
+  volcanic_cavern: ['ironOre', 'granite'],
+  toxic_pit: ['fiber', 'monsterPart'],
+};
+
+/**
+ * v0.28.2: Spawna 1–2 guardas T1/T2 temáticos patrulhando a entrada de um Portal Infinito
+ * com `leashRadius` curto (`175px`) para jamais invadir o vale central.
+ */
+export function spawnPortalEntryGuards(
+  world: WorldState,
+  dungeon: DungeonSite,
+  rng: () => number
+): Monster[] {
+  if (!dungeon.isInfinitePortal) return [];
+  if (!getWorldRules(world).portalEntryGuardsEnabled) return [];
+  const theme: DungeonTheme = dungeon.theme ?? 'toxic_pit';
+  const pool = PORTAL_ENTRY_GUARD_POOLS[theme] ?? PORTAL_ENTRY_GUARD_POOLS.toxic_pit;
+  const count = rng() < 0.55 ? 2 : 1;
+  const statMult = getWorldRules(world).monsterStatMultiplier;
+  const spawned: Monster[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const species = pool[Math.floor(rng() * pool.length)];
+    const angle = (i / Math.max(1, count)) * Math.PI + 0.45;
+    const dist = 54 + i * 24;
+    let mx = dungeon.x + Math.cos(angle) * dist;
+    let my = dungeon.y + Math.sin(angle) * dist * 0.68 + 26;
+    if (isPointInWater(mx, my, world.map, 32) || isPointInCentralChunk(mx, my, 40, world.map)) {
+      mx = dungeon.x + (i === 0 ? -36 : 36);
+      my = dungeon.y + 38;
+    }
+    const guard = createMonsterEntity(
+      `mon_${world.nextId++}`,
+      species,
+      Math.round(mx),
+      Math.round(my),
+      dungeon.id,
+      rng,
+      statMult
+    );
+    guard.homeX = dungeon.x;
+    guard.homeY = dungeon.y + 24;
+    guard.leashRadius = 175;
+    guard.isPortalGuard = true;
+    spawned.push(guard);
+  }
+  return spawned;
+}
+
+function buildChestForDungeon(
+  world: WorldState,
+  x: number,
+  y: number,
+  dangerTier: 1 | 2 | 3 | 4,
+  isBossLair: boolean,
+  rng: () => number,
+  isInfinitePortal = false
+): DungeonSite['chest'] {
+  const reducedPortalChest =
+    isInfinitePortal && getWorldRules(world).reducedEntryChestEnabled;
+
+  if (reducedPortalChest) {
+    return {
+      x: Math.round(x + 48),
+      y: Math.round(y + 38),
+      opened: false,
+      coins: 6 + Math.floor(rng() * 13), // 6–18 moedas
+      specialItem: null,
+    };
+  }
+
+  const coins = isBossLair
+    ? 40 + Math.floor(rng() * 32)
+    : dangerTier === 3
+      ? 24 + Math.floor(rng() * 18)
+      : dangerTier === 2
+        ? 14 + Math.floor(rng() * 12)
+        : 10 + Math.floor(rng() * 8);
+
+  const includeRelic = isBossLair || dangerTier >= 3 || (dangerTier === 2 && rng() < 0.55);
+  const specialItem = includeRelic ? rollSpecialItem(world, rng) : null;
+
+  return {
+    x: Math.round(x + 48),
+    y: Math.round(y + 38),
+    opened: false,
+    coins,
+    specialItem,
+  };
+}
+
+function spawnGuardiansForDungeon(
+  world: WorldState,
+  dungeon: DungeonSite,
+  rng: () => number
+): Monster[] {
+  if (dungeon.isInfinitePortal || dungeon.guardianCount <= 0) {
+    return [];
+  }
+  const spawned: Monster[] = [];
+  for (let i = 0; i < dungeon.guardianCount; i++) {
+    const angle = (i / Math.max(1, dungeon.guardianCount)) * Math.PI * 2 + 0.65;
+    const dist = dungeon.isBossLair ? 56 : 64 + i * 24;
+    let mx = dungeon.x + Math.cos(angle) * dist;
+    let my = dungeon.y + Math.sin(angle) * dist * 0.72 + 24;
+    if (isPointInWater(mx, my, world.map, 32) || isPointInCentralChunk(mx, my, 40, world.map)) {
+      mx = dungeon.x;
+      my = dungeon.y + 34;
+    }
+    const monster = createMonsterEntity(
+      `mon_${world.nextId++}`,
+      dungeon.guardianSpecies,
+      Math.round(mx),
+      Math.round(my),
+      dungeon.id,
+      rng,
+      getWorldRules(world).monsterStatMultiplier
+    );
+    monster.homeX = dungeon.x;
+    monster.homeY = dungeon.y + 18;
+    spawned.push(monster);
+  }
+  return spawned;
+}
+
+/**
+ * Remove ou realoca recursos, adereços, dungeons e entidades que tenham ficado submersos
+ * na água (ou dentro da margem de segurança costeira), inclusive em saves legados.
+ */
+export function sanitizeSubmergedWorldEntities(
+  world: WorldState,
+  providedRng?: () => number
+): boolean {
+  let mutated = false;
+  const rng = providedRng ?? createRng((world.seed ^ 0x4b71a29d) >>> 0);
+
+  const validResources = world.resources.filter(
+    (r) => !isPointInWater(r.x, r.y, world.map, 32)
+  );
+  if (validResources.length !== world.resources.length) {
+    world.resources = validResources;
+    mutated = true;
+  }
+
+  const validDecor = world.map.decor.filter((d) => {
+    if (d.kind === 'lily') {
+      return !isPointOutsideIsland(d.x, d.y, world.map, 16);
+    }
+    if (d.kind === 'reed') {
+      return (
+        !isPointOutsideIsland(d.x, d.y, world.map, 32) &&
+        !isPointInLake(d.x, d.y, world.map.lakes, 14) &&
+        !isPointInRiver(d.x, d.y, world.map.river, 0)
+      );
+    }
+    return !isPointInWater(d.x, d.y, world.map, 32);
+  });
+  if (validDecor.length !== world.map.decor.length) {
+    world.map.decor = validDecor;
+    mutated = true;
+  }
+
+  if (Array.isArray(world.dungeons) && world.dungeons.length > 0) {
+    const { cols, rows } = getMapGridDims(world.map);
+    const keptDungeons: DungeonSite[] = [];
+    const removedDungeonIds = new Set<string>();
+    for (const d of world.dungeons) {
+      if (!isPointInCentralChunk(d.x, d.y, 0, world.map) && isPointInWater(d.x, d.y, world.map, 36)) {
+        const col = Math.max(0, Math.min(cols - 1, Math.floor(d.x / CHUNK_WIDTH)));
+        const row = Math.max(0, Math.min(rows - 1, Math.floor(d.y / CHUNK_HEIGHT)));
+        const spot = findDryPeripheralSpotInChunk(
+          world,
+          col,
+          row,
+          0.5,
+          0.5,
+          VILLAGE_MONSTER_SAFE_RADIUS,
+          keptDungeons,
+          rng
+        );
+        if (spot) {
+          const dx = spot.x - d.x;
+          const dy = spot.y - d.y;
+          d.x = spot.x;
+          d.y = spot.y;
+          d.chest.x = Math.round(d.chest.x + dx);
+          d.chest.y = Math.round(d.chest.y + dy);
+          for (const m of world.monsters ?? []) {
+            if (m.dungeonId === d.id) {
+              m.homeX = d.x;
+              m.homeY = d.y + 18;
+              m.x += dx;
+              m.y += dy;
+              m.targetPos = null;
+            }
+          }
+          keptDungeons.push(d);
+        } else {
+          removedDungeonIds.add(d.id);
+        }
+        mutated = true;
+      } else {
+        keptDungeons.push(d);
+      }
+    }
+    if (removedDungeonIds.size > 0) {
+      world.dungeons = keptDungeons;
+      if (Array.isArray(world.monsters)) {
+        world.monsters = world.monsters.filter(
+          (m) => !m.dungeonId || !removedDungeonIds.has(m.dungeonId)
+        );
+      }
+    }
+  }
+
+  const findNearbyDrySpot = (x: number, y: number, margin: number): { x: number; y: number } | null => {
+    const nearestVillage =
+      world.villages.length > 0
+        ? world.villages.reduce((best, v) =>
+            Math.hypot(x - v.centerX, y - v.centerY) < Math.hypot(x - best.centerX, y - best.centerY)
+              ? v
+              : best
+          )
+        : undefined;
+    const center = world.map.islandCenter ?? {
+      x: nearestVillage?.centerX ?? world.map.width * 0.5,
+      y: nearestVillage?.centerY ?? world.map.height * 0.5,
+    };
+    const toCenterAngle = Math.atan2(center.y - y, center.x - x);
+    for (const dist of [48, 96, 160, 240, 340]) {
+      for (let k = 0; k < 8; k++) {
+        const ang = toCenterAngle + (k === 0 ? 0 : ((k % 2 === 0 ? 1 : -1) * Math.ceil(k / 2) * Math.PI) / 4);
+        const nx = Math.max(84, Math.min(world.map.width - 84, x + Math.cos(ang) * dist));
+        const ny = Math.max(MOUNTAIN_BAND_Y + 48, Math.min(world.map.height - 84, y + Math.sin(ang) * dist));
+        if (!isPointInWater(nx, ny, world.map, margin)) {
+          return { x: Math.round(nx), y: Math.round(ny) };
+        }
+      }
+    }
+    return null;
+  };
+
+  if (Array.isArray(world.animals) && world.animals.length > 0) {
+    const validAnimals: Animal[] = [];
+    for (const an of world.animals) {
+      if (
+        an.state !== 'dead' &&
+        isPointInWater(an.x, an.y, world.map, 20) &&
+        !isPointOnBridge(an.x, an.y, world.map.bridge)
+      ) {
+        const dry = findNearbyDrySpot(an.x, an.y, 34);
+        if (dry) {
+          an.x = dry.x;
+          an.y = dry.y;
+          an.targetPos = null;
+          validAnimals.push(an);
+        }
+        mutated = true;
+      } else {
+        validAnimals.push(an);
+      }
+    }
+    world.animals = validAnimals;
+  }
+
+  if (Array.isArray(world.monsters) && world.monsters.length > 0) {
+    const validMonsters: Monster[] = [];
+    for (const m of world.monsters) {
+      if (
+        m.state !== 'dead' &&
+        isPointInWater(m.x, m.y, world.map, 20) &&
+        !isPointOnBridge(m.x, m.y, world.map.bridge)
+      ) {
+        const dry = findNearbyDrySpot(m.x, m.y, 34);
+        if (dry) {
+          m.x = dry.x;
+          m.y = dry.y;
+          if (isPointInWater(m.homeX, m.homeY, world.map, 24)) {
+            m.homeX = dry.x;
+            m.homeY = dry.y;
+          }
+          m.targetPos = null;
+          validMonsters.push(m);
+        }
+        mutated = true;
+      } else {
+        validMonsters.push(m);
+      }
+    }
+    world.monsters = validMonsters;
+  }
+
+  if (Array.isArray(world.structures) && world.structures.length > 0) {
+    const validStructures = world.structures.filter((s) => {
+      if (isPointInCentralChunk(s.x, s.y, 0, world.map)) return true;
+      if (isPointOnBridge(s.x, s.y, world.map.bridge)) return true;
+      if (!isPointInWater(s.x, s.y, world.map, 28)) return true;
+      const dry = findNearbyDrySpot(s.x, s.y, 34);
+      if (dry) {
+        s.x = dry.x;
+        s.y = dry.y;
+        mutated = true;
+        return true;
+      }
+      mutated = true;
+      return false;
+    });
+    world.structures = validStructures;
+  }
+
+  return mutated;
+}
+
+/**
+ * Hidratação idempotente dos 8 chunks periféricos (jamais altera o Chunk Central 1,1):
+ * 1. Em saves antigos 1×1→3×3 (chunks periféricos vazios), repovoa vegetação, rochas e fauna.
+ * 2. Em saves v0.18.x (já 3×3 mas sem `tree_swamp`), converte árvores do Pântano (0,2) para `'swamp'`.
+ * 3. Gera as 7 Dungeons periféricas com baús e monstros guardiões + patrulheiros Tier 1–2 nas bordas.
+ */
+export function hydratePeripheralWorld(world: WorldState, providedRng?: () => number): boolean {
+  const rng = providedRng ?? createRng((world.seed ^ 0x190a4f13) >>> 0);
+  let mutated = false;
+
+  if (!Array.isArray(world.monsters)) {
+    world.monsters = [];
+    mutated = true;
+  }
+  if (!Array.isArray(world.dungeons)) {
+    world.dungeons = [];
+    mutated = true;
+  }
+  if (!world.deepestFloorByTheme) {
+    world.deepestFloorByTheme = {
+      spider_den: 0,
+      cursed_crypt: 0,
+      volcanic_cavern: 0,
+      toxic_pit: 0,
+    };
+    mutated = true;
+  }
+  if (!Array.isArray(world.dungeonRuns)) {
+    world.dungeonRuns = [];
+    mutated = true;
+  }
+  if (!Array.isArray(world.lootPouches)) {
+    world.lootPouches = [];
+    mutated = true;
+  }
+
+  if (sanitizeSubmergedWorldEntities(world, rng)) {
+    mutated = true;
+  }
+
+  // 1. Repovoa recursos/fauna em chunks periféricos vazios (saves legados 1×1 -> 3×3 / 5×5)
+  const { cols, rows } = getMapGridDims(world.map);
+  const centerChunk = getCenterChunk(world.map);
+  const chunks = world.map.chunks ?? [];
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      if (col === centerChunk.col && row === centerChunk.row) continue; // Santuário central 100% intocado
+
+      const cLeft = col * CHUNK_WIDTH;
+      const cRight = cLeft + CHUNK_WIDTH;
+      const cTop = row * CHUNK_HEIGHT;
+      const cBottom = cTop + CHUNK_HEIGHT;
+      const theme =
+        chunks.find((c) => c.col === col && c.row === row)?.theme ??
+        (col === 0 && row === 2
+          ? 'sunken_marshes'
+          : row === 0
+            ? 'northern_mountains'
+            : 'beast_plains');
+
+      const chunkResources = world.resources.filter(
+        (r) => r.x >= cLeft && r.x < cRight && r.y >= cTop && r.y < cBottom
+      );
+
+      if (chunkResources.length < 8) {
+        mutated = true;
+        const targetTrees =
+          theme === 'whispering_woods'
+            ? 34
+            : theme === 'sunken_marshes' || theme === 'pine_highlands'
+              ? 28
+              : 20;
+        let added = 0;
+        for (let tries = 0; tries < 220 && added < targetTrees; tries++) {
+          const x = cLeft + 110 + rng() * (CHUNK_WIDTH - 220);
+          const y =
+            Math.max(row === 0 ? MOUNTAIN_BAND_Y + 60 : cTop + 90, cTop + 90) +
+            rng() * (CHUNK_HEIGHT - (row === 0 ? MOUNTAIN_BAND_Y + 140 : 180));
+          if (isPointInWater(x, y, world.map, 46)) continue;
+          if (
+            world.resources.some(
+              (r) => (r.x - x) * (r.x - x) + (r.y - y) * (r.y - y) < 68 * 68
+            )
+          ) {
+            continue;
+          }
+          const variant = pickBiomeTreeVariant(theme, x, y, rng, world.map);
+          world.resources.push(
+            makeTreeNode(`res_${world.nextId++}`, variant, x, y, 0.88 + rng() * 0.34, rng)
+          );
+          added++;
+        }
+
+        // Alguns arbustos e rochas temáticas no chunk recém-povoado
+        for (let b = 0; b < 5; b++) {
+          const bx = cLeft + 150 + rng() * (CHUNK_WIDTH - 300);
+          const by = Math.max(MOUNTAIN_BAND_Y + 80, cTop + 130) + rng() * (CHUNK_HEIGHT - 280);
+          if (isPointInWater(bx, by, world.map, 38)) continue;
+          world.resources.push(
+            makeBerryBushNode(`res_${world.nextId++}`, bx, by, 0.9 + rng() * 0.25, 4, rng)
+          );
+        }
+
+        const rockGoal =
+          theme === 'northern_mountains' || theme === 'rocky_ridges' ? 10 : 5;
+        for (let rk = 0; rk < rockGoal; rk++) {
+          const rx = cLeft + 150 + rng() * (CHUNK_WIDTH - 300);
+          const ry = Math.max(MOUNTAIN_BAND_Y + 80, cTop + 130) + rng() * (CHUNK_HEIGHT - 280);
+          if (isPointInWater(rx, ry, world.map, 36)) continue;
+          world.map.decor.push({
+            x: rx,
+            y: ry,
+            kind: 'rock',
+            color: '#938E82',
+            scale: 0.84 + rng() * 0.4,
+            flipX: rng() > 0.5 ? 1 : -1,
+          });
+        }
+
+        // Fauna periférica se o chunk não tiver nenhum animal
+        const chunkAnimals = world.animals.filter(
+          (a) => a.x >= cLeft && a.x < cRight && a.y >= cTop && a.y < cBottom
+        );
+        if (chunkAnimals.length === 0) {
+          const speciesPool: Animal['species'][] = ['deer', 'boar', 'rabbit'];
+          for (let ai = 0; ai < 2; ai++) {
+            const ax = cLeft + 300 + rng() * (CHUNK_WIDTH - 600);
+            const ay = Math.max(MOUNTAIN_BAND_Y + 120, cTop + 200) + rng() * (CHUNK_HEIGHT - 420);
+            if (isPointInWater(ax, ay, world.map, 48)) continue;
+            const sp = speciesPool[(col + row + ai) % speciesPool.length];
+            world.animals.push({
+              id: `ani_${world.nextId++}`,
+              species: sp,
+              x: ax,
+              y: ay,
+              vx: 0,
+              vy: 0,
+              facing: rng() > 0.5 ? 1 : -1,
+              walkPhase: rng() * Math.PI * 2,
+              state: 'grazing',
+              stateTimer: 2 + rng() * 3,
+              targetPos: null,
+              health: sp === 'rabbit' ? 16 : sp === 'boar' ? 30 : 32,
+              maxHealth: sp === 'rabbit' ? 16 : sp === 'boar' ? 30 : 32,
+              armorClass: sp === 'boar' ? 11 : 12,
+              combatCooldown: 0,
+              aggroTargetId: null,
+              chargeTimer: 0,
+              hitAnimTimer: 0,
+              hasAntlers: sp === 'deer' && rng() > 0.5,
+              scale: 0.94 + rng() * 0.16,
+              coatColor: sp === 'boar' ? '#5D4432' : sp === 'rabbit' ? '#C29A70' : '#AE7549',
+              fadeTimer: 0,
+            });
+          }
+        }
+      } else {
+        // Saves v0.18.x–v0.19.5 já possuem árvores periféricas, mas podem não ter variantes de bioma novas
+        const chunkTrees = chunkResources.filter(
+          (r) => r.kind === 'tree' && !isPointInCentralChunk(r.x, r.y, 0, world.map)
+        );
+        if (theme === 'sunken_marshes') {
+          const swampTrees = chunkTrees.filter((r) => r.variant === 'swamp');
+          if (swampTrees.length === 0) {
+            for (const r of chunkTrees) {
+              if (rng() < 0.62) {
+                r.variant = 'swamp';
+                mutated = true;
+              }
+            }
+          }
+        }
+        const needsAmber =
+          (theme === 'whispering_woods' ||
+            theme === 'beast_plains' ||
+            theme === 'south_coast' ||
+            theme === 'rocky_ridges') &&
+          !chunkTrees.some((r) => r.variant === 'amber');
+        if (needsAmber) {
+          const amberShare =
+            theme === 'whispering_woods' ? 0.42 : theme === 'rocky_ridges' ? 0.22 : 0.26;
+          for (const r of chunkTrees) {
+            if (r.variant === 'swamp') continue;
+            if (rng() < amberShare) {
+              r.variant = 'amber';
+              mutated = true;
+            }
+          }
+        }
+        const needsAsh =
+          (theme === 'rocky_ridges' ||
+            theme === 'sunken_marshes' ||
+            theme === 'northern_mountains' ||
+            theme === 'pine_highlands') &&
+          !chunkTrees.some((r) => r.variant === 'ash');
+        if (needsAsh) {
+          const ashShare =
+            theme === 'rocky_ridges' ? 0.32 : theme === 'sunken_marshes' ? 0.24 : 0.16;
+          for (const r of chunkTrees) {
+            if (r.variant === 'swamp' || r.variant === 'amber') continue;
+            if (rng() < ashShare) {
+              r.variant = 'ash';
+              mutated = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Gera as Dungeons periféricas e seus monstros guardiões caso ainda não existam
+  if (world.dungeons.length === 0) {
+    mutated = true;
+    const biomeOccurrence = new Map<ChunkBiomeRegion['theme'], number>();
+    const activeBlueprints: DungeonBlueprint[] =
+      cols >= 5
+        ? [
+            ...PERIPHERAL_DUNGEON_BLUEPRINTS,
+            {
+              col: cols - 1,
+              row: 0,
+              kind: 'ruins',
+              name: 'Bastilha da Fronteira Norte',
+              biomeTheme: 'northern_mountains',
+              species: 'skeleton',
+              count: 2,
+              isBossLair: false,
+              minVillageDist: 1650,
+              preferredRelX: 0.48,
+              preferredRelY: 0.56,
+              isInfinitePortal: false,
+              dangerTierOverride: 2,
+            },
+            {
+              col: cols - 1,
+              row: rows - 1,
+              kind: 'cave',
+              name: 'Gruta da Orla Distante',
+              biomeTheme: 'south_coast',
+              species: 'spider',
+              count: 2,
+              isBossLair: false,
+              minVillageDist: 1650,
+              preferredRelX: 0.52,
+              preferredRelY: 0.46,
+              isInfinitePortal: false,
+              dangerTierOverride: 2,
+            },
+            ...(cols >= 7
+              ? [
+                  {
+                    col: 0,
+                    row: rows - 1,
+                    kind: 'ruins' as const,
+                    name: 'Bastião do Poente',
+                    biomeTheme: 'sunken_marshes' as const,
+                    species: 'skeleton' as const,
+                    count: 2,
+                    isBossLair: false,
+                    minVillageDist: 2050,
+                    preferredRelX: 0.46,
+                    preferredRelY: 0.44,
+                    isInfinitePortal: false,
+                    dangerTierOverride: 2 as const,
+                  },
+                  {
+                    col: cols - 1,
+                    row: centerChunk.row,
+                    kind: 'cave' as const,
+                    name: 'Toca da Fronteira Leste',
+                    biomeTheme: 'rocky_ridges' as const,
+                    species: 'wolf' as const,
+                    count: 2,
+                    isBossLair: false,
+                    minVillageDist: 2050,
+                    preferredRelX: 0.55,
+                    preferredRelY: 0.5,
+                    isInfinitePortal: false,
+                    dangerTierOverride: 2 as const,
+                  },
+                ]
+              : []),
+          ]
+        : PERIPHERAL_DUNGEON_BLUEPRINTS;
+    for (const bp of activeBlueprints) {
+      const occ = biomeOccurrence.get(bp.biomeTheme) ?? 0;
+      biomeOccurrence.set(bp.biomeTheme, occ + 1);
+      const spec = MONSTER_CATALOG[bp.species];
+      const preferOuterRing = cols >= 5 && ((bp.dangerTierOverride ?? spec.dangerTier) >= 3 || bp.minVillageDist >= 1500);
+      const targetChunk = resolveChunkCoordsByBiome(
+        world,
+        bp.biomeTheme,
+        occ,
+        bp.col,
+        bp.row,
+        preferOuterRing
+      );
+      const avoidTradeRoadHalfWidth =
+        spec.dangerTier >= 3 || bp.isBossLair ? 200 : undefined;
+      let spot = findDryPeripheralSpotInChunk(
+        world,
+        targetChunk.col,
+        targetChunk.row,
+        bp.preferredRelX,
+        bp.preferredRelY,
+        bp.minVillageDist,
+        world.dungeons,
+        rng,
+        { avoidTradeRoadHalfWidth }
+      );
+
+      // Fallback para Ilha Verde caso um chunk de canto fique 100% no oceano
+      if (!spot) {
+        const fallbackChunks: Array<[number, number]> =
+          cols === 3 && rows === 3
+            ? [
+                [1, 0],
+                [0, 1],
+                [2, 1],
+                [1, 2],
+                [2, 2],
+                [0, 2],
+                [0, 0],
+                [2, 0],
+              ]
+            : (() => {
+                const list: Array<[number, number]> = [];
+                for (let fr = 0; fr < rows; fr++) {
+                  for (let fc = 0; fc < cols; fc++) {
+                    if (fc === centerChunk.col && fr === centerChunk.row) continue;
+                    list.push([fc, fr]);
+                  }
+                }
+                list.sort(
+                  (a, b) =>
+                    Math.hypot(a[0] - centerChunk.col, a[1] - centerChunk.row) -
+                    Math.hypot(b[0] - centerChunk.col, b[1] - centerChunk.row)
+                );
+                return list;
+              })();
+        for (const [fc, fr] of fallbackChunks) {
+          spot = findDryPeripheralSpotInChunk(
+            world,
+            fc,
+            fr,
+            0.5,
+            0.5,
+            VILLAGE_MONSTER_SAFE_RADIUS,
+            world.dungeons,
+            rng,
+            { avoidTradeRoadHalfWidth }
+          );
+          if (spot) break;
+        }
+      }
+
+      if (!spot) continue;
+      const effectiveTier = bp.dangerTierOverride ?? spec.dangerTier;
+      const respawnAfterDays = bp.isInfinitePortal
+        ? 18 + Math.floor(rng() * 8) // ciclo de metadado T2/T3 dos Portais Profundos (18–25 dias)
+        : bp.isBossLair
+          ? 30 + Math.floor(rng() * 11) // 30–40 dias (~1 ano simulado)
+          : 10 + Math.floor(rng() * 5); // 10–14 dias (covis T1 rasos)
+
+      const actualCol = Math.max(0, Math.min(cols - 1, Math.floor(spot.x / CHUNK_WIDTH)));
+      const actualRow = Math.max(0, Math.min(rows - 1, Math.floor(spot.y / CHUNK_HEIGHT)));
+      const biome = getChunkBiomeAt(spot.x, spot.y, world.map)?.theme ?? bp.biomeTheme;
+
+      const dungeon: DungeonSite = {
+        id: `dng_${world.nextId++}`,
+        kind: bp.kind,
+        name: bp.name,
+        biomeTheme: biome,
+        chunkCol: actualCol,
+        chunkRow: actualRow,
+        dangerTier: effectiveTier,
+        isBossLair: bp.isBossLair,
+        guardianSpecies: bp.species,
+        guardianCount: bp.isInfinitePortal ? 0 : bp.count,
+        x: spot.x,
+        y: spot.y,
+        state: 'active',
+        clearedDay: null,
+        respawnAfterDays,
+        chest: buildChestForDungeon(
+          world,
+          spot.x,
+          spot.y,
+          effectiveTier,
+          bp.isBossLair,
+          rng,
+          Boolean(bp.isInfinitePortal)
+        ),
+        ...(bp.theme ? { theme: bp.theme } : {}),
+        ...(bp.isInfinitePortal ? { isInfinitePortal: true, activeRunId: null } : {}),
+      };
+
+      world.dungeons.push(dungeon);
+      if (dungeon.isInfinitePortal) {
+        const entryGuards = spawnPortalEntryGuards(world, dungeon, rng);
+        world.monsters.push(...entryGuards);
+      } else if (dungeon.guardianCount > 0) {
+        const guardians = spawnGuardiansForDungeon(world, dungeon, rng);
+        world.monsters.push(...guardians);
+      }
+    }
+
+  }
+
+  // 3. Patrulhas errantes Tier 1–2 (Slimes, Lobos, Aranhas e Esqueletos — individuais e duplas)
+  // espalhadas pelos 8 chunks periféricos respeitando teto global e mantendo (1,1) 100% livre (v0.19.5)
+  const existingRoamers = world.monsters.filter((m) => m.state !== 'dead' && !m.dungeonId);
+  const maxRoamers = getMaxRoamingMonsters(world);
+  if (existingRoamers.length < 6) {
+    const addedRoamers = populateRoamingTier12Patrols(world, rng, maxRoamers);
+    if (addedRoamers > 0) mutated = true;
+  }
+
+  // 3b. Acampamento Goblin periférico (v0.19.5 — idempotente para novos mundos e saves antigos)
+  if (hydrateGoblinCamps(world, rng)) {
+    mutated = true;
+  }
+
+  // 3c. Props de bioma periférico para saves legados e pilares de ruína ao redor de dungeons 'ruins'
+  const decorAvoidPoints: Array<{ x: number; y: number; minDist?: number }> = [
+    ...world.structures.map((s) => ({ x: s.x, y: s.y, minDist: 72 })),
+    ...world.dungeons.map((d) => ({ x: d.x, y: d.y, minDist: 86 })),
+    ...(world.goblinCamps ?? []).map((c) => ({ x: c.centerX, y: c.centerY, minDist: 96 })),
+  ];
+  const biomeDecorDensity = cols >= 7 ? 0.38 : cols >= 5 ? 0.55 : 1;
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      if (col === centerChunk.col && row === centerChunk.row) continue;
+      const theme =
+        chunks.find((c) => c.col === col && c.row === row)?.theme ??
+        (col === 0 && row === rows - 1
+          ? 'sunken_marshes'
+          : row === 0
+            ? 'northern_mountains'
+            : 'beast_plains');
+      if (
+        populatePeripheralBiomeDecorForChunk(
+          world.map,
+          col,
+          row,
+          theme,
+          world.resources,
+          rng,
+          decorAvoidPoints,
+          biomeDecorDensity
+        ) > 0
+      ) {
+        mutated = true;
+      }
+    }
+  }
+
+  for (const dungeon of world.dungeons) {
+    if (dungeon.kind !== 'ruins' || isPointInCentralChunk(dungeon.x, dungeon.y, 0, world.map)) continue;
+    const hasNearbyPillar = world.map.decor.some(
+      (d) =>
+        d.kind === 'ruins_pillar' &&
+        (d.x - dungeon.x) * (d.x - dungeon.x) + (d.y - dungeon.y) * (d.y - dungeon.y) <
+          135 * 135
+    );
+    if (hasNearbyPillar) continue;
+
+    const offsets: Array<[number, number]> = [
+      [-64, 18],
+      [66, -12],
+    ];
+    for (const [ox, oy] of offsets) {
+      const px = dungeon.x + ox;
+      const py = dungeon.y + oy;
+      if (
+        px < 80 ||
+        px > world.map.width - 80 ||
+        py < MOUNTAIN_BAND_Y + 45 ||
+        py > world.map.height - 70
+      ) {
+        continue;
+      }
+      if (isPointInCentralChunk(px, py, 16, world.map)) continue;
+      if (isPointInWater(px, py, world.map, 36)) continue;
+      if (Math.hypot(px - dungeon.chest.x, py - dungeon.chest.y) < 38) continue;
+      if (world.structures.some((s) => Math.hypot(s.x - px, s.y - py) < 62)) continue;
+      if (world.resources.some((r) => Math.hypot(r.x - px, r.y - py) < 38)) continue;
+      world.map.decor.push({
+        x: px,
+        y: py,
+        kind: 'ruins_pillar',
+        color: '#8E8A7E',
+        scale: 0.94 + rng() * 0.16,
+        flipX: ox < 0 ? 1 : -1,
+      });
+      mutated = true;
+      break; // 1 pilar cênico garantido ao lado da ruína já emoldura sem poluir
+    }
+
+    const hasNearbyFlagstone = world.map.decor.some(
+      (d) =>
+        d.kind === 'ruins_flagstone' &&
+        (d.x - dungeon.x) * (d.x - dungeon.x) + (d.y - dungeon.y) * (d.y - dungeon.y) <
+          135 * 135
+    );
+    if (!hasNearbyFlagstone) {
+      const flagOffsets: Array<[number, number]> = [
+        [8, 46],
+        [-38, 38],
+        [44, 34],
+      ];
+      for (const [fx, fy] of flagOffsets) {
+        const px = dungeon.x + fx;
+        const py = dungeon.y + fy;
+        if (
+          px < 80 ||
+          px > world.map.width - 80 ||
+          py < MOUNTAIN_BAND_Y + 45 ||
+          py > world.map.height - 70
+        ) {
+          continue;
+        }
+        if (isPointInCentralChunk(px, py, 16, world.map)) continue;
+        if (isPointInWater(px, py, world.map, 36)) continue;
+        world.map.decor.push({
+          x: px,
+          y: py,
+          kind: 'ruins_flagstone',
+          color: '#8C8879',
+          scale: 0.94 + rng() * 0.16,
+          flipX: rng() > 0.5 ? 1 : -1,
+        });
+        mutated = true;
+        break;
+      }
+    }
+  }
+
+  // 4. Fauna silvestre leve nos chunks periféricos para sustentar caça em campo durante expedições (v0.19.1)
+  const peripheralAnimals = world.animals.filter(
+    (a) => a.state !== 'dead' && !isPointInCentralChunk(a.x, a.y, 0, world.map)
+  );
+  if (peripheralAnimals.length < 4) {
+    const wildFaunaSpecs: Array<{
+      col: number;
+      row: number;
+      relX: number;
+      relY: number;
+      species: Animal['species'];
+    }> = [
+      { col: 0, row: 1, relX: 0.62, relY: 0.44, species: 'deer' },
+      { col: 2, row: 1, relX: 0.34, relY: 0.46, species: 'deer' },
+      { col: 1, row: 2, relX: 0.56, relY: 0.38, species: 'rabbit' },
+      { col: 2, row: 2, relX: 0.38, relY: 0.42, species: 'rabbit' },
+      { col: 0, row: 0, relX: 0.64, relY: 0.66, species: 'deer' },
+      { col: 2, row: 0, relX: 0.32, relY: 0.64, species: 'rabbit' },
+    ];
+    for (const fSpec of wildFaunaSpecs) {
+      const spot = findDryPeripheralSpotInChunk(
+        world,
+        fSpec.col,
+        fSpec.row,
+        fSpec.relX,
+        fSpec.relY,
+        420,
+        [],
+        rng
+      );
+      if (!spot) continue;
+      const isDeer = fSpec.species === 'deer';
+      world.animals.push({
+        id: `ani_${world.nextId++}`,
+        species: fSpec.species,
+        x: spot.x,
+        y: spot.y,
+        vx: 0,
+        vy: 0,
+        facing: rng() > 0.5 ? 1 : -1,
+        walkPhase: rng() * Math.PI * 2,
+        state: 'grazing',
+        stateTimer: 2 + rng() * 4,
+        targetPos: null,
+        health: isDeer ? 32 : 16,
+        maxHealth: isDeer ? 32 : 16,
+        armorClass: isDeer ? 12 : 13,
+        combatCooldown: 0,
+        aggroTargetId: null,
+        chargeTimer: 0,
+        hitAnimTimer: 0,
+        hasAntlers: isDeer && rng() > 0.45,
+        scale: isDeer ? 0.94 + rng() * 0.14 : 0.9 + rng() * 0.16,
+        coatColor: isDeer ? '#A8744A' : '#BFA98B',
+        fadeTimer: 0,
+      });
+      mutated = true;
+    }
+  }
+
+  // 5. Veios de minério periféricos por bioma (T2 Ferro / T3 Cristal Arcano — jamais toca o Chunk Central 1,1)
+  const hasOreVeins = world.resources.some(
+    (r) => r.kind === 'ore_vein_iron' || r.kind === 'ore_vein_arcane'
+  );
+  if (!hasOreVeins) {
+    const veinSpecs: Array<{
+      col: number;
+      row: number;
+      biomeTheme: ChunkBiomeRegion['theme'];
+      occurrenceIndex?: number;
+      relX: number;
+      relY: number;
+      kind: 'ore_vein_iron' | 'ore_vein_arcane';
+    }> = [
+      // T2 — Bosques e arredores (Ferro)
+      { col: 2, row: 1, biomeTheme: 'whispering_woods', relX: 0.28, relY: 0.34, kind: 'ore_vein_iron' },
+      { col: 2, row: 1, biomeTheme: 'whispering_woods', relX: 0.56, relY: 0.68, kind: 'ore_vein_iron' },
+      { col: 1, row: 0, biomeTheme: 'pine_highlands', relX: 0.34, relY: 0.72, kind: 'ore_vein_iron' },
+      { col: 1, row: 0, biomeTheme: 'pine_highlands', relX: 0.68, relY: 0.66, kind: 'ore_vein_iron' },
+      { col: 0, row: 1, biomeTheme: 'rocky_ridges', relX: 0.74, relY: 0.64, kind: 'ore_vein_iron' },
+      { col: 2, row: 2, biomeTheme: 'beast_plains', relX: 0.34, relY: 0.32, kind: 'ore_vein_iron' },
+      // T3 — Montanhas, Ruínas e Pântanos (Cristal Arcano)
+      { col: 0, row: 0, biomeTheme: 'northern_mountains', occurrenceIndex: 0, relX: 0.66, relY: 0.7, kind: 'ore_vein_arcane' },
+      { col: 2, row: 0, biomeTheme: 'northern_mountains', occurrenceIndex: 1, relX: 0.36, relY: 0.68, kind: 'ore_vein_arcane' },
+      { col: 0, row: 1, biomeTheme: 'rocky_ridges', relX: 0.42, relY: 0.44, kind: 'ore_vein_arcane' },
+      { col: 0, row: 2, biomeTheme: 'sunken_marshes', relX: 0.64, relY: 0.36, kind: 'ore_vein_arcane' },
+    ];
+    for (const vs of veinSpecs) {
+      const targetChunk = resolveChunkCoordsByBiome(
+        world,
+        vs.biomeTheme,
+        vs.occurrenceIndex ?? 0,
+        vs.col,
+        vs.row
+      );
+      const spot = findDryPeripheralSpotInChunk(
+        world,
+        targetChunk.col,
+        targetChunk.row,
+        vs.relX,
+        vs.relY,
+        420,
+        [],
+        rng
+      );
+      if (!spot) continue;
+      if (world.resources.some((r) => Math.hypot(r.x - spot.x, r.y - spot.y) < 62)) continue;
+      world.resources.push(
+        makeOreVeinNode(`vein_${world.nextId++}`, vs.kind, spot.x, spot.y, 0.94 + rng() * 0.16, rng)
+      );
+      mutated = true;
+    }
+  }
+
+  if (syncClanBanners(world, rng)) {
+    mutated = true;
+  }
+
+  return mutated;
+}
+
+export const MAX_GLOBAL_LOOT_POUCHES = 28;
+export const LOOT_POUCH_EXPIRE_DAYS = 3;
+
+export function spawnLootPouch(
+  world: WorldState,
+  params: {
+    x: number;
+    y: number;
+    coins: number;
+    dungeonLoot?: number;
+    materials?: Partial<Record<BiomeMaterialId, number>>;
+    craftedItem?: CraftedItem | null;
+    specialItem?: SpecialItem | null;
+    rarity?: ItemRarity;
+    isHighRarity?: boolean;
+    neverExpires?: boolean;
+    sourceName?: string;
+    expireDays?: number;
+  }
+): LootPouch {
+  if (!Array.isArray(world.lootPouches)) {
+    world.lootPouches = [];
+  }
+
+  // Enforça teto global (25–30) removendo primeiro saquinhos antigos de baixa raridade (jamais apaga Únicos)
+  while (world.lootPouches.length >= MAX_GLOBAL_LOOT_POUCHES) {
+    const lowIdx = world.lootPouches.findIndex((p) => !p.neverExpires && (!p.isHighRarity || p.claimed));
+    if (lowIdx >= 0) {
+      world.lootPouches.splice(lowIdx, 1);
+    } else {
+      const nonUniqueIdx = world.lootPouches.findIndex((p) => !p.neverExpires);
+      if (nonUniqueIdx >= 0) {
+        world.lootPouches.splice(nonUniqueIdx, 1);
+      } else {
+        world.lootPouches.shift();
+      }
+    }
+  }
+
+  const rarity: ItemRarity = params.rarity ?? 'Comum';
+  const isUnique = rarity === 'Único' || params.craftedItem?.rarity === 'Único' || Boolean(params.neverExpires);
+  const isHighRarity = Boolean(
+    params.isHighRarity ||
+      isUnique ||
+      rarity === 'Lendário' ||
+      params.specialItem ||
+      params.craftedItem?.rarity === 'Lendário'
+  );
+  const defaultExpire = getWorldRules(world).lootPouchExpireDays;
+  const ttl = Math.max(
+    1,
+    Math.min(
+      7,
+      Math.round(
+        params.expireDays !== undefined && params.expireDays !== LOOT_POUCH_EXPIRE_DAYS
+          ? params.expireDays
+          : defaultExpire
+      )
+    )
+  );
+  const pouch: LootPouch = {
+    id: `pouch_${world.nextId++}`,
+    x: Math.round(params.x),
+    y: Math.round(params.y),
+    coins: Math.max(0, Math.floor(params.coins)),
+    dungeonLoot: Math.max(0, Math.floor(params.dungeonLoot ?? 0)),
+    materials: params.materials ? { ...params.materials } : undefined,
+    craftedItem: params.craftedItem ?? null,
+    specialItem: params.specialItem ?? null,
+    rarity,
+    isHighRarity,
+    neverExpires: isUnique,
+    sourceName: params.sourceName,
+    createdDay: world.time.totalDays,
+    expiresDay: world.time.totalDays + ttl,
+    claimed: false,
+  };
+  world.lootPouches.push(pouch);
+  return pouch;
+}
+
+export function applyCraftedItemToAgent(
+  agent: Agent,
+  item: CraftedItem,
+  world?: Pick<WorldState, 'rules'>
+): boolean {
+  const strictClassProficiency = world ? getWorldRules(world).strictClassProficiency : true;
+  if (!canEquip(agent, item, { strictClassProficiency }).ok) return false;
+  const eq = ensureAgentEquipment(agent);
+
+  if (item.slot === 'weapon') {
+    const prevWeaponKind = eq.weaponKind;
+    clearEquipmentSlotMetadata(eq, 'weapon');
+    eq.weaponTier = item.tier;
+    eq.weaponKind = item.weaponKind ?? prevWeaponKind;
+    const twoHanded = isWeaponTwoHanded(eq.weaponKind, item.twoHanded);
+    eq.weaponTwoHanded = twoHanded;
+    eq.weaponDamageDie = item.damageDie;
+    if (twoHanded) {
+      clearEquipmentSlotMetadata(eq, 'shield');
+    }
+    eq.weaponRarity = item.rarity;
+    eq.weaponName = item.name;
+    eq.weaponCraftedBy = item.craftedByName;
+    eq.weaponDurability = item.durability;
+    eq.weaponMaxDurability = item.maxDurability;
+    eq.weaponBonuses = { ...item.bonuses };
+    eq.weaponRequirements = { ...item.requirements };
+    eq.weaponSpriteKey = item.spriteKey;
+    eq.weaponHeirloomFrom = item.heirloomFromName;
+    if (item.specialEffect && (!eq.specialItem || eq.specialItem.id.startsWith('eff_'))) {
+      eq.specialItem = {
+        id: `eff_${item.id}`,
+        name: item.name,
+        effect: item.specialEffect,
+        weaponKind:
+          item.weaponKind === 'sword' || item.weaponKind === 'dagger' || item.weaponKind === 'mace'
+            ? item.weaponKind
+            : undefined,
+      };
+    } else if (!item.specialEffect && eq.specialItem?.id.startsWith('eff_')) {
+      eq.specialItem = null;
+    }
+    syncAgentEquipmentSlots(agent, 'weapon');
+    return true;
+  }
+
+  if (item.slot === 'armor') {
+    clearEquipmentSlotMetadata(eq, 'armor');
+    eq.armorTier = item.tier;
+    eq.armorCategory = inferArmorCategory(item);
+    eq.armorSpriteKey = item.spriteKey;
+    eq.armorRarity = item.rarity;
+    eq.armorName = item.name;
+    eq.armorCraftedBy = item.craftedByName;
+    eq.armorDurability = item.durability;
+    eq.armorMaxDurability = item.maxDurability;
+    eq.armorBonuses = { ...item.bonuses };
+    eq.armorRequirements = { ...item.requirements };
+    eq.armorHeirloomFrom = item.heirloomFromName;
+    syncAgentEquipmentSlots(agent, 'armor');
+    const prevMax = agent.maxHp;
+    agent.maxHp = computeAgentMaxHp(agent);
+    if (agent.maxHp > prevMax) {
+      applyAgentHpDelta(agent, agent.maxHp - prevMax);
+    } else if (agent.hp > agent.maxHp) {
+      agent.hp = agent.maxHp;
+      syncAgentHealthPct(agent);
+    }
+    return true;
+  }
+
+  if (item.slot === 'shield') {
+    if (isWeaponTwoHanded(eq.weaponKind, eq.weaponTwoHanded)) return false;
+    clearEquipmentSlotMetadata(eq, 'shield');
+    eq.hasShield = true;
+    eq.shieldKind =
+      item.shieldKind ?? (item.spriteKey === 'offhand_buckler' ? 'buckler' : 'shield');
+    eq.shieldSpriteKey = item.spriteKey ?? 'offhand_shield';
+    eq.shieldRarity = item.rarity;
+    eq.shieldName = item.name;
+    eq.shieldCraftedBy = item.craftedByName;
+    eq.shieldDurability = item.durability;
+    eq.shieldMaxDurability = item.maxDurability;
+    eq.shieldBonuses = { ...item.bonuses };
+    eq.shieldRequirements = { ...item.requirements };
+    eq.shieldHeirloomFrom = item.heirloomFromName;
+    syncAgentEquipmentSlots(agent, 'shield');
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Coleta atômica de um saquinho de loot (`pouch.claimed = true`) com respeito estrito a `canEquip` (zero loop).
+ */
+export function claimLootPouch(
+  world: WorldState,
+  agent: Agent,
+  pouch: LootPouch,
+  emitEvent?: EventEmitterFn
+): boolean {
+  if (!agent.alive || pouch.claimed) return false;
+  pouch.claimed = true;
+
+  const eq = ensureAgentEquipment(agent);
+  let gainedCoins = pouch.coins;
+  if (gainedCoins > 0) {
+    agent.coins += gainedCoins;
+  }
+
+  if (pouch.dungeonLoot > 0) {
+    addDungeonLootToBag(agent, pouch.dungeonLoot);
+  }
+
+  if (pouch.materials) {
+    for (const matId of ALL_BIOME_MATERIAL_IDS) {
+      const qty = pouch.materials[matId] ?? 0;
+      if (qty > 0) {
+        addMaterialToBag(agent, matId, qty);
+      }
+    }
+  }
+
+  const rules = getWorldRules(world);
+  let highlight = '';
+  if (pouch.craftedItem) {
+    const item = pouch.craftedItem;
+    const equipCheck = canEquip(agent, item, { strictClassProficiency: rules.strictClassProficiency });
+    if (
+      equipCheck.ok &&
+      scoreCraftedItemForAgent(agent, item) > scoreEquippedSlotForAgent(agent, item.slot)
+    ) {
+      applyCraftedItemToAgent(agent, item, world);
+      highlight = ` e equipou ${item.name} (${item.rarity})`;
+    } else if (addSpareCraftedItemToBag(agent, item)) {
+      highlight = ` e guardou ${item.name} na bolsa`;
+    } else {
+      const salvage = Math.max(4, Math.round(item.baseValue * 0.5));
+      agent.coins += salvage;
+      gainedCoins += salvage;
+    }
+  }
+
+  if (pouch.specialItem) {
+    if (!eq.specialItem) {
+      eq.specialItem = { ...pouch.specialItem };
+      if (
+        eq.specialItem.weaponKind &&
+        (!rules.strictClassProficiency || canAgentUseWeaponKind(agent, eq.specialItem.weaponKind)) &&
+        !isWeaponTwoHanded(eq.weaponKind, eq.weaponTwoHanded)
+      ) {
+        eq.weaponKind = eq.specialItem.weaponKind;
+      }
+      highlight = highlight || ` e conquistou ${eq.specialItem.name}`;
+    } else if (addSpareRelicToBag(agent, { ...pouch.specialItem })) {
+      highlight = highlight || ` e guardou ${pouch.specialItem.name} na bolsa`;
+    } else {
+      agent.coins += 18;
+      gainedCoins += 18;
+    }
+  }
+
+  if (pouch.tornMap && world.fogOfWar) {
+    const mapRng = createRng(
+      (world.seed ^
+        Math.imul(Math.round(pouch.x) + 17, 2654435761) ^
+        Math.imul(Math.round(pouch.y) + 31, 1597334677) ^
+        world.nextId) >>>
+        0
+    );
+    revealRandomFogSector(world, mapRng, MOUNTAIN_BAND_Y + 180, 460);
+    highlight = highlight || ' e decifrou um Mapa Rasgado da névoa';
+  }
+
+  if (world.lootPouches) {
+    const idx = world.lootPouches.findIndex((p) => p.id === pouch.id);
+    if (idx >= 0) world.lootPouches.splice(idx, 1);
+  }
+
+  pushCombatTextCue(world, {
+    x: pouch.x,
+    y: pouch.y - 22,
+    text: pouch.isHighRarity ? `★ +${gainedCoins}🪙` : `+${gainedCoins}🪙`,
+    outcome: 'heal',
+    targetAgentId: agent.id,
+  });
+
+  if (pouch.isHighRarity) {
+    pushVisualEffectCue(world, {
+      kind: 'mastery_glow',
+      x: pouch.x,
+      y: pouch.y - 12,
+    });
+    const msg = `${agent.name} recolheu um saque ${pouch.rarity.toLowerCase()}${highlight} (+${gainedCoins} moedas).`;
+    addDiaryEntry(agent, world.time, msg, 'milestone');
+    emitEvent?.('dungeon', msg, { agentId: agent.id, x: pouch.x, y: pouch.y });
+  }
+
+  return true;
+}
+
+export function cleanupExpiredLootPouchesDaily(world: WorldState): number {
+  if (!Array.isArray(world.lootPouches) || world.lootPouches.length === 0) return 0;
+  const before = world.lootPouches.length;
+  world.lootPouches = world.lootPouches.filter(
+    (p) => !p.claimed && (p.neverExpires === true || p.expiresDay >= world.time.totalDays)
+  );
+  return before - world.lootPouches.length;
+}
+
+export function regenerateOreVeinsDaily(world: WorldState): number {
+  let restored = 0;
+  for (const res of world.resources) {
+    if (res.kind !== 'ore_vein_iron' && res.kind !== 'ore_vein_arcane') continue;
+    if (
+      res.amount <= 0 &&
+      typeof res.depletedUntilDay === 'number' &&
+      world.time.totalDays >= res.depletedUntilDay
+    ) {
+      res.amount = res.maxAmount;
+      res.depletedUntilDay = undefined;
+      restored++;
+    }
+  }
+  return restored;
+}
+
+/**
+ * Estima o patamar de combate (Tier 1–4) de um habitante para avaliação orgânica de risco
+ * antes da chegada da Guilda de Aventureiros (Passo 5).
+ */
+export function estimateAgentCombatTier(agent: Agent): 1 | 2 | 3 | 4 {
+  const eq = agent.equipment;
+  const hasIronWeapon = eq?.weaponTier === 'iron';
+  const hasStoneOrBetter = eq?.weaponTier === 'stone' || hasIronWeapon;
+  const hasIronArmor = eq?.armorTier === 'iron';
+  const hasArmorOrShield =
+    (eq?.armorTier && eq.armorTier !== 'none') || Boolean(eq?.hasShield);
+  const hasRelic = Boolean(eq?.specialItem);
+
+  if (agent.level >= 7 && hasIronWeapon && hasIronArmor && hasRelic) {
+    return 4;
+  }
+  if (agent.level >= 5 && hasIronWeapon && (hasArmorOrShield || hasRelic)) {
+    return 3;
+  }
+  if (
+    agent.level >= 2 ||
+    hasStoneOrBetter ||
+    (agent.profession === 'Caçador' && agent.mastery !== 'Aprendiz')
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+export function shouldAgentFleeMonster(
+  agent: Agent,
+  monster: Monster,
+  nearbyAlliesCount = 0
+): boolean {
+  if (agent.needs.health <= HUNTER_RETREAT_HEALTH_PCT) return true;
+  const baseTier = estimateAgentCombatTier(agent);
+
+  // Escala de moral coletiva: aliados armados adicionais fortalecem a linha de combate
+  let groupBonus = 0;
+  if (nearbyAlliesCount >= 3) {
+    groupBonus = 3;
+  } else if (nearbyAlliesCount >= 2) {
+    groupBonus = 2;
+  } else if (nearbyAlliesCount >= 1) {
+    groupBonus = 1;
+  }
+
+  // Corajosos, Veteranos e indivíduos de alta Coragem sustentam a investida
+  if (agent.personality === 'Corajoso' || agent.acquiredTraits.includes('Veterano')) {
+    groupBonus += 1;
+  }
+  if (agent.stats.cor >= 8) {
+    groupBonus += 1;
+  }
+
+  const effectiveTier = Math.min(4, baseTier + groupBonus);
+  return monster.dangerTier > effectiveTier;
+}
+
+/**
+ * Registra o avistamento de um monstro perigoso/Chefe no Diário do explorador e na Crônica,
+ * com cooldown de 2 dias por explorador para evitar spam.
+ */
+export function recordMonsterSightingRetreat(
+  agent: Agent,
+  monster: Monster,
+  world: WorldState,
+  emitEvent?: EventEmitterFn
+): boolean {
+  if (!monster.isBoss && monster.dangerTier < 3) return false;
+  if (
+    typeof agent.lastBossSightingDay === 'number' &&
+    world.time.totalDays - agent.lastBossSightingDay < 2
+  ) {
+    return false;
+  }
+
+  agent.lastBossSightingDay = world.time.totalDays;
+  const biomeName =
+    getChunkBiomeAt(monster.x, monster.y, world.map)?.name ?? 'as terras selvagens';
+  const msg = `${agent.name} avistou ${monster.name} em ${biomeName} e recuou a tempo!`;
+
+  addDiaryEntry(agent, world.time, msg, 'milestone');
+  notifyProtagonistEvent(world, agent, 'danger', msg);
+  if (emitEvent) {
+    emitEvent('monster', msg, {
+      agentId: agent.id,
+      monsterId: monster.id,
+      x: monster.x,
+      y: monster.y,
+    });
+  }
+  return true;
+}
+
+/**
+ * Tenta abrir o baú de uma Dungeon quando não há guardiões vivos por perto (< 160px).
+ */
+export function tryLootDungeonChest(
+  agent: Agent,
+  dungeon: DungeonSite,
+  world: WorldState,
+  emitEvent?: EventEmitterFn
+): boolean {
+  if (dungeon.chest.opened) return false;
+  const monsters = world.monsters ?? [];
+  const hasNearbyGuardian = monsters.some(
+    (m) =>
+      m.state !== 'dead' &&
+      m.hp > 0 &&
+      (m.dungeonId === dungeon.id || Math.hypot(m.x - dungeon.chest.x, m.y - dungeon.chest.y) < 160) &&
+      Math.hypot(m.x - dungeon.chest.x, m.y - dungeon.chest.y) < 180
+  );
+  if (hasNearbyGuardian) return false;
+
+  dungeon.chest.opened = true;
+  const eq = ensureAgentEquipment(agent);
+  let gainedCoins = dungeon.chest.coins;
+  let relicLabel = '';
+
+  const lootCount = dungeon.isBossLair ? 2 : 1;
+  const lootAdded = addDungeonLootToBag(agent, lootCount);
+
+  const rules = getWorldRules(world);
+  const isReducedPortalChest =
+    Boolean(dungeon.isInfinitePortal) && rules.reducedEntryChestEnabled;
+
+  // v0.28.2: Baú da entrada de Portais Infinitos entrega só 6–18 moedas + 1–2 materiais comuns (sem SpecialItem / Lâmina Solar)
+  if (isReducedPortalChest) {
+    const matRng = createRng(
+      (world.seed ^
+        Math.imul(world.time.totalDays + 3, 2654435761) ^
+        Math.imul(world.nextId + 11, 1597334677)) >>>
+        0
+    );
+    const theme = dungeon.theme ?? 'toxic_pit';
+    const matPool = PORTAL_THEME_COMMON_MATERIALS[theme] ?? PORTAL_THEME_COMMON_MATERIALS.toxic_pit;
+    const matCount = matRng() < 0.5 ? 2 : 1;
+    for (let i = 0; i < matCount; i++) {
+      const mat = matPool[Math.floor(matRng() * matPool.length)];
+      addMaterialToBag(agent, mat, 1);
+    }
+    gainedCoins = Math.max(6, Math.min(18, gainedCoins));
+    relicLabel = ` + ${matCount} material(is) comum(ns)`;
+  } else {
+    if (dungeon.chest.specialItem) {
+      if (!eq.specialItem) {
+        eq.specialItem = { ...dungeon.chest.specialItem };
+        if (
+          eq.specialItem.weaponKind &&
+          (!rules.strictClassProficiency || canAgentUseWeaponKind(agent, eq.specialItem.weaponKind)) &&
+          !isWeaponTwoHanded(eq.weaponKind, eq.weaponTwoHanded)
+        ) {
+          eq.weaponKind = eq.specialItem.weaponKind;
+        }
+        relicLabel = ` e a relíquia ${eq.specialItem.name}`;
+      } else if (addSpareRelicToBag(agent, { ...dungeon.chest.specialItem })) {
+        relicLabel = ` e guardou ${dungeon.chest.specialItem.name} na bolsa`;
+      } else {
+        gainedCoins += 22;
+      }
+    }
+
+    // Chance única mundial da Lâmina Solar em baús T3 ou Covis de Chefe (exclusiva de chefes/baús profundos)
+    if (dungeon.dangerTier >= 3 || dungeon.isBossLair) {
+      const sunbladeRng = createRng(
+        (world.seed ^
+          Math.imul(world.time.totalDays + 1, 2654435761) ^
+          Math.imul(world.nextId + 7, 1597334677)) >>>
+          0
+      );
+      const sunblade = tryRollUniqueSunblade(world, sunbladeRng);
+      if (sunblade) {
+        if (
+          canEquip(agent, sunblade, { strictClassProficiency: rules.strictClassProficiency }).ok &&
+          applyCraftedItemToAgent(agent, sunblade, world)
+        ) {
+          relicLabel += ` + ★ Lâmina Solar [Único]!`;
+        } else if (addSpareCraftedItemToBag(agent, sunblade)) {
+          relicLabel += ` + ★ Lâmina Solar [Único] guardada na bolsa!`;
+        } else {
+          const guild = world.structures.find((s) => s.kind === 'adventurer_guild' && s.complete);
+          if (guild) {
+            guild.guildVault = guild.guildVault ?? [];
+            guild.guildVault.push(sunblade);
+            relicLabel += ` + ★ Lâmina Solar [Único] enviada ao Cofre da Guilda!`;
+          } else {
+            spawnLootPouch(world, {
+              x: dungeon.chest.x,
+              y: dungeon.chest.y,
+              coins: 0,
+              craftedItem: sunblade,
+              rarity: 'Único',
+              isHighRarity: true,
+              neverExpires: true,
+              sourceName: dungeon.name,
+            });
+            relicLabel += ` + ★ Lâmina Solar [Único] ao pé do baú!`;
+          }
+        }
+      }
+    }
+  }
+
+  agent.coins += gainedCoins;
+  grantCharacterXp(agent, dungeon.isBossLair ? 65 : 28, world, emitEvent);
+
+  pushVisualEffectCue(world, {
+    kind: 'mastery_glow',
+    x: dungeon.chest.x,
+    y: dungeon.chest.y - 16,
+  });
+  pushCombatTextCue(world, {
+    x: dungeon.chest.x,
+    y: dungeon.chest.y - 26,
+    text: `+${gainedCoins}🪙`,
+    outcome: 'heal',
+    targetAgentId: agent.id,
+  });
+
+  const lootText = lootAdded > 0 ? ` · +${lootAdded} tesouro(s)` : '';
+  const msg = `${agent.name} saqueou o baú de ${dungeon.name} (+${gainedCoins} moedas${lootText}${relicLabel}).`;
+  addDiaryEntry(agent, world.time, msg, 'milestone');
+  notifyProtagonistEvent(world, agent, 'milestone', msg);
+  if (emitEvent) {
+    emitEvent('dungeon', msg, {
+      agentId: agent.id,
+      dungeonId: dungeon.id,
+      x: dungeon.chest.x,
+      y: dungeon.chest.y,
+    });
+  }
+
+  return true;
+}
+
+/**
+ * Ataque D&D de um habitante contra um Monstro do Bestiário (Lote C).
+ * Integra: 1d20 vs CA, vulnerabilidade de Esqueleto a Maça (+2), Carapaça de Pedra do Golem (-2),
+ * bloqueio de regeneração do Troll por `fire_damage` (8s), lifesteal, loot e marcos históricos.
+ */
+export function resolveAgentAttackMonster(
+  attacker: Agent,
+  monster: Monster,
+  weapon: WeaponKind,
+  world: WorldState,
+  rng: () => number,
+  emitEvent?: EventEmitterFn
+): AttackResolution {
+  const spec = MONSTER_CATALOG[monster.species];
+  const isDarkCombat =
+    Boolean(monster.dungeonId) ||
+    (world.time.dayPhase === 'Noite' &&
+      !world.structures.some(
+        (s) =>
+          s.complete &&
+          (s.kind === 'campfire' || s.kind === 'outpost_shelter' || s.kind === 'blacksmith_forge') &&
+          Math.hypot(s.x - attacker.x, s.y - attacker.y) <= 260
+      ));
+  const isTargetUndead = monsterHasTag(monster.species, 'undead');
+  const metrics = resolveHeroAttackMetrics(attacker, {
+    weaponOverride: weapon,
+    isTargetUndead,
+    isDarkCombat,
+  });
+  const isRanged = metrics.isRanged;
+  const sunbladeEquipped = metrics.sunbladeEquipped;
+  const attackBonus = metrics.attackBonus;
+  const damageBonus = metrics.damageBonus;
+
+  const flankingAllies = world.agents.filter(
+    (other) =>
+      other.id !== attacker.id &&
+      other.alive &&
+      !other.unconscious &&
+      other.species === 'human' &&
+      !other.isInsideHouse &&
+      Math.hypot(other.x - monster.x, other.y - monster.y) <= 95
+  ).length;
+  const isDebuffed =
+    attacker.needs.energy < 15 ||
+    (attacker.slowTimer ?? 0) > 0 ||
+    (attacker.disadvantageTimer ?? 0) > 0 ||
+    (attacker.acquiredTraits.includes('Traumatizado') && attacker.needs.health < 55);
+  const advantage: RollAdvantageMode = isDebuffed
+    ? 'disadvantage'
+    : flankingAllies >= 1 || (attacker.acquiredTraits.includes('Veterano') && !monster.isBoss)
+      ? 'advantage'
+      : 'normal';
+
+  const skill = prepareGuildClassSkillOnAttack({
+    attacker,
+    hasFlankingAlly: flankingAllies >= 1,
+    isTargetUndead,
+    baseAdvantage: advantage,
+    rng,
+    deferCooldown: true,
+  });
+
+  const effectiveTargetAc =
+    metrics.armorPiercing > 0 && monster.armorClass <= 15
+      ? Math.max(10, monster.armorClass - metrics.armorPiercing)
+      : monster.armorClass;
+
+  const res = resolveAttackRoll(
+    {
+      attackBonus,
+      damageDie: metrics.baseDie,
+      damageBonus,
+      targetAc: effectiveTargetAc,
+      targetArmorAndShield:
+        (spec.physicalDamageReduction ?? 0) > 0
+          ? 5
+          : isTargetUndead && monster.species === 'skeleton'
+            ? 2
+            : 0,
+      targetAgiMod: getStatModifier(monster.stats.agi),
+      advantage: skill.effectiveAdvantage,
+      critMinRoll: metrics.critMinRoll,
+    },
+    rng
+  );
+  wearEquipmentDurability(attacker, 'weapon', 1, world);
+
+  if (isRanged || skill.emitArrowShot) {
+    pushVisualEffectCue(world, {
+      kind: 'arrow_shot',
+      x: attacker.x + attacker.facing * 8,
+      y: attacker.y - 22,
+      toX: monster.x,
+      toY: monster.y - Math.round(spec.targetHeight * 0.42),
+      direction: attacker.facing,
+    });
+  }
+  if (skill.emitMagicBolt) {
+    pushVisualEffectCue(world, {
+      kind: 'magic_bolt',
+      x: attacker.x + attacker.facing * 10,
+      y: attacker.y - 24,
+      toX: monster.x,
+      toY: monster.y - Math.round(spec.targetHeight * 0.46),
+      direction: attacker.facing,
+      color: '#A855F7',
+    });
+  }
+
+  const weaponIntact = isEquipmentSlotIntact(attacker, 'weapon');
+  const specialEffect = weaponIntact ? attacker.equipment?.specialItem?.effect : undefined;
+  let totalDamage = res.damage;
+
+  if (totalDamage > 0) {
+    totalDamage += skill.physicalBonusDamage;
+
+    // Vulnerabilidade de esqueletos a Maça (+2)
+    if (
+      (monster.species === 'skeleton' || monster.species === 'skeleton_knight') &&
+      weapon === 'mace'
+    ) {
+      totalDamage += 2;
+    }
+
+    // Redução física/cortante data-driven (golem -2, gargoyle -1, earth_elemental -2 slashing)
+    if (spec.physicalDamageReduction) {
+      totalDamage =
+        skill.arcaneMagicDamage > 0
+          ? Math.max(0, totalDamage - spec.physicalDamageReduction)
+          : Math.max(1, totalDamage - spec.physicalDamageReduction);
+    }
+    if (
+      spec.slashingDamageReduction &&
+      (weapon === 'sword' || weapon === 'greataxe' || weapon === 'dagger')
+    ) {
+      totalDamage = Math.max(1, totalDamage - spec.slashingDamageReduction);
+    }
+
+    // Lâmina Solar: +1d4 radiante contra mortos-vivos (inclui novas espécies undead)
+    if (sunbladeEquipped && isTargetUndead) {
+      totalDamage += rollDie(4, rng);
+      pushVisualEffectCue(world, {
+        kind: 'heal_sparkle',
+        x: monster.x,
+        y: monster.y - Math.round(spec.targetHeight * 0.48),
+        color: '#FBBF24',
+      });
+    }
+
+    // Dano Ígneo (respeita vulnerabilidade a fogo data-driven e cauteriza Troll / Troll Ancestral)
+    if (specialEffect === 'fire_damage') {
+      const rawFire = rollDie(4, rng);
+      const fireBonus = spec.fireVulnerabilityMult
+        ? Math.round(rawFire * spec.fireVulnerabilityMult)
+        : rawFire;
+      totalDamage += fireBonus;
+      if (monster.species === 'troll' || monster.species === 'ancient_troll') {
+        monster.fireSuppressedTimer = TROLL_FIRE_SUPPRESS_SEC;
+      }
+      pushVisualEffectCue(world, {
+        kind: 'heal_sparkle',
+        x: monster.x,
+        y: monster.y - Math.round(spec.targetHeight * 0.45),
+        color: '#E67E22',
+      });
+    }
+  }
+
+  // Seta Arcana do Mago ignora redução física e cauteriza Troll / Troll Ancestral mesmo em raspão
+  if (skill.arcaneMagicDamage > 0) {
+    totalDamage += skill.arcaneMagicDamage;
+    if (
+      skill.cauterizeTroll &&
+      (monster.species === 'troll' || monster.species === 'ancient_troll')
+    ) {
+      monster.fireSuppressedTimer = TROLL_FIRE_SUPPRESS_SEC;
+    }
+  }
+
+  const effectiveOutcome = res.damage <= 0 && totalDamage > 0 ? 'hit' : res.outcome;
+
+  if (totalDamage > 0) {
+    if (skill.cooldownSec > 0) {
+      attacker.classSkillCooldown = skill.cooldownSec;
+    }
+    if (skill.applyTargetDisadvantageSec > 0) {
+      monster.disadvantageTimer = Math.max(
+        monster.disadvantageTimer ?? 0,
+        skill.applyTargetDisadvantageSec
+      );
+    }
+
+    monster.hp = Math.max(0, monster.hp - totalDamage);
+    monster.hitAnimTimer = 0.3;
+    monster.aggroTargetId = attacker.id;
+    if (monster.state !== 'dead') {
+      monster.state = 'fighting';
+    }
+
+    pushCombatTextCue(world, {
+      x: monster.x,
+      y: monster.y - Math.round(spec.targetHeight * 0.72),
+      text: effectiveOutcome === 'crit' ? `-${totalDamage}!` : `-${totalDamage}`,
+      outcome: effectiveOutcome,
+      targetAgentId: attacker.id,
+    });
+    if (!monster.dungeonId && !attacker.inDungeonId) {
+      const isSpellHit = Boolean(skill.emitMagicBolt || skill.arcaneMagicDamage > 0);
+      const element = isSpellHit
+        ? 'arcane'
+        : specialEffect === 'fire_damage'
+          ? 'fire'
+          : sunbladeEquipped && isTargetUndead
+            ? 'holy'
+            : undefined;
+      pushSurfaceCombatVfxCue(world, {
+        kind: resolveWeaponVfxKind(weapon, isRanged, isSpellHit),
+        x: attacker.x,
+        y: attacker.y,
+        targetX: monster.x,
+        targetY: monster.y,
+        facing: monster.x >= attacker.x ? 1 : -1,
+        isCrit: effectiveOutcome === 'crit',
+        element,
+        targetEntityId: monster.id,
+      });
+    }
+
+    if (skill.paladinSelfHeal > 0 && attacker.hp < attacker.maxHp) {
+      const palHeal = applyAgentHpDelta(attacker, skill.paladinSelfHeal);
+      if (palHeal > 0) {
+        pushCombatTextCue(world, {
+          x: attacker.x,
+          y: attacker.y - 38,
+          text: `+${Math.round(palHeal)}`,
+          outcome: 'heal',
+          targetAgentId: attacker.id,
+        });
+        if (!attacker.inDungeonId) {
+          pushSurfaceCombatVfxCue(world, {
+            kind: 'heal_blessing',
+            x: attacker.x,
+            y: attacker.y,
+            targetX: attacker.x,
+            targetY: attacker.y,
+            element: 'holy',
+            targetEntityId: attacker.id,
+          });
+        }
+      }
+    }
+
+    if (specialEffect === 'lifesteal' && attacker.hp < attacker.maxHp) {
+      const healed = applyAgentHpDelta(attacker, 2);
+      if (healed > 0) {
+        pushCombatTextCue(world, {
+          x: attacker.x,
+          y: attacker.y - 36,
+          text: `+${Math.round(healed)}`,
+          outcome: 'heal',
+          targetAgentId: attacker.id,
+        });
+        if (!attacker.inDungeonId) {
+          pushSurfaceCombatVfxCue(world, {
+            kind: 'heal_blessing',
+            x: attacker.x,
+            y: attacker.y,
+            targetX: attacker.x,
+            targetY: attacker.y,
+            element: 'holy',
+            targetEntityId: attacker.id,
+          });
+        }
+      }
+    }
+
+    if (monster.hp <= 0) {
+      if (spec.explodeDie && spec.explodeDie > 0) {
+        const expDmg = rollDie(spec.explodeDie, rng);
+        const expMinFloor =
+          getWorldRules(world).earlyDeathProtection &&
+          world.agents.filter((a) => a.alive && a.species === 'human').length <= LOW_POP_PROTECTION_MAX_ALIVE
+            ? Math.max(1, Math.ceil((attacker.maxHp * LOW_POP_SAFE_HP_FLOOR_PCT) / 100))
+            : 1;
+        applyAgentHpDelta(attacker, -expDmg, expMinFloor);
+        pushCombatTextCue(world, {
+          x: attacker.x,
+          y: attacker.y - 38,
+          text: `-${expDmg}!`,
+          outcome: 'crit',
+          targetAgentId: attacker.id,
+        });
+      }
+      handleMonsterDefeated(monster, attacker, world, rng, emitEvent);
+    }
+  } else {
+    pushCombatTextCue(world, {
+      x: monster.x,
+      y: monster.y - Math.round(spec.targetHeight * 0.65),
+      text:
+        res.outcome === 'block'
+          ? 'Bloqueio'
+          : res.outcome === 'dodge'
+            ? 'Esquiva'
+            : 'Errou',
+      outcome: res.outcome,
+      targetAgentId: attacker.id,
+    });
+    if (!monster.dungeonId && !attacker.inDungeonId && (res.outcome === 'block' || res.outcome === 'dodge')) {
+      pushSurfaceCombatVfxCue(world, {
+        kind: res.outcome === 'block' ? 'block_parry' : 'dodge_ghost',
+        x: attacker.x,
+        y: attacker.y,
+        targetX: monster.x,
+        targetY: monster.y,
+        facing: monster.facing,
+        targetEntityId: monster.id,
+      });
+    }
+  }
+
+  return {
+    ...res,
+    outcome: effectiveOutcome,
+    damage: totalDamage,
+  };
+}
+
+export function handleMonsterDefeated(
+  monster: Monster,
+  killer: Agent | null,
+  world: WorldState,
+  rng: () => number,
+  emitEvent?: EventEmitterFn
+): void {
+  const spec = MONSTER_CATALOG[monster.species];
+  const killedByHuman = Boolean(killer && killer.species === 'human');
+  monster.state = 'dead';
+  monster.hp = 0;
+  monster.fadeTimer = 3.5;
+  monster.aggroTargetId = null;
+
+  // Se o Lich foi abatido, desfaz imediatamente todos os mortos-vivos invocados por ele
+  if (monster.species === 'lich') {
+    const minions = (world.monsters ?? []).filter(
+      (m) => m.summonedById === monster.id && m.state !== 'dead'
+    );
+    for (const minion of minions) {
+      minion.state = 'dead';
+      minion.hp = 0;
+      minion.fadeTimer = 1.8;
+      pushCombatTextCue(world, {
+        x: minion.x,
+        y: minion.y - 20,
+        text: 'Desfeito',
+        outcome: 'dodge',
+      });
+      pushVisualEffectCue(world, {
+        kind: 'build_dust',
+        x: minion.x,
+        y: minion.y,
+        color: '#6B7280',
+      });
+    }
+
+    if (world.activeBossThreat && world.activeBossThreat.bossId === monster.id) {
+      world.activeBossThreat.state = 'defeated';
+    }
+  }
+
+  // Passo 6B.1: Mecânica assinatura do Rei Slime — divide-se em 2 Slimes comuns ao morrer
+  if (monster.species === 'king_slime') {
+    if (!world.monsters) world.monsters = [];
+    const maxGlobal = getMaxGlobalMonsters(world);
+    const aliveCount = world.monsters.filter((m) => m.state !== 'dead').length;
+    const slotsAvailable = Math.max(0, maxGlobal - aliveCount);
+    const spawnCount = Math.min(2, slotsAvailable);
+    const offsets: Array<[number, number]> = [
+      [-26, 8],
+      [26, -8],
+    ];
+    for (let i = 0; i < spawnCount; i++) {
+      let sx = monster.x + offsets[i][0];
+      let sy = monster.y + offsets[i][1];
+      if (isPointInWater(sx, sy, world.map, 16)) {
+        sx = monster.x;
+        sy = monster.y;
+      }
+      const splitSlime = createMonsterEntity(
+        `mon_split_${world.nextId++}`,
+        'slime',
+        Math.round(sx),
+        Math.round(sy),
+        monster.dungeonId,
+        rng,
+        getWorldRules(world).monsterStatMultiplier
+      );
+      splitSlime.homeX = monster.homeX;
+      splitSlime.homeY = monster.homeY;
+      splitSlime.canEnterCentralChunk = monster.canEnterCentralChunk;
+      splitSlime.isDivineSummon = monster.isDivineSummon;
+      splitSlime.state = killer && killer.alive ? 'chasing' : 'patrolling';
+      splitSlime.aggroTargetId = killer && killer.alive ? killer.id : null;
+      world.monsters.push(splitSlime);
+    }
+    if (spawnCount > 0) {
+      pushCombatTextCue(world, {
+        x: monster.x,
+        y: monster.y - 26,
+        text: 'Dividiu!',
+        outcome: 'hit',
+      });
+      pushVisualEffectCue(world, {
+        kind: 'forage_leaves',
+        x: monster.x,
+        y: monster.y - 10,
+        color: '#6BBF59',
+      });
+      emitEvent?.(
+        'monster',
+        `Ao cair, o Rei Slime se dividiu em ${spawnCount} Slimes menores!`,
+        { x: monster.x, y: monster.y }
+      );
+    }
+  }
+
+  // Corpo fresco sempre registrado (inclusive em abates monstro-vs-monstro para alimentação)
+  registerWorldCorpse(world, {
+    entityId: monster.id,
+    kind: 'monster',
+    subKind: monster.species,
+    x: monster.x,
+    y: monster.y,
+    ttl: 20 + Math.round(rng() * 5),
+  });
+
+  // TRAVA ECONÔMICA CRÍTICA: loot_pouch, peles, XP e diário SÓ existem se o golpe fatal vier de um humano!
+  if (killedByHuman && killer) {
+    const dropProfile = MONSTER_DROP_TABLE[monster.species];
+    const isRogue = Boolean(killer.guildMember && killer.guildClass === 'Ladrão');
+    const baseCoinsDrop =
+      spec.minCoins + Math.floor(rng() * Math.max(1, spec.maxCoins - spec.minCoins + 1));
+    const coinsDrop = isRogue
+      ? Math.max(1, Math.round(baseCoinsDrop * 1.15))
+      : baseCoinsDrop;
+
+    if (spec.peltDrop > 0 && canFitInAgentBag(killer, 'pelts', spec.peltDrop)) {
+      killer.carryingPelts = (killer.carryingPelts ?? 0) + spec.peltDrop;
+    }
+
+    let specialDrop: SpecialItem | null = null;
+    if (spec.guaranteedRelic || (spec.relicChance > 0 && rng() < spec.relicChance)) {
+      specialDrop = rollSpecialItem(world, rng);
+    }
+
+    // Rola raridade e eventual item raro/lendário para o Saquinho de Loot físico (+15% para Ladrão)
+    // No início do Ano 1 (< Dia 24), reduz chance de drop pesado/raro em monstros comuns para evitar inflação precoce
+    const earlyDropScale = !monster.isBoss && world.time.totalDays < 24 ? 0.5 : 1;
+    const rawRarityRoll = rng();
+    const rarityRoll = isRogue ? Math.max(0, rawRarityRoll - 0.15) : rawRarityRoll;
+    let pouchRarity: ItemRarity = 'Comum';
+    const effLegendaryChance = dropProfile.legendaryDropChance * earlyDropScale;
+    const effRareChance = dropProfile.rareDropChance * earlyDropScale;
+    if (monster.isBoss || rarityRoll < effLegendaryChance) {
+      pouchRarity = 'Lendário';
+    } else if (rarityRoll < effLegendaryChance + effRareChance) {
+      pouchRarity = 'Raro';
+    }
+
+    let craftedDrop: CraftedItem | null = null;
+    if (monster.isBoss || monster.dangerTier >= 3) {
+      const sunblade = tryRollUniqueSunblade(world, rng);
+      if (sunblade) {
+        craftedDrop = sunblade;
+        pouchRarity = 'Único';
+      }
+    }
+
+    if (!craftedDrop && pouchRarity !== 'Comum') {
+      const allowHeavyInDrop = monster.isBoss || world.time.totalDays >= 24;
+      const eligibleRecipes = FORGE_RECIPES.filter(
+        (r) =>
+          r.stage === '5A' &&
+          (monster.isBoss ? r.forgeLevelRequired === 2 : r.forgeLevelRequired === 1) &&
+          (allowHeavyInDrop || r.armorCategory !== 'heavy')
+      );
+      const chosenRecipe =
+        eligibleRecipes[Math.floor(rng() * eligibleRecipes.length)] ?? FORGE_RECIPES[0];
+      if (chosenRecipe) {
+        // Delega para buildCraftedItemFromRecipe sem consumir rng extra (preserva seeds determinísticas)
+        const baseCrafted = buildCraftedItemFromRecipe(
+          world,
+          chosenRecipe,
+          pouchRarity,
+          undefined,
+          () => 0
+        );
+        craftedDrop = {
+          ...baseCrafted,
+          id: `drop_${world.nextId++}`,
+          name:
+            pouchRarity === 'Lendário'
+              ? `${chosenRecipe.name} Ancestral`
+              : `${chosenRecipe.name} Fina`,
+        };
+      }
+    }
+
+    spawnLootPouch(world, {
+      x: monster.x,
+      y: monster.y,
+      coins: coinsDrop,
+      dungeonLoot: dropProfile.dungeonLoot,
+      materials: dropProfile.materials,
+      craftedItem: craftedDrop,
+      specialItem: specialDrop,
+      rarity: pouchRarity,
+      isHighRarity:
+        pouchRarity === 'Único' ||
+        monster.isBoss ||
+        pouchRarity === 'Lendário' ||
+        Boolean(specialDrop),
+      neverExpires: pouchRarity === 'Único',
+      sourceName: monster.name,
+    });
+
+    addMoodMemory(killer, 'combat_victory', world.time.totalDays);
+    grantCharacterXp(killer, spec.xpReward, world, emitEvent);
+
+    const biomeName =
+      getChunkBiomeAt(monster.x, monster.y, world.map)?.name ?? 'as terras selvagens';
+    const dropHint =
+      monster.isBoss || pouchRarity === 'Lendário'
+        ? ' deixando um saque dourado no chão!'
+        : ' deixando um saquinho de espólios.';
+    const killMsg = monster.isBoss
+      ? `Feito histórico! ${killer.name} derrotou ${monster.name} em ${biomeName},${dropHint}`
+      : `${killer.name} abateu ${monster.name} em ${biomeName},${dropHint}`;
+
+    addDiaryEntry(killer, world.time, killMsg, 'milestone');
+    if (monster.isBoss || monster.dangerTier >= 3) {
+      notifyProtagonistEvent(world, killer, 'milestone', killMsg);
+      if (emitEvent) {
+        emitEvent('monster', killMsg, {
+          agentId: killer.id,
+          x: monster.x,
+          y: monster.y,
+        });
+      }
+    }
+  }
+
+  // Atualiza status da Dungeon vinculada quando todos os guardiões forem derrotados
+  if (monster.dungeonId && world.dungeons) {
+    const dungeon = world.dungeons.find((d) => d.id === monster.dungeonId);
+    if (dungeon && dungeon.state === 'active' && !dungeon.isInfinitePortal) {
+      const remaining = (world.monsters ?? []).filter(
+        (m) => m.dungeonId === dungeon.id && m.state !== 'dead' && m.hp > 0
+      ).length;
+      if (remaining === 0) {
+        dungeon.state = dungeon.isBossLair ? 'dormant' : 'cleared';
+        dungeon.clearedDay = world.time.totalDays;
+        if (emitEvent) {
+          emitEvent(
+            'dungeon',
+            dungeon.isBossLair
+              ? `${dungeon.name} foi conquistado e silenciou após a queda de ${monster.name}!`
+              : killer
+                ? `${dungeon.name} foi limpo por ${killer.name}; o baú está desprotegido.`
+                : `${dungeon.name} ficou sem guardiões; o baú está desprotegido.`,
+            {
+              ...(killer ? { agentId: killer.id } : {}),
+              dungeonId: dungeon.id,
+              x: dungeon.x,
+              y: dungeon.y,
+            }
+          );
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Ataque D&D de um Monstro contra um Habitante (inclui matilha do Lobo, teia da Aranha,
+ * Sopro de Fogo do Dragão a cada 3º ataque, proteção de baixa população e espinhos).
+ */
+export function resolveMonsterAttackAgent(
+  monster: Monster,
+  defender: Agent,
+  world: WorldState,
+  rng: () => number
+): { resolution: AttackResolution; preventedDeath: boolean; died: boolean; usedFireBreath: boolean } {
+  const spec = MONSTER_CATALOG[monster.species];
+  monster.attackAnimTimer = 0.36;
+  monster.attackCount += 1;
+
+  // Matilha (data-driven: wolf, alpha_wolf, kobold, bullywug, hell_hound, etc.): +1 ataque se aliado pack vivo < 90px
+  let packBonus = 0;
+  if (
+    (monster.species === 'wolf' || spec.archetypes.includes('pack')) &&
+    world.monsters
+  ) {
+    const hasPackAlly = world.monsters.some(
+      (other) =>
+        other.id !== monster.id &&
+        (other.species === monster.species ||
+          (spec.archetypes.includes('pack') &&
+            MONSTER_CATALOG[other.species].archetypes.includes('pack'))) &&
+        other.state !== 'dead' &&
+        other.hp > 0 &&
+        Math.hypot(other.x - monster.x, other.y - monster.y) < 90
+    );
+    if (hasPackAlly) packBonus = 1;
+  }
+
+  const isCleaveStrike =
+    Boolean(spec.cleaveEveryHits) &&
+    monster.attackCount % (spec.cleaveEveryHits ?? 3) === 0;
+  const usedFireBreath = monster.species === 'dragon' && monster.attackCount % 3 === 0;
+  const usedMagicBolt = monster.species === 'lich' || monster.species === 'flameskull';
+  if (usedFireBreath) {
+    pushVisualEffectCue(world, {
+      kind: 'fire_breath',
+      x: monster.x + monster.facing * 24,
+      y: monster.y - 46,
+      toX: defender.x,
+      toY: defender.y - 16,
+      direction: monster.facing,
+      color: '#F27127',
+    });
+  } else if (usedMagicBolt) {
+    pushVisualEffectCue(world, {
+      kind: 'magic_bolt',
+      x: monster.x + monster.facing * 18,
+      y: monster.y - 42,
+      toX: defender.x,
+      toY: defender.y - 16,
+      direction: monster.facing,
+      color: monster.species === 'flameskull' ? '#F97316' : '#A855F7',
+    });
+  }
+
+  const targetAc = Math.max(8, computeAgentArmorClass(defender) - (spec.ignoresAc ?? 0));
+  const { armorBonus, shieldBonus } = getAgentEquipmentDefense(defender);
+  const agiMod = getStatModifier(defender.stats.agi);
+
+  const hasDisadvantage =
+    (monster.disadvantageTimer ?? 0) > 0 || monster.hp / monster.maxHp < 0.25;
+  const monsterAdvantage: RollAdvantageMode =
+    packBonus > 0 && hasDisadvantage
+      ? 'normal'
+      : packBonus > 0
+        ? 'advantage'
+        : hasDisadvantage
+          ? 'disadvantage'
+          : 'normal';
+
+  const baseRes = resolveAttackRoll(
+    {
+      attackBonus: monster.attackBonus + packBonus,
+      damageDie: monster.damageDie,
+      damageBonus: monster.damageBonus,
+      targetAc,
+      targetArmorAndShield: armorBonus + shieldBonus,
+      targetAgiMod: agiMod,
+      advantage: monsterAdvantage,
+    },
+    rng
+  );
+
+  let damage = baseRes.damage;
+  if (damage > 0) {
+    // 2º dado para Chefes (2d6)
+    if (spec.damageDiceCount > 1) {
+      damage += rollDie(monster.damageDie, rng);
+    }
+    if (usedFireBreath) {
+      damage += rollDie(4, rng);
+    }
+    if (isCleaveStrike) {
+      damage += 1;
+    }
+    // Aranha Gigante: 30% de chance de aplicar lentidão leve (3s) + 1 dano venenoso (reduzido pela Resiliência Anã)
+    if (monster.species === 'spider' && rng() < 0.3) {
+      const dwarfResilient = hasDwarvenResilience(defender);
+      defender.slowTimer = Math.max(defender.slowTimer ?? 0, dwarfResilient ? 1.5 : 3.0);
+      if (!dwarfResilient) {
+        damage += 1;
+      }
+    }
+    if (spec.appliesSlowSec) {
+      const dwarfResilient = hasDwarvenResilience(defender);
+      defender.slowTimer = Math.max(
+        defender.slowTimer ?? 0,
+        dwarfResilient ? spec.appliesSlowSec * 0.5 : spec.appliesSlowSec
+      );
+    }
+    if (spec.appliesMudPenaltySec) {
+      defender.disadvantageTimer = Math.max(
+        defender.disadvantageTimer ?? 0,
+        spec.appliesMudPenaltySec
+      );
+    }
+    if (monsterHasTag(monster.species, 'poison')) {
+      damage = applyPoisonOrToxicResistance(defender, damage);
+    }
+    if (spec.archetypes.includes('poison_dot')) {
+      damage += applyPoisonOrToxicResistance(defender, 1);
+    }
+    if (spec.lifestealAmount && monster.hp < monster.maxHp) {
+      monster.hp = Math.min(monster.maxHp, monster.hp + spec.lifestealAmount);
+    }
+    // Redução fixa de dano de armaduras/escudos forjados + desgaste suave (data-driven armor_shred)
+    const dr = getAgentDamageReduction(defender);
+    damage = Math.max(1, damage - dr);
+    const armorWear = spec.archetypes.includes('armor_shred')
+      ? spec.lightArmorShred
+        ? 2
+        : 3
+      : 1;
+    wearEquipmentDurability(defender, 'armor', armorWear, world);
+    if (defender.equipment?.hasShield) wearEquipmentDurability(defender, 'shield', 1, world);
+  }
+
+  if (damage <= 0) {
+    pushCombatTextCue(world, {
+      x: defender.x,
+      y: defender.y - 34,
+      text:
+        baseRes.outcome === 'block'
+          ? 'Bloqueio'
+          : baseRes.outcome === 'dodge'
+            ? 'Esquiva'
+            : 'Errou',
+      outcome: baseRes.outcome,
+      targetAgentId: defender.id,
+    });
+    if (!monster.dungeonId && !defender.inDungeonId && (baseRes.outcome === 'block' || baseRes.outcome === 'dodge')) {
+      pushSurfaceCombatVfxCue(world, {
+        kind: baseRes.outcome === 'block' ? 'block_parry' : 'dodge_ghost',
+        x: monster.x,
+        y: monster.y,
+        targetX: defender.x,
+        targetY: defender.y,
+        facing: defender.facing,
+        targetEntityId: defender.id,
+      });
+    }
+    return { resolution: baseRes, preventedDeath: false, died: false, usedFireBreath };
+  }
+
+  const aliveCount = world.agents.filter((a) => a.alive && a.species === 'human').length;
+  const lowPopProtected =
+    getWorldRules(world).earlyDeathProtection &&
+    defender.species === 'human' &&
+    aliveCount <= LOW_POP_PROTECTION_MAX_ALIVE;
+  const minFloor = lowPopProtected
+    ? Math.max(1, Math.ceil((defender.maxHp * LOW_POP_SAFE_HP_FLOOR_PCT) / 100))
+    : 0;
+
+  const expectedHp = (Math.max(0, Math.min(100, defender.needs.health)) / 100) * defender.maxHp;
+  const rawRemaining =
+    (Math.abs(defender.hp - expectedHp) > 0.6 ? expectedHp : defender.hp) - damage;
+  const preventedDeath = lowPopProtected && rawRemaining <= minFloor;
+
+  applyAgentHpDelta(defender, -damage, minFloor);
+  if (defender.alive && !defender.unconscious && damage > 0) {
+    tryInflictSevereWound(defender, damage, world, rng);
+  }
+
+  pushCombatTextCue(world, {
+    x: defender.x,
+    y: defender.y - 34,
+    text: baseRes.outcome === 'crit' ? `-${damage}!` : `-${damage}`,
+    outcome: baseRes.outcome,
+    targetAgentId: defender.id,
+  });
+  if (!monster.dungeonId && !defender.inDungeonId) {
+    const isHeavyBrute =
+      monster.isBoss ||
+      monster.species === 'troll' ||
+      monster.species === 'ancient_troll' ||
+      monster.species === 'golem' ||
+      monster.species === 'earth_elemental' ||
+      monster.species === 'animated_armor' ||
+      monster.species === 'shambling_mound';
+    const isPoison = monsterHasTag(monster.species, 'poison') || spec.archetypes.includes('poison_dot');
+    const vfxKind =
+      usedFireBreath || usedMagicBolt
+        ? 'magic_cast'
+        : isHeavyBrute
+          ? 'heavy_impact'
+          : 'slash';
+    pushSurfaceCombatVfxCue(world, {
+      kind: vfxKind,
+      x: monster.x,
+      y: monster.y,
+      targetX: defender.x,
+      targetY: defender.y,
+      facing: defender.x >= monster.x ? 1 : -1,
+      isCrit: baseRes.outcome === 'crit',
+      element: usedFireBreath || monster.species === 'flameskull'
+        ? 'fire'
+        : usedMagicBolt
+          ? 'arcane'
+          : isPoison
+            ? 'poison'
+            : undefined,
+      targetEntityId: defender.id,
+    });
+  }
+
+  if (
+    defender.equipment?.specialItem?.effect === 'thorns' &&
+    defender.equipment.hasShield &&
+    isEquipmentSlotIntact(defender, 'shield') &&
+    monster.hp > 0
+  ) {
+    const reflected = rollDie(2, rng);
+    monster.hp = Math.max(0, monster.hp - reflected);
+    monster.hitAnimTimer = 0.22;
+    pushCombatTextCue(world, {
+      x: monster.x,
+      y: monster.y - Math.round(spec.targetHeight * 0.6),
+      text: `-${reflected}`,
+      outcome: 'hit',
+      targetAgentId: defender.id,
+    });
+    if (monster.hp <= 0) {
+      handleMonsterDefeated(monster, defender, world, rng);
+    }
+  }
+
+  if (defender.unconscious) {
+    if (lowPopProtected) {
+      return {
+        resolution: { ...baseRes, damage },
+        preventedDeath: true,
+        died: false,
+        usedFireBreath,
+      };
+    }
+    const killedWhileDown = applyHitToUnconsciousAgent(defender, baseRes.outcome === 'crit', world);
+    return {
+      resolution: { ...baseRes, damage },
+      preventedDeath: false,
+      died: killedWhileDown,
+      usedFireBreath,
+    };
+  }
+
+  let died = false;
+  if (!lowPopProtected && defender.hp <= 0) {
+    if (isMassiveBossLethalHit(defender, damage, monster.isBoss)) {
+      died = true;
+    } else if (tryTriggerRelentlessEndurance(defender, world, lowPopProtected)) {
+      died = false;
+    } else {
+      enterUnconsciousState(defender, world, monster.name);
+      died = false;
+    }
+  }
+  return {
+    resolution: { ...baseRes, damage },
+    preventedDeath,
+    died,
+    usedFireBreath,
+  };
+}
+
+/**
+ * Atualiza a IA territorial, animações, regeneração do Troll e combate de todos os monstros.
+ * Garante estritamente a coleira territorial (`leashRadius`) para nenhum monstro invadir o Chunk (1,1).
+ */
+function stepMonsterMoveTowardWithBridge(
+  m: Monster,
+  targetX: number,
+  targetY: number,
+  step: number,
+  allowCentral: boolean,
+  effectiveLeashRadius: number,
+  waterStepMargin: number,
+  world: WorldState,
+  minVillageCenterDist = 0
+): boolean {
+  const dx = targetX - m.x;
+  const dy = targetY - m.y;
+  const dist = Math.max(1, Math.hypot(dx, dy));
+  const villages = world.villages ?? [];
+  const canStep = (px: number, py: number, ignoreLeashForBridge = false): boolean => {
+    if (px < 64 || px > world.map.width - 64 || py < MOUNTAIN_BAND_Y + 32 || py > world.map.height - 64) {
+      return false;
+    }
+    if (!allowCentral && isPointInCentralChunk(px, py, 25, world.map)) return false;
+    if (minVillageCenterDist > 0 && villages.length > 0) {
+      for (const v of villages) {
+        if (Math.hypot(px - v.centerX, py - v.centerY) < minVillageCenterDist) {
+          return false;
+        }
+      }
+    }
+    if (!ignoreLeashForBridge && Math.hypot(px - m.homeX, py - m.homeY) > effectiveLeashRadius) {
+      return false;
+    }
+    return !isPointInWater(px, py, world.map, waterStepMargin) || isPointOnBridge(px, py, world.map.bridge);
+  };
+
+  // Navegação ativa pela ponte ANTES de deslizar pela margem se o alvo estiver na outra margem
+  const bridge = world.map.bridge;
+  const needBridge =
+    isBridgeActive(bridge) &&
+    !arePointsSameSideOfRiver(m.x, m.y, targetX, targetY, world.map);
+  if (needBridge) {
+    const { ax, ay } = getBridgeCrossingAxis(bridge);
+    const pxAxis = -ay;
+    const pyAxis = ax;
+    const relX = m.x - bridge.x;
+    const relY = m.y - bridge.y;
+    const sideDot = relX * ax + relY * ay;
+    const perpDot = relX * pxAxis + relY * pyAxis;
+    const targetDot = (targetX - bridge.x) * ax + (targetY - bridge.y) * ay;
+    const halfSpan = Math.max(36, bridge.width * 0.54);
+
+    let wpX = bridge.x;
+    let wpY = bridge.y;
+    if (isPointOnBridge(m.x, m.y, bridge)) {
+      const exitSign = targetDot >= 0 ? 1 : -1;
+      wpX = bridge.x + exitSign * ax * (halfSpan + 24);
+      wpY = bridge.y + exitSign * ay * (halfSpan + 24);
+    } else {
+      const entrySign = sideDot >= 0 ? 1 : -1;
+      const entryX = bridge.x + entrySign * ax * halfSpan;
+      const entryY = bridge.y + entrySign * ay * halfSpan;
+      if (Math.abs(perpDot) > 28 || Math.abs(sideDot) > halfSpan + 22) {
+        wpX = entryX;
+        wpY = entryY;
+      } else {
+        const exitSign = targetDot >= 0 ? 1 : -1;
+        wpX = bridge.x + exitSign * ax * (halfSpan + 24);
+        wpY = bridge.y + exitSign * ay * (halfSpan + 24);
+      }
+    }
+
+    const bdx = wpX - m.x;
+    const bdy = wpY - m.y;
+    const bDist = Math.max(1, Math.hypot(bdx, bdy));
+    const bNx = m.x + (bdx / bDist) * step;
+    const bNy = m.y + (bdy / bDist) * step;
+    if (Math.abs(bdx) > 1.5) m.facing = bdx >= 0 ? 1 : -1;
+
+    if (canStep(bNx, bNy, true)) {
+      m.x = bNx;
+      m.y = bNy;
+      m.walkPhase += step * 0.17;
+      return true;
+    }
+    if (canStep(bNx, m.y, true)) {
+      m.x = bNx;
+      m.walkPhase += step * 0.17;
+      return true;
+    }
+    if (canStep(m.x, bNy, true)) {
+      m.y = bNy;
+      m.walkPhase += step * 0.17;
+      return true;
+    }
+  }
+
+  const rawNx = m.x + (dx / dist) * step;
+  const rawNy = m.y + (dy / dist) * step;
+  if (Math.abs(dx) > 1.5) m.facing = dx >= 0 ? 1 : -1;
+
+  if (canStep(rawNx, rawNy)) {
+    m.x = rawNx;
+    m.y = rawNy;
+    m.walkPhase += step * 0.17;
+    return true;
+  }
+  if (canStep(rawNx, m.y)) {
+    m.x = rawNx;
+    m.walkPhase += step * 0.17;
+    return true;
+  }
+  if (canStep(m.x, rawNy)) {
+    m.y = rawNy;
+    m.walkPhase += step * 0.17;
+    return true;
+  }
+
+  return false;
+}
+
+// Acumulador transitório de hibernação em névoa para mapas 5×5+ (0 bytes no save)
+const monsterFogHibernationAccum = new WeakMap<Monster, number>();
+const MONSTER_FOG_HIBERNATION_INTERVAL_SEC = 1.5;
+
+export function stepMonsters(
+  world: WorldState,
+  dt: number,
+  rng: () => number,
+  onAgentKilledByMonster: (agent: Agent, monster: Monster) => void,
+  onAgentDamagedByMonster?: (agent: Agent, monster: Monster) => void
+): void {
+  const monsters = world.monsters;
+  if (!monsters || monsters.length === 0) return;
+
+  const isExpandedMap = world.map.width > WORLD_WIDTH_TOTAL;
+  const activeCaravan = world.merchantCaravan ?? null;
+  const fogBytes =
+    isExpandedMap && world.fogOfWar ? getCachedFogBytes(world.fogOfWar) : undefined;
+
+  for (let i = monsters.length - 1; i >= 0; i--) {
+    const m = monsters[i];
+    const spec = MONSTER_CATALOG[m.species];
+
+    if (m.attackAnimTimer > 0) m.attackAnimTimer = Math.max(0, m.attackAnimTimer - dt);
+    if (m.hitAnimTimer > 0) m.hitAnimTimer = Math.max(0, m.hitAnimTimer - dt);
+    if (m.combatCooldown > 0) m.combatCooldown = Math.max(0, m.combatCooldown - dt);
+    if ((m.disadvantageTimer ?? 0) > 0) {
+      m.disadvantageTimer = Math.max(0, (m.disadvantageTimer ?? 0) - dt);
+    }
+    if (m.fireSuppressedTimer > 0) {
+      m.fireSuppressedTimer = Math.max(0, m.fireSuppressedTimer - dt);
+    }
+
+    if (m.state === 'dead' || m.hp <= 0) {
+      m.state = 'dead';
+      m.fadeTimer -= dt;
+      if (m.fadeTimer <= 0) {
+        monsters.splice(i, 1);
+      }
+      continue;
+    }
+
+    // Hibernação leve em névoa (v0.31.0 — apenas em mapas 5×5+): monstros em chunks sob Fog of War
+    // e distantes de qualquer humano/caravana rodam em cadência reduzida (~1.5s) preservando 60 FPS mobile.
+    let stepDt = dt;
+    if (
+      isExpandedMap &&
+      !spec.isBoss &&
+      !m.isDivineSummon &&
+      !m.aggroTargetId &&
+      m.state !== 'fighting' &&
+      m.state !== 'chasing' &&
+      m.state !== 'fleeing' &&
+      world.fogOfWar &&
+      !isWorldPointExplored(world.fogOfWar, m.x, m.y, fogBytes)
+    ) {
+      let nearCivilized = false;
+      for (let ai = 0; ai < world.agents.length; ai++) {
+        const ag = world.agents[ai];
+        if (!ag.alive || ag.species !== 'human') continue;
+        const dxA = ag.x - m.x;
+        const dyA = ag.y - m.y;
+        if (dxA * dxA + dyA * dyA <= 900 * 900) {
+          nearCivilized = true;
+          break;
+        }
+      }
+      if (!nearCivilized && activeCaravan) {
+        const dxC = activeCaravan.x - m.x;
+        const dyC = activeCaravan.y - m.y;
+        if (dxC * dxC + dyC * dyC <= 900 * 900) nearCivilized = true;
+      }
+      if (!nearCivilized) {
+        const accum = (monsterFogHibernationAccum.get(m) ?? 0) + dt;
+        if (accum < MONSTER_FOG_HIBERNATION_INTERVAL_SEC) {
+          monsterFogHibernationAccum.set(m, accum);
+          m.vx = 0;
+          m.vy = 0;
+          continue;
+        }
+        monsterFogHibernationAccum.set(m, 0);
+        stepDt = Math.min(MONSTER_FOG_HIBERNATION_INTERVAL_SEC, accum);
+      }
+    }
+
+    // Fome exclusiva de espécies carnívoras/predadoras (mortos-vivos/construtos não sentem fome)
+    const isPredator = PREDATOR_HUNGER_SPECIES.has(m.species);
+    if (isPredator) {
+      m.hunger = Math.min(100, (m.hunger ?? 25) + stepDt * 0.45);
+    }
+
+    // Regeneração do Troll do Pântano (+3 HP a cada 4s, bloqueada por 8s quando atingido por Fogo)
+    if (m.species === 'troll' && m.hp < m.maxHp) {
+      if (m.fireSuppressedTimer <= 0) {
+        m.regenTimer += stepDt;
+        if (m.regenTimer >= TROLL_REGEN_INTERVAL_SEC) {
+          m.regenTimer -= TROLL_REGEN_INTERVAL_SEC;
+          const prev = m.hp;
+          m.hp = Math.min(m.maxHp, m.hp + TROLL_REGEN_AMOUNT);
+          if (m.hp > prev) {
+            pushCombatTextCue(world, {
+              x: m.x,
+              y: m.y - 54,
+              text: `+${m.hp - prev}`,
+              outcome: 'heal',
+            });
+          }
+        }
+      } else {
+        m.regenTimer = 0;
+      }
+    }
+
+    const baseAllowCentral = canMonsterEnterCentralChunk(m, world);
+    const hasLocalFaunaOrCorpse =
+      !isPredator ||
+      world.animals.some(
+        (an) =>
+          an.state !== 'dead' &&
+          an.health > 0 &&
+          Math.hypot(an.x - m.homeX, an.y - m.homeY) <= m.leashRadius
+      ) ||
+      (world.corpses ?? []).some(
+        (c) => c.ttl > 0 && Math.hypot(c.x - m.homeX, c.y - m.homeY) <= m.leashRadius
+      );
+    const starvingBorderHunt =
+      isPredator &&
+      (m.hunger ?? 0) >= 90 &&
+      world.time.totalDays > 7 &&
+      !hasLocalFaunaOrCorpse;
+    const allowCentral = baseAllowCentral || starvingBorderHunt;
+    const effectiveLeashRadius = starvingBorderHunt ? m.leashRadius + 420 : m.leashRadius;
+    const minVillageCenterDist = !baseAllowCentral && starvingBorderHunt ? 200 : 0;
+    const waterStepMargin = allowCentral ? 14 : 26;
+    const distHome = Math.hypot(m.x - m.homeX, m.y - m.homeY);
+
+    // Coleira territorial rígida: monstros naturais não ultrapassam leashRadius nem invadem o Chunk Central (1,1),
+    // salvo quando predador faminto (>= 90) expande ronda após o Dia 7 por escassez no território.
+    if (
+      distHome > effectiveLeashRadius ||
+      (!allowCentral && isPointInCentralChunk(m.x, m.y, 20, world.map))
+    ) {
+      m.aggroTargetId = null;
+      m.state = 'patrolling';
+      m.targetPos = { x: m.homeX, y: m.homeY };
+    }
+
+    // Recuo natural em HP crítico (< 25%) para monstros não-destemidos (Slime, Lobo, Aranha)
+    if (spec.canFlee && m.hp / m.maxHp < 0.25 && m.aggroTargetId) {
+      m.state = 'fleeing';
+    }
+
+    // Procura alvo hostil dentro do raio territorial
+    let targetAgent: Agent | null = null;
+    if (m.aggroTargetId) {
+      targetAgent =
+        world.agents.find(
+          (a) =>
+            a.id === m.aggroTargetId &&
+            a.alive &&
+            !a.unconscious &&
+            !a.captiveInStructureId &&
+            a.species === 'human' &&
+            !a.isInsideHouse &&
+            !a.activeCamp &&
+            (allowCentral || !isPointInCentralChunk(a.x, a.y, 10, world.map)) &&
+            Math.hypot(a.x - m.homeX, a.y - m.homeY) <= effectiveLeashRadius + 60
+        ) ?? null;
+      if (!targetAgent) {
+        m.aggroTargetId = null;
+        if (m.state === 'fighting' || m.state === 'chasing') {
+          m.state = 'patrolling';
+          m.targetPos = { x: m.homeX, y: m.homeY };
+        }
+      } else if (targetAgent.action === 'fleeing') {
+        const blocker = world.agents.find(
+          (a) =>
+            a.alive &&
+            a.species === 'human' &&
+            !a.unconscious &&
+            !a.isInsideHouse &&
+            !a.inDungeonId &&
+            a.action === 'defending' &&
+            a.targetId === m.id &&
+            (allowCentral || !isPointInCentralChunk(a.x, a.y, 10, world.map)) &&
+            Math.hypot(a.x - m.x, a.y - m.y) <= 75
+        );
+        if (blocker) {
+          targetAgent = blocker;
+          m.aggroTargetId = blocker.id;
+        }
+      }
+    }
+
+    if (!targetAgent && m.state !== 'fleeing') {
+      const bloodMoonAggroMult = world.activeWorldEvent?.kind === 'blood_moon' ? 1.35 : 1;
+      let closestDist =
+        (m.isDivineSummon ? Math.max(spec.aggroRadius, 260) : spec.aggroRadius) *
+        bloodMoonAggroMult;
+      const villages = world.villages ?? [];
+      for (const a of world.agents) {
+        if (
+          !a.alive ||
+          a.unconscious ||
+          a.captiveInStructureId ||
+          a.inDungeonId ||
+          a.species !== 'human' ||
+          a.isInsideHouse ||
+          a.activeCamp ||
+          a.lifeStage === 'child'
+        ) {
+          continue;
+        }
+        if (!allowCentral && isPointInCentralChunk(a.x, a.y, 20, world.map)) continue;
+        if (
+          minVillageCenterDist > 0 &&
+          villages.some((v) => Math.hypot(a.x - v.centerX, a.y - v.centerY) < minVillageCenterDist)
+        ) {
+          continue;
+        }
+        const dFromHome = Math.hypot(a.x - m.homeX, a.y - m.homeY);
+        if (dFromHome > effectiveLeashRadius) continue;
+        const d = Math.hypot(a.x - m.x, a.y - m.y);
+        if (d < closestDist) {
+          closestDist = d;
+          targetAgent = a;
+        }
+      }
+      if (targetAgent) {
+        m.aggroTargetId = targetAgent.id;
+        m.feedingCorpseId = null;
+        m.feedingTimer = 0;
+        m.state = 'chasing';
+      }
+    }
+
+    // Carnívoros (Lobo, Aranha, Troll, Zumbi) procuram e devoram corpos frescos quando fora de combate
+    if (!targetAgent && m.state !== 'fleeing' && CARNIVORE_MONSTER_SPECIES.has(m.species)) {
+      const corpses = world.corpses ?? [];
+      let targetCorpse = m.feedingCorpseId
+        ? corpses.find((c) => c.id === m.feedingCorpseId && c.ttl > 0) ?? null
+        : null;
+      if (
+        targetCorpse &&
+        ((!allowCentral && isPointInCentralChunk(targetCorpse.x, targetCorpse.y, 20, world.map)) ||
+          Math.hypot(targetCorpse.x - m.homeX, targetCorpse.y - m.homeY) > effectiveLeashRadius)
+      ) {
+        targetCorpse = null;
+      }
+
+      if (!targetCorpse && (m.state === 'idle' || m.state === 'patrolling' || m.state === 'feeding')) {
+        const consumed = world.consumedCorpseIds ?? [];
+        let bestDist = 240;
+        for (const c of corpses) {
+          if (c.ttl <= 0) continue;
+          const corpseKey = c.entityId || c.id;
+          if (consumed.includes(corpseKey) || consumed.includes(c.id)) continue;
+          if (!allowCentral && isPointInCentralChunk(c.x, c.y, 20, world.map)) continue;
+          if (Math.hypot(c.x - m.homeX, c.y - m.homeY) > effectiveLeashRadius) continue;
+          const d = Math.hypot(c.x - m.x, c.y - m.y);
+          if (d < bestDist) {
+            bestDist = d;
+            targetCorpse = c;
+          }
+        }
+        if (targetCorpse) {
+          m.feedingCorpseId = targetCorpse.id;
+          m.feedingTimer = 0;
+          m.state = 'feeding';
+        } else if (m.state === 'feeding') {
+          m.feedingCorpseId = null;
+          m.feedingTimer = 0;
+          m.state = 'patrolling';
+        }
+      }
+
+      if (targetCorpse && m.state === 'feeding') {
+        const dx = targetCorpse.x - m.x;
+        const dy = targetCorpse.y - m.y;
+        const dist = Math.hypot(dx, dy);
+        if (Math.abs(dx) > 2) m.facing = dx >= 0 ? 1 : -1;
+
+        if (dist > 22) {
+          const step = spec.moveSpeed * 0.85 * stepDt;
+          const moved = stepMonsterMoveTowardWithBridge(
+            m,
+            targetCorpse.x,
+            targetCorpse.y,
+            step,
+            allowCentral,
+            effectiveLeashRadius,
+            waterStepMargin,
+            world,
+            minVillageCenterDist
+          );
+          if (!moved) {
+            m.feedingCorpseId = null;
+            m.feedingTimer = 0;
+            m.state = 'patrolling';
+          }
+        } else {
+          // Alimentando-se sobre a carcaça (3.5–5.0s)
+          if (!m.feedingTimer || m.feedingTimer <= 0) {
+            m.feedingTimer = 3.5 + rng() * 1.5;
+          }
+          m.feedingTimer = Math.max(0, m.feedingTimer - stepDt);
+          m.vx = 0;
+          m.vy = 0;
+          if (m.feedingTimer <= 0) {
+            const healAmount = Math.max(1, Math.round(m.maxHp * (0.1 + rng() * 0.05)));
+            const prevHp = m.hp;
+            m.hp = Math.min(m.maxHp, m.hp + healAmount);
+            if (isPredator) {
+              m.hunger = Math.max(0, (m.hunger ?? 55) - 55);
+            }
+            if (m.hp > prevHp) {
+              pushCombatTextCue(world, {
+                x: m.x,
+                y: m.y - 36,
+                text: `+${m.hp - prevHp}`,
+                outcome: 'heal',
+              });
+            }
+            const idx = corpses.findIndex((c) => c.id === targetCorpse!.id);
+            if (idx >= 0) corpses.splice(idx, 1);
+            if (!world.consumedCorpseIds) world.consumedCorpseIds = [];
+            const corpseKey = targetCorpse.entityId || targetCorpse.id;
+            if (!world.consumedCorpseIds.includes(corpseKey)) {
+              world.consumedCorpseIds.push(corpseKey);
+            }
+            if (world.consumedCorpseIds.length > 32) {
+              world.consumedCorpseIds.splice(0, world.consumedCorpseIds.length - 32);
+            }
+            m.feedingCorpseId = null;
+            m.feedingTimer = 0;
+            m.state = 'patrolling';
+            m.targetPos = { x: m.homeX, y: m.homeY };
+          }
+        }
+        continue;
+      }
+    }
+
+    // Cadeia alimentar de predadores (hunger >= 70): caça fauna em leashRadius ou monstro de dangerTier inferior (sem gerar loot_pouch)
+    if (
+      !targetAgent &&
+      m.state !== 'fleeing' &&
+      m.state !== 'feeding' &&
+      isPredator &&
+      (m.hunger ?? 0) >= 70
+    ) {
+      let bestAnimal: Animal | null = null;
+      let bestAnimalDist = Infinity;
+      for (const an of world.animals) {
+        if (an.state === 'dead' || an.health <= 0) continue;
+        if (!allowCentral && isPointInCentralChunk(an.x, an.y, 20, world.map)) continue;
+        if (Math.hypot(an.x - m.homeX, an.y - m.homeY) > effectiveLeashRadius) continue;
+        const d = Math.hypot(an.x - m.x, an.y - m.y);
+        if (d < bestAnimalDist) {
+          bestAnimalDist = d;
+          bestAnimal = an;
+        }
+      }
+
+      if (bestAnimal) {
+        if (Math.abs(bestAnimal.x - m.x) > 2) m.facing = bestAnimal.x >= m.x ? 1 : -1;
+        if (bestAnimalDist <= 34) {
+          m.state = 'fighting';
+          m.vx = 0;
+          m.vy = 0;
+          if (m.combatCooldown <= 0) {
+            m.combatCooldown = m.attackCooldownMax;
+            m.attackAnimTimer = 0.34;
+            const dmg = rollDie(m.damageDie, rng) + m.damageBonus;
+            bestAnimal.health = Math.max(0, bestAnimal.health - dmg);
+            bestAnimal.hitAnimTimer = 0.25;
+            if (bestAnimal.health <= 0) {
+              bestAnimal.state = 'dead';
+              bestAnimal.fadeTimer = 14;
+              const corpse = registerWorldCorpse(world, {
+                entityId: bestAnimal.id,
+                kind: 'animal',
+                subKind: bestAnimal.species,
+                x: bestAnimal.x,
+                y: bestAnimal.y,
+              });
+              m.feedingCorpseId = corpse.id;
+              m.feedingTimer = 0;
+              m.state = 'feeding';
+            }
+          }
+        } else {
+          m.state = 'chasing';
+          const step = spec.moveSpeed * 1.05 * stepDt;
+          stepMonsterMoveTowardWithBridge(
+            m,
+            bestAnimal.x,
+            bestAnimal.y,
+            step,
+            allowCentral,
+            effectiveLeashRadius,
+            waterStepMargin,
+            world,
+            minVillageCenterDist
+          );
+        }
+        continue;
+      }
+
+      // Sem fauna disponível dentro do leashRadius: pode caçar monstro de dangerTier inferior
+      let preyMonster: Monster | null = null;
+      let bestPreyDist = Infinity;
+      for (const other of monsters) {
+        if (
+          other.id === m.id ||
+          other.state === 'dead' ||
+          other.hp <= 0 ||
+          other.dangerTier >= m.dangerTier
+        ) {
+          continue;
+        }
+        if (!allowCentral && isPointInCentralChunk(other.x, other.y, 20, world.map)) continue;
+        if (Math.hypot(other.x - m.homeX, other.y - m.homeY) > effectiveLeashRadius) continue;
+        const d = Math.hypot(other.x - m.x, other.y - m.y);
+        if (d < bestPreyDist) {
+          bestPreyDist = d;
+          preyMonster = other;
+        }
+      }
+
+      if (preyMonster) {
+        if (Math.abs(preyMonster.x - m.x) > 2) m.facing = preyMonster.x >= m.x ? 1 : -1;
+        if (bestPreyDist <= 38) {
+          m.state = 'fighting';
+          m.vx = 0;
+          m.vy = 0;
+          if (m.combatCooldown <= 0) {
+            m.combatCooldown = m.attackCooldownMax;
+            m.attackAnimTimer = 0.34;
+            const atkRes = resolveAttackRoll(
+              {
+                attackBonus: m.attackBonus,
+                damageDie: m.damageDie,
+                damageBonus: m.damageBonus + (spec.damageDiceCount > 1 ? 2 : 0),
+                targetAc: preyMonster.armorClass,
+                targetArmorAndShield: preyMonster.species === 'golem' ? 5 : 0,
+                targetAgiMod: getStatModifier(preyMonster.stats.agi),
+              },
+              rng
+            );
+            if (atkRes.damage > 0) {
+              preyMonster.hp = Math.max(0, preyMonster.hp - atkRes.damage);
+              preyMonster.hitAnimTimer = 0.25;
+              pushCombatTextCue(world, {
+                x: preyMonster.x,
+                y: preyMonster.y - 26,
+                text: `-${atkRes.damage}`,
+                outcome: atkRes.outcome,
+              });
+              if (preyMonster.hp <= 0) {
+                // Abate monstro-vs-monstro: killer = null => NUNCA gera loot_pouch!
+                handleMonsterDefeated(preyMonster, null, world, rng);
+                const corpse = (world.corpses ?? []).find(
+                  (c) => c.entityId === preyMonster!.id
+                );
+                if (corpse) {
+                  m.feedingCorpseId = corpse.id;
+                  m.feedingTimer = 0;
+                  m.state = 'feeding';
+                } else {
+                  m.hunger = Math.max(0, (m.hunger ?? 55) - 45);
+                  m.state = 'patrolling';
+                }
+              }
+            }
+          }
+        } else {
+          m.state = 'chasing';
+          const step = spec.moveSpeed * 1.02 * stepDt;
+          stepMonsterMoveTowardWithBridge(
+            m,
+            preyMonster.x,
+            preyMonster.y,
+            step,
+            allowCentral,
+            effectiveLeashRadius,
+            waterStepMargin,
+            world,
+            minVillageCenterDist
+          );
+        }
+        continue;
+      }
+    }
+
+    if (m.state === 'fleeing' && targetAgent) {
+      const dx = m.x - targetAgent.x;
+      const dy = m.y - targetAgent.y;
+      const len = Math.max(1, Math.hypot(dx, dy));
+      const fleeSpeed = spec.moveSpeed * 1.15;
+      const nx = m.x + (dx / len) * fleeSpeed * stepDt;
+      const ny = m.y + (dy / len) * fleeSpeed * stepDt;
+      if (
+        !isPointInWater(nx, ny, world.map, waterStepMargin) &&
+        (allowCentral || !isPointInCentralChunk(nx, ny, 30, world.map)) &&
+        Math.hypot(nx - m.homeX, ny - m.homeY) <= effectiveLeashRadius &&
+        nx >= 64 &&
+        nx <= world.map.width - 64 &&
+        ny >= MOUNTAIN_BAND_Y + 32 &&
+        ny <= world.map.height - 64
+      ) {
+        m.x = nx;
+        m.y = ny;
+        m.facing = dx >= 0 ? 1 : -1;
+        m.walkPhase += fleeSpeed * stepDt * 0.16;
+      } else {
+        m.state = 'patrolling';
+        m.aggroTargetId = null;
+        m.targetPos = { x: m.homeX, y: m.homeY };
+      }
+      continue;
+    }
+
+    if (targetAgent && (m.state === 'chasing' || m.state === 'fighting')) {
+      const dx = targetAgent.x - m.x;
+      const dy = targetAgent.y - m.y;
+      const dist = Math.hypot(dx, dy);
+      if (Math.abs(dx) > 2) m.facing = dx >= 0 ? 1 : -1;
+
+      const isNextDragonBreath = m.species === 'dragon' && (m.attackCount + 1) % 3 === 0;
+      const reach = isNextDragonBreath
+        ? DRAGON_BREATH_RANGE
+        : m.species === 'lich'
+          ? 88
+          : m.isBoss
+            ? 52
+            : m.species === 'troll'
+              ? 44
+              : 34;
+
+      if (dist <= reach) {
+        m.state = 'fighting';
+        m.vx = 0;
+        m.vy = 0;
+        if (m.combatCooldown <= 0) {
+          m.combatCooldown = m.attackCooldownMax;
+          // Invocação tática do Lich durante o combate
+          if (m.species === 'lich' && rng() < 0.35) {
+            const aliveSummons = (world.monsters ?? []).filter(
+              (o) => o.summonedById === m.id && o.state !== 'dead' && o.hp > 0
+            );
+            if (aliveSummons.length < 3 && (world.monsters?.length ?? 0) < getMaxGlobalMonsters(world)) {
+              const summonSpecies = rng() < 0.5 ? 'zombie' : 'skeleton';
+              let sx = m.x + (rng() - 0.5) * 60;
+              let sy = m.y + (rng() - 0.5) * 50;
+              if (isPointInWater(sx, sy, world.map, 16)) {
+                sx = m.x;
+                sy = m.y;
+              }
+              const minion = createMonsterEntity(
+                `min_${world.nextId++}`,
+                summonSpecies,
+                sx,
+                sy,
+                null,
+                rng,
+                getWorldRules(world).monsterStatMultiplier
+              );
+              minion.summonedById = m.id;
+              minion.isDivineSummon = m.isDivineSummon;
+              minion.canEnterCentralChunk = allowCentral;
+              minion.leashRadius = Math.max(minion.leashRadius, allowCentral ? 1100 : minion.leashRadius);
+              minion.state = 'fighting';
+              minion.aggroTargetId = targetAgent.id;
+              world.monsters?.push(minion);
+              pushVisualEffectCue(world, {
+                kind: 'build_dust',
+                x: sx,
+                y: sy,
+                color: '#8B5CF6',
+              });
+              pushCombatTextCue(world, {
+                x: sx,
+                y: sy - 24,
+                text: 'Invocado!',
+                outcome: 'heal',
+              });
+            }
+          }
+          const outcome = resolveMonsterAttackAgent(m, targetAgent, world, rng);
+          if (outcome.died) {
+            onAgentKilledByMonster(targetAgent, m);
+            m.aggroTargetId = null;
+            m.state = 'patrolling';
+            m.targetPos = { x: m.homeX, y: m.homeY };
+          } else if (
+            outcome.resolution.damage > 0 &&
+            targetAgent.alive &&
+            !targetAgent.unconscious
+          ) {
+            onAgentDamagedByMonster?.(targetAgent, m);
+          }
+        }
+      } else {
+        m.state = 'chasing';
+        const bloodMoonSpeedMult = world.activeWorldEvent?.kind === 'blood_moon' ? 1.12 : 1;
+        const step = spec.moveSpeed * 1.12 * bloodMoonSpeedMult * stepDt;
+        const moved = stepMonsterMoveTowardWithBridge(
+          m,
+          targetAgent.x,
+          targetAgent.y,
+          step,
+          allowCentral,
+          effectiveLeashRadius,
+          waterStepMargin,
+          world,
+          minVillageCenterDist
+        );
+        if (!moved) {
+          // Respeita a coleira/água apenas se nem mesmo a ponte permitir o avanço
+          m.aggroTargetId = null;
+          m.state = 'patrolling';
+          m.targetPos = { x: m.homeX, y: m.homeY };
+        }
+      }
+      continue;
+    }
+
+    // Patrulha orgânica ao redor do covil / território (ou rumo à borda da vila quando em fome extrema >= 90)
+    m.stateTimer -= stepDt;
+    if (m.state === 'patrolling' && m.targetPos) {
+      const dx = m.targetPos.x - m.x;
+      const dy = m.targetPos.y - m.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 10) {
+        m.state = 'idle';
+        m.stateTimer = m.isDivineSummon ? 0.5 + rng() * 1.1 : 2.0 + rng() * 3.5;
+        m.targetPos = null;
+        m.vx = 0;
+        m.vy = 0;
+        if (m.isDivineSummon) {
+          m.homeX = m.x;
+          m.homeY = m.y;
+        }
+      } else {
+        const step = spec.moveSpeed * (m.isDivineSummon ? 0.8 : 0.65) * stepDt;
+        const moved = stepMonsterMoveTowardWithBridge(
+          m,
+          m.targetPos.x,
+          m.targetPos.y,
+          step,
+          allowCentral,
+          effectiveLeashRadius + 40,
+          waterStepMargin,
+          world,
+          minVillageCenterDist
+        );
+        if (!moved) {
+          m.state = 'idle';
+          m.targetPos = null;
+          m.stateTimer = m.isDivineSummon ? 0.4 : 1.5;
+        }
+      }
+    } else if (m.stateTimer <= 0) {
+      let tx: number;
+      let ty: number;
+      const village =
+        world.villages.length > 0
+          ? world.villages.reduce((best, v) =>
+              Math.hypot(m.x - v.centerX, m.y - v.centerY) <
+              Math.hypot(m.x - best.centerX, m.y - best.centerY)
+                ? v
+                : best
+            )
+          : undefined;
+      if (starvingBorderHunt && village) {
+        const plots = world.farmPlots.filter((p) => p.villageId === village.id);
+        const edgeAnchor =
+          plots.length > 0
+            ? plots[Math.floor(rng() * plots.length)]
+            : { x: village.centerX + (m.x >= village.centerX ? 280 : -280), y: village.centerY + (m.y >= village.centerY ? 180 : -180) };
+        const ang = Math.atan2(edgeAnchor.y - m.y, edgeAnchor.x - m.x) + (rng() - 0.5) * 0.4;
+        const r = Math.min(260, Math.hypot(edgeAnchor.x - m.x, edgeAnchor.y - m.y));
+        tx = Math.max(80, Math.min(world.map.width - 80, m.x + Math.cos(ang) * r));
+        ty = Math.max(
+          MOUNTAIN_BAND_Y + 40,
+          Math.min(world.map.height - 80, m.y + Math.sin(ang) * r)
+        );
+      } else {
+        const angle = rng() * Math.PI * 2;
+        const r = m.isDivineSummon
+          ? 85 + rng() * 190
+          : 36 + rng() * Math.min(130, m.leashRadius * 0.48);
+        tx = Math.max(80, Math.min(world.map.width - 80, m.homeX + Math.cos(angle) * r));
+        ty = Math.max(
+          MOUNTAIN_BAND_Y + 40,
+          Math.min(world.map.height - 80, m.homeY + Math.sin(angle) * r * 0.78)
+        );
+      }
+      if (
+        !isPointInWater(tx, ty, world.map, allowCentral ? 16 : 32) &&
+        (allowCentral || !isPointInCentralChunk(tx, ty, 30, world.map)) &&
+        (minVillageCenterDist <= 0 || !village || Math.hypot(tx - village.centerX, ty - village.centerY) >= minVillageCenterDist)
+      ) {
+        m.state = 'patrolling';
+        m.targetPos = { x: tx, y: ty };
+      } else {
+        m.stateTimer = m.isDivineSummon ? 0.25 : 2.0 + rng() * 2.0;
+      }
+    }
+  }
+}
+
+export function canMonsterEnterCentralChunk(m: Monster, world: WorldState): boolean {
+  if (m.canEnterCentralChunk || m.isDivineSummon) return true;
+  const threat = world.activeBossThreat;
+  if (threat && threat.state === 'marching') {
+    if (m.id === threat.bossId || m.summonedById === threat.bossId) return true;
+  }
+  return false;
+}
+
+/**
+ * Ciclo diário de covis & respawn:
+ * - Dungeons comuns/intermediárias (Slime, Lobo, Aranha, Esqueleto, Troll): respawn em 10–14 dias.
+ * - Dungeons de Chefe (Golem, Dragão): dormência longa de 30–40 dias (~1 ano), migrando o covil
+ *   para outro ponto seco válido nos chunks periféricos (preparando futuros anéis de chunks).
+ */
+export function updateDungeonsDaily(
+  world: WorldState,
+  rng: () => number,
+  emitEvent?: EventEmitterFn
+): number {
+  const dungeons = world.dungeons;
+  if (!dungeons || dungeons.length === 0) return 0;
+  if (!world.monsters) world.monsters = [];
+
+  let respawnedCount = 0;
+
+  for (const dungeon of dungeons) {
+    // Portais Infinitos do Subsolo permanecem sempre abertos e repõem guardas T1/T2 da entrada quando permitido
+    if (dungeon.isInfinitePortal) {
+      if (dungeon.state !== 'active') {
+        dungeon.state = 'active';
+        dungeon.clearedDay = null;
+        dungeon.respawnAfterDays = 18 + Math.floor(rng() * 8);
+      }
+      if (
+        getWorldRules(world).portalEntryGuardsEnabled &&
+        !dungeon.activeRunId
+      ) {
+        const hasAliveGuard = world.monsters.some(
+          (m) =>
+            m.state !== 'dead' &&
+            m.hp > 0 &&
+            (m.dungeonId === dungeon.id || Math.hypot(m.x - dungeon.x, m.y - dungeon.y) < 160)
+        );
+        const villagerNear = world.agents.some(
+          (a) =>
+            a.alive &&
+            a.species === 'human' &&
+            !a.inDungeonId &&
+            Math.hypot(a.x - dungeon.x, a.y - dungeon.y) < 220
+        );
+        if (!hasAliveGuard && !villagerNear) {
+          const guards = spawnPortalEntryGuards(world, dungeon, rng);
+          world.monsters.push(...guards);
+          respawnedCount += guards.length;
+        }
+      }
+      continue;
+    }
+
+    if (dungeon.state === 'active') continue;
+    if (dungeon.clearedDay === null) {
+      dungeon.clearedDay = world.time.totalDays;
+      continue;
+    }
+
+    const elapsedDays = world.time.totalDays - dungeon.clearedDay;
+    if (elapsedDays < dungeon.respawnAfterDays) continue;
+
+    // Não repovoa bem em cima de um habitante vivo
+    const villagerNear = world.agents.some(
+      (a) => a.alive && a.species === 'human' && !a.inDungeonId && Math.hypot(a.x - dungeon.x, a.y - dungeon.y) < 280
+    );
+    if (villagerNear) continue;
+
+    if (dungeon.isBossLair) {
+      // Migra o covil do Chefe legado para outro ponto seco válido nos chunks periféricos
+      const otherDungeons = dungeons.filter((d) => d.id !== dungeon.id);
+      const { cols: gridCols, rows: gridRows } = getMapGridDims(world.map);
+      const centerGrid = getCenterChunk(world.map);
+      const baseCandidates: Array<[number, number]> =
+        gridCols === 3 && gridRows === 3
+          ? [
+              [0, 0],
+              [2, 0],
+              [0, 2],
+              [2, 2],
+              [1, 0],
+              [0, 1],
+              [2, 1],
+            ]
+          : (() => {
+              const list: Array<[number, number]> = [];
+              for (let r = 0; r < gridRows; r++) {
+                for (let c = 0; c < gridCols; c++) {
+                  if (c === centerGrid.col && r === centerGrid.row) continue;
+                  list.push([c, r]);
+                }
+              }
+              return list;
+            })();
+      const candidateChunks = baseCandidates.filter(
+        ([c, r]) => !(c === dungeon.chunkCol && r === dungeon.chunkRow)
+      );
+
+      let newSpot: { x: number; y: number } | null = null;
+      const startIdx = Math.floor(rng() * candidateChunks.length);
+      for (let k = 0; k < candidateChunks.length; k++) {
+        const [cc, cr] = candidateChunks[(startIdx + k) % candidateChunks.length];
+        newSpot = findDryPeripheralSpotInChunk(
+          world,
+          cc,
+          cr,
+          0.35 + rng() * 0.3,
+          0.35 + rng() * 0.3,
+          1350,
+          otherDungeons,
+          rng,
+          { avoidTradeRoadHalfWidth: 200 }
+        );
+        if (newSpot) {
+          dungeon.chunkCol = cc;
+          dungeon.chunkRow = cr;
+          break;
+        }
+      }
+
+      if (newSpot) {
+        dungeon.x = newSpot.x;
+        dungeon.y = newSpot.y;
+        dungeon.biomeTheme =
+          getChunkBiomeAt(newSpot.x, newSpot.y, world.map)?.theme ?? dungeon.biomeTheme;
+      }
+
+      dungeon.respawnAfterDays = 30 + Math.floor(rng() * 11);
+    } else if (dungeon.dangerTier >= 2) {
+      // Reocupação cíclica de covis T2 de superfície (18–25 dias)
+      dungeon.respawnAfterDays = 18 + Math.floor(rng() * 8);
+      const aliveHumans = world.agents.filter((a) => a.alive && a.species === 'human').length;
+      const canEscalateAlphaWolf =
+        world.time.totalDays >= ELITE_MIN_DAY &&
+        aliveHumans >= ELITE_MIN_ALIVE_HUMANS &&
+        dungeon.guardianSpecies === 'wolf' &&
+        (world.monsters?.filter((m) => m.state !== 'dead').length ?? 0) < getMaxGlobalMonsters(world);
+
+      if (canEscalateAlphaWolf && rng() < 0.35) {
+        const alreadyAlive = (world.monsters ?? []).some(
+          (m) => m.state !== 'dead' && m.species === 'alpha_wolf'
+        );
+        if (!alreadyAlive) {
+          dungeon.guardianSpecies = 'alpha_wolf';
+          dungeon.guardianCount = 1;
+          dungeon.dangerTier = 3;
+        }
+      } else {
+        const pool: MonsterSpecies[] = ['spider', 'skeleton', 'wolf'];
+        dungeon.guardianSpecies = pool[Math.floor(rng() * pool.length)];
+      }
+    } else {
+      // Covis T1 rasos de fauna na superfície (10–14 dias padrão; ajustável via dungeonRespawnDays)
+      const baseRespawn = getWorldRules(world).dungeonRespawnDays;
+      dungeon.respawnAfterDays = Math.max(
+        5,
+        Math.min(30, baseRespawn - 2 + Math.floor(rng() * 5))
+      );
+      const aliveHumans = world.agents.filter((a) => a.alive && a.species === 'human').length;
+      if (
+        world.time.totalDays >= ELITE_MIN_DAY &&
+        aliveHumans >= ELITE_MIN_ALIVE_HUMANS &&
+        dungeon.guardianSpecies === 'wolf' &&
+        rng() < 0.3
+      ) {
+        const alreadyAlive = (world.monsters ?? []).some(
+          (m) => m.state !== 'dead' && m.species === 'alpha_wolf'
+        );
+        if (!alreadyAlive) {
+          dungeon.guardianSpecies = 'alpha_wolf';
+          dungeon.guardianCount = 1;
+          dungeon.dangerTier = 3;
+        }
+      }
+    }
+
+    dungeon.state = 'active';
+    dungeon.clearedDay = null;
+    dungeon.chest = buildChestForDungeon(
+      world,
+      dungeon.x,
+      dungeon.y,
+      dungeon.dangerTier,
+      dungeon.isBossLair,
+      rng
+    );
+    const spawned = spawnGuardiansForDungeon(world, dungeon, rng);
+    world.monsters.push(...spawned);
+    respawnedCount++;
+
+    if (dungeon.isBossLair && emitEvent) {
+      const biomeName =
+        getChunkBiomeAt(dungeon.x, dungeon.y, world.map)?.name ?? 'as terras distantes';
+      emitEvent(
+        'dungeon',
+        `Um novo ${dungeon.name} despertou em ${biomeName}!`,
+        { dungeonId: dungeon.id, x: dungeon.x, y: dungeon.y }
+      );
+    }
+  }
+
+  // Reposição orgânica suave de patrulhas errantes Tier 1–2 (1–2/dia até o teto global)
+  repopulateRoamingMonstersDaily(world, rng);
+
+  return respawnedCount;
+}
+
+export const LICH_SPAWN_MIN_DAY = 16;
+export const LICH_SPAWN_MIN_HUMANS = 7;
+export const LICH_COOLDOWN_DAYS = 25;
+export const LICH_MARCH_DAYS = 4;
+export const LICH_MAX_SUMMONS = 3;
+
+/**
+ * Atualização diária da Ameaça de Chefe Especial (Lich e Fenda Necromântica).
+ * Controla o surgimento seguro, invocação de lacaios e marcha para a fronteira da aldeia.
+ */
+export function updateBossThreatDaily(
+  world: WorldState,
+  rng: () => number,
+  emitEvent?: EventEmitterFn,
+  options?: { respectGlobalCrisisGate?: boolean }
+): void {
+  // 1. Se já houver ameaça ativa, monitora escalada ou limpeza
+  if (world.activeBossThreat) {
+    const threat = world.activeBossThreat;
+    if (threat.state === 'defeated') return;
+
+    const boss = (world.monsters ?? []).find(
+      (m) => m.id === threat.bossId && m.state !== 'dead' && m.hp > 0
+    );
+    if (!boss) {
+      threat.state = 'defeated';
+      return;
+    }
+
+    const daysActive = world.time.totalDays - threat.spawnedDay;
+    if (threat.state === 'rift' && daysActive >= LICH_MARCH_DAYS) {
+      threat.state = 'marching';
+      const village =
+        world.villages.length > 0
+          ? world.villages.reduce((best, v) =>
+              Math.hypot(boss.x - v.centerX, boss.y - v.centerY) <
+              Math.hypot(boss.x - best.centerX, boss.y - best.centerY)
+                ? v
+                : best
+            )
+          : undefined;
+      if (village) {
+        // Direciona o Lich e sua hoste para a fronteira da aldeia liberando travessia para o Chunk Central
+        const angle = Math.atan2(village.centerY - boss.y, village.centerX - boss.x);
+        boss.homeX = village.centerX - Math.cos(angle) * 440;
+        boss.homeY = village.centerY - Math.sin(angle) * 440;
+        boss.leashRadius = Math.max(boss.leashRadius, 950);
+        boss.canEnterCentralChunk = true;
+        boss.state = 'patrolling';
+        boss.targetPos = { x: boss.homeX, y: boss.homeY };
+
+        for (const m of world.monsters ?? []) {
+          if (m.summonedById === boss.id && m.state !== 'dead' && m.hp > 0) {
+            m.canEnterCentralChunk = true;
+            m.homeX = boss.homeX;
+            m.homeY = boss.homeY;
+            m.leashRadius = Math.max(m.leashRadius, 750);
+            m.state = 'patrolling';
+            m.targetPos = { x: boss.homeX, y: boss.homeY };
+          }
+        }
+      }
+      emitEvent?.(
+        'monster',
+        'O Lich dos Sepulcros marchou para as fronteiras da aldeia! Defensores às armas!',
+        { x: boss.x, y: boss.y }
+      );
+    } else if (threat.state === 'rift') {
+      // Invocação periódica na fenda se tiver menos de 3 lacaios
+      const aliveMinions = (world.monsters ?? []).filter(
+        (m) => m.summonedById === boss.id && m.state !== 'dead' && m.hp > 0
+      );
+      if (
+        aliveMinions.length < LICH_MAX_SUMMONS &&
+        (world.monsters?.length ?? 0) < getMaxGlobalMonsters(world) &&
+        world.time.totalDays - threat.lastWaveDay >= 1
+      ) {
+        const species = rng() < 0.5 ? 'zombie' : 'skeleton';
+        let sx = boss.x + (rng() - 0.5) * 80;
+        let sy = boss.y + (rng() - 0.5) * 60;
+        if (isPointInWater(sx, sy, world.map, 24)) {
+          sx = boss.x;
+          sy = boss.y;
+        }
+        const minion = createMonsterEntity(
+          `min_${world.nextId++}`,
+          species,
+          sx,
+          sy,
+          null,
+          rng,
+          getWorldRules(world).monsterStatMultiplier
+        );
+        minion.summonedById = boss.id;
+        minion.isDivineSummon = boss.isDivineSummon;
+        minion.canEnterCentralChunk = boss.canEnterCentralChunk;
+        minion.leashRadius = Math.max(minion.leashRadius, boss.isDivineSummon ? 1100 : 600);
+        if (boss.isDivineSummon) {
+          minion.state = 'patrolling';
+          minion.stateTimer = 0;
+        }
+        world.monsters?.push(minion);
+        threat.minionIds.push(minion.id);
+        threat.lastWaveDay = world.time.totalDays;
+      }
+    }
+    return;
+  }
+
+  // 2. Elegibilidade para surgimento do Lich
+  if (!getWorldRules(world).worldBossEventsEnabled) return;
+  const currentDay = world.time.totalDays;
+  if (currentDay < LICH_SPAWN_MIN_DAY) return;
+
+  const aliveHumans = world.agents.filter((a) => a.alive && a.species === 'human');
+  if (aliveHumans.length < LICH_SPAWN_MIN_HUMANS) return;
+
+  if (!world.discoveries.tools || !world.discoveries.shelter) return;
+
+  if (options?.respectGlobalCrisisGate && !canStartMajorCrisis(world)) {
+    return;
+  }
+
+  const lastDay = world.lastLichDay ?? -999;
+  if (currentDay - lastDay < LICH_COOLDOWN_DAYS) return;
+
+  const lichChance = Math.min(0.45, 0.25 * getCrisisProbabilityMultiplier(world));
+  if (rng() > lichChance) return;
+
+  const village =
+    world.villages.length > 0
+      ? world.villages[Math.floor(rng() * world.villages.length)]
+      : undefined;
+  if (!village) return;
+
+  // Escolhe um chunk adjacente garantindo solo seco (!isPointInWater(..., 24) com fallback radial/chunk em green_island)
+  const { cols: riftCols, rows: riftRows } = getMapGridDims(world.map);
+  const vCol = Math.max(0, Math.min(riftCols - 1, Math.floor(village.centerX / CHUNK_WIDTH)));
+  const vRow = Math.max(0, Math.min(riftRows - 1, Math.floor(village.centerY / CHUNK_HEIGHT)));
+  const candidateChunks = [
+    { col: vCol, row: Math.max(0, vRow - 1), dx: 0, dy: -980 },
+    { col: Math.max(0, vCol - 1), row: vRow, dx: -980, dy: 0 },
+    { col: Math.min(riftCols - 1, vCol + 1), row: vRow, dx: 980, dy: 0 },
+    { col: vCol, row: Math.min(riftRows - 1, vRow + 1), dx: 0, dy: 980 },
+  ];
+  const isDryRiftSpot = (x: number, y: number): boolean =>
+    x >= 160 &&
+    x <= world.map.width - 160 &&
+    y >= MOUNTAIN_BAND_Y + 90 &&
+    y <= world.map.height - 160 &&
+    !isPointInCentralChunk(x, y, 50, world.map) &&
+    !world.villages.some((v) => Math.hypot(x - v.centerX, y - v.centerY) < VILLAGE_MONSTER_SAFE_RADIUS) &&
+    !isPointInWater(x, y, world.map, 24) &&
+    !isPointNearTradeRoad(x, y, world.map.tradeRoad, 200);
+
+  const startChunkIdx = Math.floor(rng() * candidateChunks.length);
+  let chosen = candidateChunks[startChunkIdx];
+  let riftX = -1;
+  let riftY = -1;
+
+  for (let ci = 0; ci < candidateChunks.length && riftX < 0; ci++) {
+    const cand = candidateChunks[(startChunkIdx + ci) % candidateChunks.length];
+    const baseX = Math.max(200, Math.min(world.map.width - 200, village.centerX + cand.dx + (rng() - 0.5) * 120));
+    const baseY = Math.max(MOUNTAIN_BAND_Y + 140, Math.min(world.map.height - 200, village.centerY + cand.dy + (rng() - 0.5) * 120));
+
+    if (isDryRiftSpot(baseX, baseY)) {
+      chosen = cand;
+      riftX = Math.round(baseX);
+      riftY = Math.round(baseY);
+      break;
+    }
+
+    for (const rad of [80, 160, 250, 340]) {
+      for (let a = 0; a < 12; a++) {
+        const ang = (a / 12) * Math.PI * 2;
+        const px = baseX + Math.cos(ang) * rad;
+        const py = baseY + Math.sin(ang) * rad * 0.82;
+        if (isDryRiftSpot(px, py)) {
+          chosen = cand;
+          riftX = Math.round(px);
+          riftY = Math.round(py);
+          break;
+        }
+      }
+      if (riftX >= 0) break;
+    }
+
+    if (riftX < 0) {
+      const drySpot = findDryPeripheralSpotInChunk(
+        world,
+        cand.col,
+        cand.row,
+        0.5,
+        0.5,
+        820,
+        [],
+        rng,
+        { avoidTradeRoadHalfWidth: 200 }
+      );
+      if (drySpot && isDryRiftSpot(drySpot.x, drySpot.y)) {
+        chosen = cand;
+        riftX = drySpot.x;
+        riftY = drySpot.y;
+        break;
+      }
+    }
+  }
+
+  if (riftX < 0 || riftY < 0) return;
+
+  const statMult = getWorldRules(world).monsterStatMultiplier;
+  const lich = createMonsterEntity(`boss_lich_${world.nextId++}`, 'lich', riftX, riftY, null, rng, statMult);
+  lich.isBoss = true;
+  lich.dangerTier = 4;
+  world.monsters = world.monsters ?? [];
+  world.monsters.push(lich);
+
+  // Lacaios iniciais (1 zumbi e 1 esqueleto) também validados em solo seco
+  const zRawX = riftX - 35;
+  const zRawY = riftY + 20;
+  const zDry = !isPointInWater(zRawX, zRawY, world.map, 24);
+  const z = createMonsterEntity(
+    `min_z_${world.nextId++}`,
+    'zombie',
+    zDry ? zRawX : riftX,
+    zDry ? zRawY : riftY,
+    null,
+    rng,
+    statMult
+  );
+  z.summonedById = lich.id;
+  const sRawX = riftX + 35;
+  const sRawY = riftY + 20;
+  const sDry = !isPointInWater(sRawX, sRawY, world.map, 24);
+  const s = createMonsterEntity(
+    `min_s_${world.nextId++}`,
+    'skeleton',
+    sDry ? sRawX : riftX,
+    sDry ? sRawY : riftY,
+    null,
+    rng,
+    statMult
+  );
+  s.summonedById = lich.id;
+  world.monsters.push(z, s);
+
+  world.activeBossThreat = {
+    bossId: lich.id,
+    species: 'lich',
+    chunkX: chosen.col,
+    chunkY: chosen.row,
+    riftX,
+    riftY,
+    spawnedDay: currentDay,
+    minionIds: [z.id, s.id],
+    state: 'rift',
+    lastWaveDay: currentDay,
+  };
+  world.lastLichDay = currentDay;
+  if (options?.respectGlobalCrisisGate) {
+    markMajorCrisisTriggered(world, rng);
+  }
+
+  emitEvent?.(
+    'monster',
+    'Uma Fenda Necromântica se abriu nos limites do vale! O Lich dos Sepulcros desperta suas hostes de mortos-vivos!',
+    { x: riftX, y: riftY }
+  );
+
+  pushVisualEffectCue(world, {
+    kind: 'storm_bolt',
+    x: riftX,
+    y: riftY,
+    color: '#A855F7',
+  });
+  world.pendingSounds.push('storm');
+}
+
+export const MAX_ROAMING_MONSTERS = 12;
+
+interface RoamingPatrolBlueprint {
+  col: number;
+  row: number;
+  relX: number;
+  relY: number;
+  biomeTheme: ChunkBiomeRegion['theme'];
+  occurrenceIndex?: number;
+  species: Extract<MonsterSpecies, 'slime' | 'wolf' | 'spider' | 'skeleton'>;
+  count: 1 | 2;
+}
+
+const ROAMING_PATROL_BLUEPRINTS: RoamingPatrolBlueprint[] = [
+  { col: 1, row: 2, biomeTheme: 'south_coast', relX: 0.44, relY: 0.28, species: 'slime', count: 2 },
+  { col: 0, row: 2, biomeTheme: 'sunken_marshes', relX: 0.78, relY: 0.3, species: 'slime', count: 1 },
+  { col: 2, row: 2, biomeTheme: 'beast_plains', relX: 0.28, relY: 0.34, species: 'wolf', count: 2 },
+  { col: 2, row: 1, biomeTheme: 'whispering_woods', relX: 0.26, relY: 0.36, species: 'spider', count: 2 },
+  { col: 0, row: 1, biomeTheme: 'rocky_ridges', relX: 0.74, relY: 0.36, species: 'skeleton', count: 2 },
+  { col: 1, row: 0, biomeTheme: 'pine_highlands', relX: 0.56, relY: 0.72, species: 'wolf', count: 1 },
+  { col: 0, row: 0, biomeTheme: 'northern_mountains', occurrenceIndex: 0, relX: 0.72, relY: 0.72, species: 'skeleton', count: 1 },
+  { col: 2, row: 0, biomeTheme: 'northern_mountains', occurrenceIndex: 1, relX: 0.28, relY: 0.72, species: 'spider', count: 1 },
+];
+
+export function populateRoamingTier12Patrols(
+  world: WorldState,
+  rng: () => number,
+  maxTotalRoamers = getMaxRoamingMonsters(world)
+): number {
+  if (!Array.isArray(world.monsters)) world.monsters = [];
+  let currentRoamers = world.monsters.filter((m) => m.state !== 'dead' && !m.dungeonId).length;
+  let spawned = 0;
+
+  const { cols: gridCols } = getMapGridDims(world.map);
+  const maxGlobal = getMaxGlobalMonsters(world);
+  const statMult = getWorldRules(world).monsterStatMultiplier;
+  const passOffsets = gridCols >= 7 ? [0, 2] : [0];
+  for (const occOffset of passOffsets) {
+    for (const bp of ROAMING_PATROL_BLUEPRINTS) {
+      if (currentRoamers >= maxTotalRoamers || world.monsters.length >= maxGlobal) break;
+      const targetChunk = resolveChunkCoordsByBiome(
+        world,
+        bp.biomeTheme,
+        (bp.occurrenceIndex ?? 0) + occOffset,
+        occOffset > 0 ? (bp.col === 0 ? gridCols - 1 : 0) : bp.col,
+        occOffset > 0 ? (bp.row === 0 ? gridCols - 1 : 0) : bp.row,
+        occOffset > 0
+      );
+      const spot = findDryPeripheralSpotInChunk(
+        world,
+        targetChunk.col,
+        targetChunk.row,
+        bp.relX,
+        bp.relY,
+        VILLAGE_MONSTER_SAFE_RADIUS,
+        [],
+        rng
+      );
+      if (!spot) continue;
+      // Evita empilhar errantes em cima do acampamento goblin ou de humanos
+      if (
+        (world.goblinCamps ?? []).some(
+          (c) => c.state === 'active' && Math.hypot(c.centerX - spot.x, c.centerY - spot.y) < 260
+        )
+      ) {
+        continue;
+      }
+
+      for (let k = 0; k < bp.count; k++) {
+        if (currentRoamers >= maxTotalRoamers || world.monsters.length >= maxGlobal) break;
+        const ox = k === 0 ? 0 : 42;
+        const oy = k === 0 ? 0 : 24;
+        const sx = isPointInWater(spot.x + ox, spot.y + oy, world.map, 32) ? spot.x : spot.x + ox;
+        const sy = isPointInWater(spot.x + ox, spot.y + oy, world.map, 32) ? spot.y : spot.y + oy;
+        if (isPointInCentralChunk(sx, sy, 40, world.map)) continue;
+        world.monsters.push(
+          createMonsterEntity(`mon_${world.nextId++}`, bp.species, Math.round(sx), Math.round(sy), null, rng, statMult)
+        );
+        currentRoamers++;
+        spawned++;
+      }
+    }
+  }
+
+  return spawned;
+}
+
+export function repopulateRoamingMonstersDaily(world: WorldState, rng: () => number): number {
+  if (!Array.isArray(world.monsters)) return 0;
+  const maxGlobal = getMaxGlobalMonsters(world);
+  const maxRoamers = getMaxRoamingMonsters(world);
+  const statMult = getWorldRules(world).monsterStatMultiplier;
+  const currentRoamers = world.monsters.filter((m) => m.state !== 'dead' && !m.dungeonId).length;
+  if (currentRoamers >= maxRoamers || world.monsters.length >= maxGlobal) {
+    return 0;
+  }
+
+  const { cols: gridCols } = getMapGridDims(world.map);
+  const startIdx = Math.floor(rng() * ROAMING_PATROL_BLUEPRINTS.length);
+  let added = 0;
+  const maxDailyAdd = Math.min(2, maxRoamers - currentRoamers);
+
+  for (let i = 0; i < ROAMING_PATROL_BLUEPRINTS.length && added < maxDailyAdd; i++) {
+    const bp = ROAMING_PATROL_BLUEPRINTS[(startIdx + i) % ROAMING_PATROL_BLUEPRINTS.length];
+    const targetChunk =
+      gridCols >= 5
+        ? resolveChunkCoordsByBiome(world, bp.biomeTheme, bp.occurrenceIndex ?? 0, bp.col, bp.row)
+        : { col: bp.col, row: bp.row };
+    const cLeft = targetChunk.col * CHUNK_WIDTH;
+    const cTop = targetChunk.row * CHUNK_HEIGHT;
+    const chunkRoamers = world.monsters.filter(
+      (m) =>
+        m.state !== 'dead' &&
+        !m.dungeonId &&
+        m.x >= cLeft &&
+        m.x < cLeft + CHUNK_WIDTH &&
+        m.y >= cTop &&
+        m.y < cTop + CHUNK_HEIGHT
+    ).length;
+    if (chunkRoamers >= bp.count) continue;
+
+    const spot = findDryPeripheralSpotInChunk(
+      world,
+      targetChunk.col,
+      targetChunk.row,
+      bp.relX,
+      bp.relY,
+      VILLAGE_MONSTER_SAFE_RADIUS,
+      [],
+      rng
+    );
+    if (!spot) continue;
+    if (
+      world.agents.some(
+        (a) => a.alive && a.species === 'human' && Math.hypot(a.x - spot.x, a.y - spot.y) < 320
+      )
+    ) {
+      continue;
+    }
+
+    world.monsters.push(
+      createMonsterEntity(`mon_${world.nextId++}`, bp.species, spot.x, spot.y, null, rng, statMult)
+    );
+    added++;
+  }
+
+  return added;
+}
+
+/**
+ * Escolhe um alvo de exploração periférica para um habitante saudável e armado:
+ * prioriza baú desprotegido -> monstro compatível (dangerTier <= combatTier) -> borda de chunk periférico.
+ */
+export function pickExplorationTarget(
+  agent: Agent,
+  world: WorldState,
+  rng: () => number
+): {
+  kind: 'chest' | 'monster' | 'scout';
+  x: number;
+  y: number;
+  targetId?: string;
+} | null {
+  const combatTier = estimateAgentCombatTier(agent);
+  const dungeons = world.dungeons ?? [];
+  const monsters = world.monsters ?? [];
+
+  // 0. Expedição Coletiva: Se houver Ameaça Ativa de Chefe (Lich), orienta combatentes aptos para a fenda
+  if (
+    world.activeBossThreat &&
+    world.activeBossThreat.state !== 'defeated' &&
+    (combatTier >= 2 || agent.personality === 'Corajoso' || agent.acquiredTraits.includes('Veterano'))
+  ) {
+    const boss = monsters.find(
+      (m) => m.id === world.activeBossThreat?.bossId && m.state !== 'dead' && m.hp > 0
+    );
+    if (boss) {
+      return {
+        kind: 'monster',
+        x: boss.x,
+        y: boss.y,
+        targetId: boss.id,
+      };
+    }
+  }
+
+  // 1. Baú já desprotegido relativamente alcançável
+  let bestChest: { d: DungeonSite; dist: number } | null = null;
+  for (const d of dungeons) {
+    if (d.chest.opened) continue;
+    const guarded = monsters.some(
+      (m) =>
+        m.state !== 'dead' &&
+        m.hp > 0 &&
+        Math.hypot(m.x - d.chest.x, m.y - d.chest.y) < 180
+    );
+    if (guarded) continue;
+    const dist = Math.hypot(d.chest.x - agent.x, d.chest.y - agent.y);
+    if (dist < 2200 && (!bestChest || dist < bestChest.dist)) {
+      bestChest = { d, dist };
+    }
+  }
+  if (bestChest) {
+    return {
+      kind: 'chest',
+      x: bestChest.d.chest.x,
+      y: bestChest.d.chest.y,
+      targetId: bestChest.d.id,
+    };
+  }
+
+  // 2. Monstro vivo de Tier compatível mais próximo
+  let bestMonster: { m: Monster; dist: number } | null = null;
+  for (const m of monsters) {
+    if (m.state === 'dead' || m.hp <= 0) continue;
+    if (m.dangerTier > combatTier) continue;
+    const dist = Math.hypot(m.x - agent.x, m.y - agent.y);
+    if (dist < 2300 && (!bestMonster || dist < bestMonster.dist)) {
+      bestMonster = { m, dist };
+    }
+  }
+  if (bestMonster) {
+    return {
+      kind: 'monster',
+      x: bestMonster.m.x,
+      y: bestMonster.m.y,
+      targetId: bestMonster.m.id,
+    };
+  }
+
+  // 3. Patrulha exploratória na borda de um chunk periférico (revelando Fog of War)
+  const village = world.villages.find((v) => v.id === agent.villageId) ?? world.villages[0];
+  if (!village) return null;
+  for (let tries = 0; tries < 10; tries++) {
+    const angle = rng() * Math.PI * 2;
+    const dist = 1080 + rng() * 680;
+    const tx = Math.max(220, Math.min(world.map.width - 220, village.centerX + Math.cos(angle) * dist));
+    const ty = Math.max(
+      MOUNTAIN_BAND_Y + 130,
+      Math.min(world.map.height - 220, village.centerY + Math.sin(angle) * dist * 0.85)
+    );
+    if (isPointInCentralChunk(tx, ty, 30, world.map)) continue;
+    if (isPointInWater(tx, ty, world.map, 48)) continue;
+    return { kind: 'scout', x: tx, y: ty };
+  }
+
+  return null;
+}
+
+export const NIGHT_AMBUSH_CHANCE = 0.32;
+
+/**
+ * Seleciona um predador/monstro Tier 1–2 coerente com o bioma para emboscada noturna
+ * (nunca invoca Chefes Tier 4 nem Troll Tier 3).
+ */
+export function getAmbushSpeciesForBiome(
+  biomeTheme: ChunkBiomeRegion['theme'] | undefined,
+  rng: () => number
+): Extract<MonsterSpecies, 'slime' | 'wolf' | 'spider' | 'skeleton'> {
+  switch (biomeTheme) {
+    case 'sunken_marshes':
+      return rng() < 0.55 ? 'slime' : 'spider';
+    case 'whispering_woods':
+      return rng() < 0.55 ? 'wolf' : 'spider';
+    case 'pine_highlands':
+    case 'beast_plains':
+      return 'wolf';
+    case 'rocky_ridges':
+    case 'northern_mountains':
+    case 'ancient_wilds':
+      return rng() < 0.65 ? 'skeleton' : 'wolf';
+    case 'south_coast':
+    default:
+      return rng() < 0.55 ? 'slime' : 'wolf';
+  }
+}
+
+/**
+ * Rola uma possível emboscada noturna quando um habitante dorme ao relento (sem barraca)
+ * em um chunk periférico.
+ * - Máximo 1 rolagem por noite por agente (`lastAmbushDay`).
+ * - Bloqueada sob proteção de população baixa (`alivePop <= 6`).
+ * - Acorda imediatamente o explorador para lutar ou fugir e registra no Diário e na Crônica.
+ */
+export function tryTriggerNightAmbush(
+  agent: Agent,
+  world: WorldState,
+  rng: () => number,
+  emitEvent?: EventEmitterFn
+): Monster | null {
+  if (!agent.alive || agent.isInsideHouse || agent.activeCamp) return null;
+  if (isPointInCentralChunk(agent.x, agent.y, 0, world.map)) return null;
+  if (
+    (world.villages ?? []).some(
+      (v) => Math.hypot(agent.x - v.centerX, agent.y - v.centerY) < VILLAGE_MONSTER_SAFE_RADIUS
+    )
+  ) {
+    return null;
+  }
+  if (isNearCompletedOutpost(world, agent.x, agent.y, 120)) return null;
+
+  const rules = getWorldRules(world);
+  const alivePop = world.agents.filter((a) => a.alive && a.species === 'human').length;
+  if (rules.earlyDeathProtection && alivePop <= LOW_POP_PROTECTION_MAX_ALIVE) return null;
+
+  if (typeof agent.lastAmbushDay === 'number' && agent.lastAmbushDay >= world.time.totalDays) {
+    return null;
+  }
+  agent.lastAmbushDay = world.time.totalDays;
+
+  const ambushChance =
+    world.activeWorldEvent?.kind === 'blood_moon' ? 0.58 : NIGHT_AMBUSH_CHANCE;
+  if (rng() >= ambushChance) return null;
+
+  if (!world.monsters) world.monsters = [];
+
+  // Prioriza reaproveitar uma criatura Tier 1–2 já existente nas proximidades
+  let ambusher: Monster | null = null;
+  let bestDist = 360;
+  for (const m of world.monsters) {
+    if (m.state === 'dead' || m.hp <= 0 || m.isBoss || m.dangerTier > 2) continue;
+    if (isPointInCentralChunk(m.x, m.y, 0, world.map)) continue;
+    const d = Math.hypot(m.x - agent.x, m.y - agent.y);
+    if (d < bestDist) {
+      bestDist = d;
+      ambusher = m;
+    }
+  }
+
+  const biome = getChunkBiomeAt(agent.x, agent.y, world.map);
+  if (!ambusher && world.monsters.length < getMaxGlobalMonsters(world)) {
+    const species = getAmbushSpeciesForBiome(biome?.theme, rng);
+    let spawnX = agent.x + (rng() > 0.5 ? 78 : -78);
+    let spawnY = agent.y + (rng() - 0.5) * 44;
+    let found = false;
+    for (let i = 0; i < 12; i++) {
+      const ang = (i / 12) * Math.PI * 2 + rng() * 0.4;
+      const dist = 68 + rng() * 28;
+      const cx = Math.max(96, Math.min(world.map.width - 96, agent.x + Math.cos(ang) * dist));
+      const cy = Math.max(
+        MOUNTAIN_BAND_Y + 60,
+        Math.min(world.map.height - 96, agent.y + Math.sin(ang) * dist)
+      );
+      if (isPointInCentralChunk(cx, cy, 0, world.map)) continue;
+      if (isPointInWater(cx, cy, world.map, 26)) continue;
+      spawnX = cx;
+      spawnY = cy;
+      found = true;
+      break;
+    }
+    if (!found) return null;
+
+    ambusher = createMonsterEntity(
+      `mon_${world.nextId++}`,
+      species,
+      spawnX,
+      spawnY,
+      null,
+      rng,
+      rules.monsterStatMultiplier
+    );
+    ambusher.leashRadius = Math.min(ambusher.leashRadius, 210);
+    world.monsters.push(ambusher);
+  }
+
+  if (!ambusher) return null;
+
+  // Acorda o agente e coloca o predador em perseguição imediata
+  packAgentCampTent(agent);
+  ambusher.aggroTargetId = agent.id;
+  ambusher.state = 'chasing';
+  ambusher.targetPos = { x: agent.x, y: agent.y };
+
+  const nearbyAllies = world.agents.filter(
+    (other) =>
+      other.alive &&
+      other.id !== agent.id &&
+      !other.isInsideHouse &&
+      other.lifeStage === 'adult' &&
+      Math.hypot(other.x - agent.x, other.y - agent.y) < 180
+  ).length;
+  const shouldFlee = shouldAgentFleeMonster(agent, ambusher, nearbyAllies);
+  const village = world.villages.find((v) => v.id === agent.villageId) ?? world.villages[0];
+
+  if (shouldFlee) {
+    agent.action = 'wandering';
+    agent.actionLabel = 'Fugindo de emboscada!';
+    agent.targetId = null;
+    agent.targetPos = village
+      ? { x: village.centerX, y: village.centerY }
+      : { x: Math.round(world.map.width * 0.5), y: Math.round(world.map.height * 0.5) };
+    agent.actionTimer = 7;
+    agent.thought = `Fui surpreendido por ${ambusher.name} durante a noite! Preciso escapar!`;
+    agent.speech = { text: 'Emboscada!', timer: 2.6, priority: 3 };
+  } else {
+    agent.action = 'exploring';
+    agent.actionLabel = `Defendendo-se de ${ambusher.name}`;
+    agent.targetId = ambusher.id;
+    agent.targetPos = { x: ambusher.x, y: ambusher.y };
+    agent.actionTimer = 14;
+    agent.thought = `Acordei com ${ambusher.name} me atacando ao relento!`;
+    agent.speech = { text: 'Emboscada!', timer: 2.6, priority: 3 };
+  }
+
+  const biomeName = biome?.name ?? 'as terras selvagens';
+  const msg = `${agent.name} sofreu uma emboscada noturna de ${ambusher.name} ao dormir sem barraca em ${biomeName}!`;
+  addDiaryEntry(agent, world.time, msg, 'milestone');
+  notifyProtagonistEvent(world, agent, 'danger', msg);
+  emitEvent?.('monster', msg, {
+    agentId: agent.id,
+    monsterId: ambusher.id,
+    x: agent.x,
+    y: agent.y,
+  });
+
+  return ambusher;
+}

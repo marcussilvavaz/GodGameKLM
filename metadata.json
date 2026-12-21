@@ -1,0 +1,6 @@
+{
+  "name": "ProjetoGod",
+  "description": "God Game e sandbox de simulação emergente focado em indivíduos em um vale vivo 2.5D.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
