@@ -7,9 +7,9 @@
 ## 1. Visão Geral & Fase Atual
 
 - **Projeto:** ProjetoGod — God Game / Sandbox de simulação emergente focado em indivíduos.
-- **Stack:** React 19 + TypeScript + Express (`server.ts`) + Tailwind CSS v4 + HTML5 Canvas 2D + Web Audio API + `@google/genai` server-side (sem pixel art; estilo 2.5D Top-Down 3/4 de livro ilustrado à mão com **291 entradas no `manifest.json`** incluindo **20 rigsheets canônicos de 10 peças** (`RIG_TEMPLATE_HUMANOID` com raças, armaduras, Manto Élfico, Cota de Malha, Peles de Orc, 4 Vestes Sacerdotais `robe_priest_*_rigsheet`, Goblin, Bandido e monstros humanoides), **7 rigsheets canônicos de 7 peças** (`RIG_TEMPLATE_QUADRUPED`), **1 rigsheet de aranha de 10 peças** (`RIG_TEMPLATE_SPIDER`), **4 estátuas do Deus Perdido (`statue_lost_god_*`)**, **4 escudos heráldicos raciais pintados** (`realm_crest_human`/`_elf`/`_dwarf`/`_orc`), `weapon_halberd`, `hat_elf_hood`, cabeças femininas carecas raciais, `tool_pickaxe`, quadros do Slime e **10 texturas seamless de bioma** em `terrain/`).
-- **Versão Atual:** **v0.37.2 (Micro-Hotfix Cirúrgico — Fechamento da Auditoria `v0.36.7` → `v0.37.1`)**.
-- **Escopo Respeitado:** Zero `ctx.filter`, zero `shadowBlur`, zero `{ willReadFrequently: true }` no código novo/editado, pools fixos preservados (`VfxSlot[28]`, `FloatTextSlot[20]`), **0 sprites novos** (`manifest.json` em `291/295`), **375/375 testes determinísticos** em 46 arquivos.
+- **Stack:** React 19 + TypeScript + Express (`server.ts`) + Tailwind CSS v4 + HTML5 Canvas 2D + Web Audio API + `@google/genai` server-side (sem pixel art; estilo 2.5D Top-Down 3/4 de livro ilustrado à mão com **292 entradas no `manifest.json`** incluindo **20 rigsheets canônicos de 10 peças** (`RIG_TEMPLATE_HUMANOID` com raças, armaduras, Manto Élfico, Cota de Malha, Peles de Orc, 4 Vestes Sacerdotais `robe_priest_*_rigsheet`, Goblin, Bandido e monstros humanoides), **7 rigsheets canônicos de 7 peças** (`RIG_TEMPLATE_QUADRUPED`), **1 rigsheet de aranha de 10 peças** (`RIG_TEMPLATE_SPIDER`), **4 estátuas do Deus Perdido (`statue_lost_god_*`)**, **Santuário da Fé (`shrine_sanctuary`)**, **4 escudos heráldicos raciais pintados** (`realm_crest_human`/`_elf`/`_dwarf`/`_orc`), `weapon_halberd`, `hat_elf_hood`, cabeças femininas carecas raciais, `tool_pickaxe`, quadros do Slime e **10 texturas seamless de bioma** em `terrain/`).
+- **Versão Atual:** **v0.38.0 — Fase 8A / Cut 1 Completo (`Parte 1/2` arte `shrine_sanctuary` + `Parte 2/2` fé ancorada, santuário & choque Profeta × Conselho)**.
+- **Escopo Respeitado:** Zero `ctx.filter`, zero `shadowBlur`, zero `{ willReadFrequently: true }`, zero RNG global nos choques diários de fé, zero `Math.random()` em migrações legadas, `MAX_LOADED_SPRITES = 295` mantido (`manifest.json` em `292/295`, 3 slots livres), **383/383 testes determinísticos** em 47 arquivos.
 
 ---
 
@@ -240,6 +240,33 @@ Separação estrita entre **Tipos**, **Simulação (IA, Personalidade, Profissõ
 ---
 
 ## 4. Changelog
+
+### 2026-12-23 — v0.38.0 Parte 2/2 (Fase 8A / Cut 1 — Fé Ancorada, Santuário & Choque Profeta × Conselho)
+- **Resumo & Regras de Negócio:**
+  - **Cobertura `unconscious = true` (`v0.37.2` pendente):** adicionados testes reais para retirada coletiva com 1 caído, helpers `clearOrphanPartyIds` / `detachAgentFromParty` com agente inconsciente e cenário com **2 caídos** (registrado o comportamento real: apenas 1 caído é carregado em `carryingUnconsciousId`, o 2º fica fisicamente no ponto de queda durante a retirada e desperta remotamente quando `consciousMembers` chegam `<= 110px` da Guilda, com zero `partyId` órfão em todos). Regra `shouldPartyRetreatCollectively` preservada intacta.
+  - **Fé Ancorada (`village.primaryFaith`):** ancorada na 1ª estátua descoberta ou Profeta vivo (`lostGod.ts` + `warfareEthics.ts`), eliminando troca silenciosa pela ordem fixa `light → flame → nature → shadow`.
+  - **Separação de Poderes (`council.ts` + `lostGod.ts`):** `isSacredProphet(a)` excluído dos 3 assentos do Conselho (`runVillageCouncilElection` + `handleCouncilSuccessionForVillage`). Ao consagrar um conselheiro em `consecrateProphet`, o cargo é vagado imediatamente; vilas mínimas sem adultos não-Profeta ficam com assento vago sem erro/loop.
+  - **Santuário (`faith_shrine`) & Reúso de `action = 'praying'`:** `FAITH_SHRINE_WOOD_COST = 14`, `FAITH_SHRINE_MIN_POPULATION = 7`, `FAITH_SHRINE_MIN_HOUSES = 2`, máx. 1/vila, exige `!housingDeficit && !coupleNeedsHome`, poço, barraquinha, fora do Inverno, `food >= max(24, pop * 3)`, estátua descoberta; score `18–23` em `postShelterOptions`. Preenche `shrineAspect` pela fé ancorada. Oração no santuário concluído reutiliza `action = 'praying'` (preserva `isAgentBusyInExclusiveMission`), concedendo `+4` de humor (`Serenidade no Santuário`, 2d) e `+1` `world.divineFaith` (teto `100`).
+  - **Choque de Rumo (`evaluateProphetCouncilClashesDaily`):** roda entre `updateCouncilsAndSplitsDaily` e `updateDiplomacyDaily` com sub-RNG determinístico (zero RNG global), cooldown `5–7` dias, trava dura contra `'defense'` em guerra ativa ou Inverno, `yielded` ajusta `rulingFocus` e reduz `faithTension`, `resisted` mantém foco, incrementa `faithTension (0..3)`, aplica `-12` afinidade bidirecional Profeta↔Chefe, `-4` humor (2d) no Profeta + até 3 discípulos e penalidade de **`-22` por acúmulo** na pontuação eleitoral do clã do Chefe. Registra 1 linha curta em `village.history` (`<= 115` chars) e rumor, sem poluir `world.events` com `isMilestone: true`.
+  - **UI & Persistência:** `InspectorPanel.tsx` (ícone/subtítulo de `faith_shrine` + selo Fé/Santuário e faixa de 2 linhas para disputa nos últimos 12 dias), `GeopoliticsModal.tsx` (aspecto de fé no cabeçalho da vila + pílula discreta de tensão/ajuste) e `saveManager.ts` (`primaryFaith` com migração **zero-RNG**: Profeta vivo → `discoveredStatues[0]`, `council.faithTension` `0..3`, `council.lastFaithClashDay`, `council.lastFaithDispute` com `reason` truncado em 96 chars e `faith_shrine.shrineAspect`).
+- **Arquivos Afetados:** `src/types/world.ts`, `src/simulation/lostGod.ts`, `src/simulation/warfareEthics.ts`, `src/simulation/council.ts`, `src/simulation/engine.ts`, `src/storage/saveManager.ts`, `src/ui/InspectorPanel.tsx`, `src/ui/GeopoliticsModal.tsx`, `src/simulation/v0380.test.ts`, `MAPA_DESENVOLVIMENTO.md`.
+- **Banco / Save:** `Village.primaryFaith`, `VillageCouncilState.faithTension`/`lastFaithClashDay`/`lastFaithDispute` e `Structure.shrineAspect` (todos opcionais e sanitizados).
+- **Validação:** `npx tsc --noEmit` / `lint_applet` PASS (0 erros), `compile_applet` PASS, **383/383 testes passando** (375 baseline + 8 novos em `src/simulation/v0380.test.ts`).
+
+### 2026-12-23 — v0.38.0 Parte 1/2 (Arte & Render — `shrine_sanctuary` / `faith_shrine`)
+- **Arte & Pipeline (`scripts/optimize-sprites.ts`, `public/sprites/shrine_sanctuary.webp`, `public/sprites/manifest.json`):**
+  - Movido `env_shrine_sanctuary_hand_drawn_2_5d_top_down_.png` da raiz para `public/sprites/shrine_sanctuary.png` e processado via `npm run optimize-sprites` → `public/sprites/shrine_sanctuary.webp` (`154×182`, auto-trim, **96 KB → 9.4 KB / -90.1%**).
+  - Adicionado `shrine_sanctuary` em `INTERIOR_HOLE_BASENAMES` e `MAX_DIM_256_BASENAMES` com filtro BFS de área mínima (`>= max(40, round(total * 0.0006))`): os **3 vãos brancos fechados entre pilares/arcos** (`1066 px`, `925 px`, `204 px`) ficaram transparentes sem halo, e o brilho especular claro da **esfera de cristal** (`6 px`) permaneceu 100% opaco e intacto.
+  - Observação colateral do script: `cleanExistingWebpSprites` também aplicou desfranjamento/limpeza residual em 5 WebPs antigos (`swamp_reeds.webp`, `farm_plot_seeded.webp`, `crop_roots.webp`, `crop_wheat.webp`, `herb_patch_wild.webp`).
+- **Registro & Renderização (`src/render/spriteAssets.ts`, `src/render/drawStructures.ts`, `src/render/canvasRenderer.ts`):**
+  - Registrado `shrine_sanctuary` em `SpriteKey` e `LAZY_SPRITE_PATHS` (`/sprites/shrine_sanctuary.webp`), mantendo `MAX_LOADED_SPRITES = 295` (**`292/295`**, 3 slots livres). Carregamento lazy com bypass O(1) de cantos transparentes.
+  - Implementado `drawFaithShrine` em `drawStructures.ts` (com fallback vetorial leve e estágio de obra via `drawHouseUnderConstruction`), ancorando aura no solo e brilho cromático em camadas translúcidas exatamente na esfera (`SHRINE_ORB_ANCHOR = { nx: 0.503, ny: 0.495, nr: 0.042 }`) pela cor `LOST_GOD_STATUE_CATALOG[shrineAspect].accentHex` (`light`/`flame`/`nature`/`shadow`), preservando `ctx.globalAlpha` pai. **Zero `ctx.filter`, zero `shadowBlur`, zero `{ willReadFrequently: true }`.**
+  - Adicionado `case 'faith_shrine':` em `getStructureFootY` (`s.y + 18`) e bounds de seleção/toque em `pickEntityAtWorldPos` (`canvasRenderer.ts`).
+- **Declaração mínima de tipos (compilação limpa, sem lógica de simulação/save/UI):**
+  - `src/types/world.ts`: literal `'faith_shrine'` em `StructureKind` e campo opcional `shrineAspect?: LostGodAspect` em `Structure`.
+  - `src/simulation/placement.ts`: literal `'faith_shrine'` em `BuiltFootprintKind`, `BUILT_FOOTPRINTS` (`{ rx: 56, ry: 42 }`) e `STRUCTURE_FOOTPRINT_RADIUS` (`42`) exigidos pelos `Record<BuiltFootprintKind, ...>` exaustivos.
+- **Banco de dados / Save:** Nenhum campo persistido ou migração alterada nesta etapa (fica para a Parte 2/2).
+- **Validação:** `lint_applet` (`tsc --noEmit`) **0 erros**, `compile_applet` **aprovado**, suíte determinística **375/375 passando**.
 
 ### 2026-12-23 — v0.37.2 (Micro-Hotfix Cirúrgico — Fechamento da Auditoria `v0.36.7` → `v0.37.1`)
 - **Regras de negócio & sistemas:**
@@ -2289,13 +2316,13 @@ O `manifest.json` conta atualmente com **279 entradas WebP** otimizadas e regist
 
 - **Integridade de Tipos (`npx tsc --noEmit` & `lint_applet`):** Aprovado sem erros.
 - **Empacotamento de Produção (`npm run build` / `compile_applet` & bundle `server.ts`):** Aprovado sem erros.
-- **Suíte Determinística (`src/simulation/*.test.ts`, 46 arquivos):** **375/375 testes aprovados** (0 falhas).
+- **Suíte Determinística (`src/simulation/*.test.ts`, 47 arquivos):** **383/383 testes aprovados** (0 falhas).
 
-## 7. Status Atual de Testes, Build & Sincronização (v0.37.2 Concluído)
+## 7. Status Atual de Testes, Build & Sincronização (v0.38.0 Cut 1 Concluído)
 
-- **Versão Validada:** `v0.37.2` — Fechamento Completo da Auditoria (`v0.36.7` → `v0.37.1`, `[ABA 2]` simulação/save + `[ABA 1]` `P1-5` GPU cache em `src/render/villagerRig.ts`), com **375 testes determinísticos aprovados** em 46 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0372.test.ts`).
+- **Versão Validada:** `v0.38.0` — Fase 8A / Cut 1 Completo (`Parte 1/2` `shrine_sanctuary` + `Parte 2/2` fé ancorada, santuário, choque Profeta × Conselho e testes `unconscious = true`), com **383 testes determinísticos aprovados** em 47 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0380.test.ts`).
 - **Typecheck (`npx tsc --noEmit`):** PASS (0 erros).
 - **Build Cliente (`vite build` / `compile_applet`) & Servidor (`esbuild server.ts`):** PASS (0 erros).
 - **Lint (`lint_applet`):** PASS (0 erros).
-- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **375/375 testes passando** (`368/368` baseline + `7/7` em `v0372.test.ts`).
-- **Próximo passo sugerido:** abrir a **Fase 8A (`v0.38.0` — Religiões, Templos & Geopolítica Sagrada)** sobre uma base de simulação, persistência e renderização mobile GPU-acelerada 100% consolidada.
+- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **383/383 testes passando** (`375/375` baseline + `8/8` em `v0380.test.ts`).
+- **Próximo passo sugerido:** avaliar Cut 2 da Fase 8A (impacto de `faith_shrine` / `faithTension` em relações inter-vilas, conversão ou resgate físico realista para 2+ inconscientes na Guilda).

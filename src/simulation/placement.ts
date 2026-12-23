@@ -27,7 +27,8 @@ export type BuiltFootprintKind =
   | 'goblin_banner'
   | 'goblin_totem'
   | 'goblin_cage'
-  | 'bandit_tent';
+  | 'bandit_tent'
+  | 'faith_shrine';
 
 export interface FootprintRadii {
   rx: number;
@@ -58,6 +59,7 @@ export const BUILT_FOOTPRINTS: Record<BuiltFootprintKind, FootprintRadii> = {
   goblin_totem: { rx: 36, ry: 26 },
   goblin_cage: { rx: 40, ry: 30 },
   bandit_tent: { rx: 52, ry: 36 },
+  faith_shrine: { rx: 56, ry: 42 },
 };
 
 const WALKWAY_MARGIN_X = 18;
@@ -422,6 +424,7 @@ export const STRUCTURE_FOOTPRINT_RADIUS: Record<BuiltFootprintKind, number> = {
   goblin_totem: 26,
   goblin_cage: 30,
   bandit_tent: 40,
+  faith_shrine: 42,
 };
 
 export function getStructureFootprintRadius(kind: BuiltFootprintKind): number {

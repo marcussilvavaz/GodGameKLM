@@ -30,6 +30,7 @@ import {
   type Clan,
   type ClanRelationEntry,
   type ClanRelationReason,
+  type CouncilFaithDispute,
   type CouncilRole,
   type CouncilRulingFocus,
   type CraftedItem,
@@ -159,6 +160,7 @@ import {
   LOST_GOD_ASPECTS,
   LOST_GOD_STATUE_CATALOG,
   ensureLostGodStatuesInWorld,
+  isSacredProphet,
 } from '../simulation/lostGod';
 import type { DecorProp } from '../types/world';
 
@@ -2365,6 +2367,52 @@ function validateAndMigrateWorld(rawWorld: unknown): {
     );
     const sanitizeCouncilAgentId = (val: unknown): string | null =>
       typeof val === 'string' && aliveVillageAgentIds.has(val) ? val : null;
+    const sanitizeFocus = (val: unknown): CouncilRulingFocus | null =>
+      val === 'expansion' || val === 'defense' || val === 'trade' || val === 'balanced'
+        ? val
+        : null;
+    const isLostGodAspect = (val: unknown): val is LostGodAspect =>
+      typeof val === 'string' && LOST_GOD_ASPECTS.includes(val as LostGodAspect);
+    const faithTensionRaw =
+      rawCouncil && isFiniteNumber(rawCouncil.faithTension)
+        ? Math.max(0, Math.min(3, Math.floor(rawCouncil.faithTension)))
+        : 0;
+    const lastFaithClashDay =
+      rawCouncil && isFiniteNumber(rawCouncil.lastFaithClashDay)
+        ? Math.floor(rawCouncil.lastFaithClashDay)
+        : undefined;
+    const rawDispute = rawCouncil && isRecord(rawCouncil.lastFaithDispute) ? rawCouncil.lastFaithDispute : null;
+    let lastFaithDispute: CouncilFaithDispute | undefined;
+    if (rawDispute && isFiniteNumber(rawDispute.day) && isLostGodAspect(rawDispute.aspect)) {
+      const requestedFocus = sanitizeFocus(rawDispute.requestedFocus);
+      const councilFocusBefore = sanitizeFocus(rawDispute.councilFocusBefore);
+      const councilFocusAfter = sanitizeFocus(rawDispute.councilFocusAfter);
+      const outcome =
+        rawDispute.outcome === 'yielded' || rawDispute.outcome === 'resisted'
+          ? rawDispute.outcome
+          : null;
+      if (
+        requestedFocus &&
+        councilFocusBefore &&
+        councilFocusAfter &&
+        outcome &&
+        typeof rawDispute.reason === 'string'
+      ) {
+        lastFaithDispute = {
+          day: Math.floor(rawDispute.day),
+          aspect: rawDispute.aspect,
+          prophetName:
+            typeof rawDispute.prophetName === 'string' && rawDispute.prophetName.trim().length > 0
+              ? rawDispute.prophetName.trim().slice(0, 32)
+              : 'Profeta',
+          requestedFocus,
+          councilFocusBefore,
+          councilFocusAfter,
+          outcome,
+          reason: rawDispute.reason.trim().slice(0, 96),
+        };
+      }
+    }
     const council: VillageCouncilState = {
       chiefAgentId: sanitizeCouncilAgentId(rawCouncil?.chiefAgentId),
       marshalAgentId: sanitizeCouncilAgentId(rawCouncil?.marshalAgentId),
@@ -2372,6 +2420,9 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       chiefClanId: typeof rawCouncil?.chiefClanId === 'string' ? rawCouncil.chiefClanId : null,
       nextElectionYear,
       rulingFocus,
+      ...(faithTensionRaw > 0 ? { faithTension: faithTensionRaw } : {}),
+      ...(lastFaithClashDay !== undefined ? { lastFaithClashDay } : {}),
+      ...(lastFaithDispute ? { lastFaithDispute } : {}),
     };
     const settlementOrigin: Village['settlementOrigin'] =
       rawV.settlementOrigin === 'founding' ||
@@ -2408,6 +2459,31 @@ function validateAndMigrateWorld(rawWorld: unknown): {
               typeof parentVillageName === 'string' ? parentVillageName : null
             ),
           ];
+    const discoveredStatues = Array.isArray(rawV.discoveredStatues)
+      ? Array.from(
+          new Set(rawV.discoveredStatues.filter((asp): asp is LostGodAspect => isLostGodAspect(asp)))
+        )
+      : [];
+    // Migração zero-RNG: primaryFaith explícito -> Profeta vivo da vila -> 1ª estátua descoberta
+    const fallbackFirstVillageId =
+      Array.isArray(rawWorld.villages) &&
+      isRecord(rawWorld.villages[0]) &&
+      typeof rawWorld.villages[0].id === 'string'
+        ? rawWorld.villages[0].id
+        : undefined;
+    const livingVillageProphet = normalizedAgents.find(
+      (a) =>
+        a.alive &&
+        a.species === 'human' &&
+        (a.villageId ?? fallbackFirstVillageId) === v.id &&
+        isSacredProphet(a) &&
+        isLostGodAspect(a.prophet?.aspect)
+    );
+    const primaryFaith: LostGodAspect | undefined = isLostGodAspect(rawV.primaryFaith)
+      ? rawV.primaryFaith
+      : livingVillageProphet?.prophet && isLostGodAspect(livingVillageProphet.prophet.aspect)
+        ? livingVillageProphet.prophet.aspect
+        : discoveredStatues[0];
     return {
       ...v,
       centerX: shiftedCenterX,
@@ -2423,17 +2499,8 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       claimedChunks,
       council,
       history,
-      ...(Array.isArray(rawV.discoveredStatues)
-        ? (() => {
-            const validAspects = rawV.discoveredStatues.filter(
-              (asp): asp is LostGodAspect =>
-                asp === 'light' || asp === 'flame' || asp === 'nature' || asp === 'shadow'
-            );
-            return validAspects.length > 0
-              ? { discoveredStatues: Array.from(new Set(validAspects)) }
-              : {};
-          })()
-        : {}),
+      ...(discoveredStatues.length > 0 ? { discoveredStatues } : {}),
+      ...(primaryFaith ? { primaryFaith } : {}),
     };
   });
 
@@ -2524,6 +2591,20 @@ function validateAndMigrateWorld(rawWorld: unknown): {
         assignedWatcherId:
           typeof base.assignedWatcherId === 'string' ? base.assignedWatcherId : null,
       };
+    }
+    if (base.kind === 'faith_shrine') {
+      const rawAspect = base.shrineAspect;
+      const validAspect =
+        typeof rawAspect === 'string' && LOST_GOD_ASPECTS.includes(rawAspect as LostGodAspect)
+          ? (rawAspect as LostGodAspect)
+          : normalizedVillages.find((nv) => nv.id === base.villageId)?.primaryFaith;
+      const rest = { ...base };
+      if (validAspect) {
+        rest.shrineAspect = validAspect;
+      } else {
+        delete rest.shrineAspect;
+      }
+      return rest;
     }
     if (base.kind === 'memorial_gravestone' || base.kind === 'memorial_family_tomb') {
       const names = Array.isArray(base.memorialNames)

@@ -331,7 +331,9 @@ export type SpriteKey =
   | 'robe_priest_light_rigsheet'
   | 'robe_priest_flame_rigsheet'
   | 'robe_priest_nature_rigsheet'
-  | 'robe_priest_shadow_rigsheet';
+  | 'robe_priest_shadow_rigsheet'
+  // v0.38.0 — Fase 8A / Cut 1: Santuário da Fé (lazy, 292/295)
+  | 'shrine_sanctuary';
 
 export type ForageVisualPhase = 'full' | 'half' | 'empty';
 
@@ -674,6 +676,8 @@ export const LAZY_SPRITE_FALLBACK_PATHS: Partial<Record<SpriteKey, string>> = {
   robe_priest_flame_rigsheet: '/assets/characters/robe_priest_flame_rigsheet.webp',
   robe_priest_nature_rigsheet: '/assets/characters/robe_priest_nature_rigsheet.webp',
   robe_priest_shadow_rigsheet: '/assets/characters/robe_priest_shadow_rigsheet.webp',
+  // v0.38.0 — Santuário da Fé (lazy, 292/295)
+  shrine_sanctuary: '/sprites/shrine_sanctuary.webp',
 };
 
 /**

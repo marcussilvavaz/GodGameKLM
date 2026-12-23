@@ -3,8 +3,10 @@ import type {
   Agent,
   Clan,
   ClanCrest,
+  CouncilFaithDispute,
   CouncilRulingFocus,
   ChunkBiomeRegion,
+  LostGodAspect,
   Structure,
   Village,
   VillageCouncilState,
@@ -35,12 +37,22 @@ import {
   revealFogAroundPosition,
   uint8ArrayToBase64,
 } from './fogOfWar';
+import {
+  getVillageAnchoredFaith,
+  isSacredProphet,
+  LOST_GOD_STATUE_CATALOG,
+} from './lostGod';
 
 export const COUNCIL_ELECTION_MIN_YEARS = 2;
 export const COUNCIL_ELECTION_MAX_YEARS = 3;
 export const ORGANIC_SPLIT_MIN_POP = 18;
 export const MAX_WORLD_VILLAGES = 5;
 export const HIGH_RIVALRY_THRESHOLD = 65;
+export const FAITH_CLASH_MIN_COOLDOWN_DAYS = 5;
+export const FAITH_CLASH_MAX_COOLDOWN_DAYS = 7;
+export const FAITH_TENSION_ELECTION_PENALTY_PER_STACK = 22;
+export const MAX_COUNCIL_FAITH_TENSION = 3;
+export const FAITH_DISPUTE_UI_RECENCY_DAYS = 12;
 
 const SECONDARY_VILLAGE_NAMES = [
   'Vale do Leste',
@@ -108,7 +120,8 @@ function getAliveVillageAdults(world: Pick<WorldState, 'agents'>, villageId: str
       a.villageId === villageId &&
       a.lifeStage !== 'child' &&
       a.lifeStage !== 'youth' &&
-      !a.captiveInStructureId
+      !a.captiveInStructureId &&
+      !isSacredProphet(a)
   );
 }
 
@@ -290,13 +303,25 @@ export function evaluateClanElectionScore(
 
   const historyBonus = Math.min(12, (clan.history?.length ?? 0) * 2);
 
-  return Math.round(
-    members.length * 14 +
-      totalCoins * 0.25 +
-      famePoints +
-      leaderPrestige +
-      Math.min(20, alliancePoints) +
-      historyBonus
+  // v0.38.0: Penalidade eleitoral real acumulada por resistências repetidas ao Profeta
+  const village = world.villages.find((v) => v.id === villageId);
+  const rawTension =
+    village?.council?.chiefClanId === clan.id
+      ? Math.max(0, Math.min(MAX_COUNCIL_FAITH_TENSION, Math.floor(village.council.faithTension ?? 0)))
+      : 0;
+  const faithPenalty = rawTension * FAITH_TENSION_ELECTION_PENALTY_PER_STACK;
+
+  return Math.max(
+    1,
+    Math.round(
+      members.length * 14 +
+        totalCoins * 0.25 +
+        famePoints +
+        leaderPrestige +
+        Math.min(20, alliancePoints) +
+        historyBonus -
+        faithPenalty
+    )
   );
 }
 
@@ -453,6 +478,14 @@ export function runVillageCouncilElection(
       ? COUNCIL_ELECTION_MIN_YEARS
       : COUNCIL_ELECTION_MAX_YEARS;
 
+  const prevCouncil = village.council;
+  const sameRulingClan = Boolean(
+    prevCouncil?.chiefClanId && winnerClan?.id && prevCouncil.chiefClanId === winnerClan.id
+  );
+  const nextTension = sameRulingClan
+    ? Math.max(0, (prevCouncil?.faithTension ?? 0) - 1)
+    : 0;
+
   const council: VillageCouncilState = {
     chiefAgentId: chief.id,
     marshalAgentId: marshal?.id ?? null,
@@ -460,6 +493,11 @@ export function runVillageCouncilElection(
     chiefClanId: winnerClan?.id ?? null,
     nextElectionYear: world.time.year + termSpan,
     rulingFocus,
+    ...(nextTension > 0 ? { faithTension: nextTension } : {}),
+    ...(prevCouncil?.lastFaithClashDay !== undefined
+      ? { lastFaithClashDay: prevCouncil.lastFaithClashDay }
+      : {}),
+    ...(prevCouncil?.lastFaithDispute ? { lastFaithDispute: prevCouncil.lastFaithDispute } : {}),
   };
   village.council = council;
   syncVillageCouncilRoles(world, village);
@@ -598,9 +636,16 @@ export function handleCouncilSuccessionForVillage(
   const campfire = getVillageCampfire(world, village.id);
   let changed = false;
 
-  const wasChiefVacant = Boolean(council.chiefAgentId && !aliveSet.has(council.chiefAgentId));
-  const wasMarshalVacant = Boolean(council.marshalAgentId && !aliveSet.has(council.marshalAgentId));
-  const wasTreasurerVacant = Boolean(council.treasurerAgentId && !aliveSet.has(council.treasurerAgentId));
+  const wasChiefVacant =
+    Boolean(council.chiefAgentId && !aliveSet.has(council.chiefAgentId)) ||
+    Boolean(!council.chiefAgentId && council.chiefClanId && adults.length > 0);
+  const isCouncilConstituted = Boolean(council.chiefAgentId || wasChiefVacant);
+  const wasMarshalVacant =
+    Boolean(council.marshalAgentId && !aliveSet.has(council.marshalAgentId)) ||
+    Boolean(!council.marshalAgentId && isCouncilConstituted && adults.length >= 2);
+  const wasTreasurerVacant =
+    Boolean(council.treasurerAgentId && !aliveSet.has(council.treasurerAgentId)) ||
+    Boolean(!council.treasurerAgentId && isCouncilConstituted && adults.length >= 3);
 
   if (!wasChiefVacant && !wasMarshalVacant && !wasTreasurerVacant) {
     return false;
@@ -1343,4 +1388,285 @@ export function updateCouncilsAndSplitsDaily(
       if (spawned) break;
     }
   }
+}
+
+function getVillageDiplomaticPeers(
+  world: Pick<WorldState, 'diplomacy'>,
+  villageId: string
+): Array<{ state: string; trust: number }> {
+  if (!world.diplomacy) return [];
+  const res: Array<{ state: string; trust: number }> = [];
+  for (const rel of Object.values(world.diplomacy)) {
+    if (!rel) continue;
+    if (rel.villageAId === villageId || rel.villageBId === villageId) {
+      res.push({ state: rel.state, trust: rel.trust });
+    }
+  }
+  return res;
+}
+
+function adjustBidirectionalAffinity(a: Agent, b: Agent, delta: number): void {
+  const applyOne = (src: Agent, dst: Agent) => {
+    const existing = src.relationships[dst.id];
+    const nextAffinity = Math.max(-100, Math.min(100, (existing?.affinity ?? 0) + delta));
+    src.relationships[dst.id] = {
+      targetId: dst.id,
+      affinity: nextAffinity,
+      relation: existing?.relation ?? 'stranger',
+      ...(existing?.lastFriction ? { lastFriction: existing.lastFriction } : {}),
+    };
+  };
+  applyOne(a, b);
+  applyOne(b, a);
+}
+
+function resolveDoctrinalClashProposal(
+  aspect: LostGodAspect,
+  currentFocus: CouncilRulingFocus,
+  opts: {
+    isAtWar: boolean;
+    isSevereWinter: boolean;
+    foodCritical: boolean;
+    alivePop: number;
+    hasRivalryOrThreat: boolean;
+    altRoll: number;
+  }
+): { requestedFocus: CouncilRulingFocus; reason: string } | null {
+  // Trava de bom senso: nunca pressiona contra Defesa em guerra ativa ou inverno severo
+  if (currentFocus === 'defense' && (opts.isAtWar || opts.isSevereWinter)) {
+    return null;
+  }
+
+  switch (aspect) {
+    case 'light':
+      if (currentFocus === 'expansion') {
+        const wantTrade = !opts.isAtWar && !opts.isSevereWinter && opts.altRoll < 45;
+        return {
+          requestedFocus: wantTrade ? 'trade' : 'balanced',
+          reason: wantTrade
+            ? 'A Luz pediu comércio pacífico em vez de expansão'
+            : 'A Luz contestou a expansão e pediu equilíbrio',
+        };
+      }
+      return null;
+    case 'flame':
+      if (currentFocus === 'balanced' && opts.hasRivalryOrThreat) {
+        const allowExpansion =
+          !opts.foodCritical && !opts.isSevereWinter && opts.alivePop >= 8 && opts.altRoll < 35;
+        return {
+          requestedFocus: allowExpansion ? 'expansion' : 'defense',
+          reason: allowExpansion
+            ? 'A Chama exigiu expansão firme frente aos rivais'
+            : 'A Chama cobrou defesa diante de ameaças e rivais',
+        };
+      }
+      return null;
+    case 'nature':
+      if (currentFocus === 'expansion') {
+        const wantDefense = opts.hasRivalryOrThreat && opts.altRoll < 45;
+        return {
+          requestedFocus: wantDefense ? 'defense' : 'balanced',
+          reason: wantDefense
+            ? 'A Natureza contestou expansão e pediu defesa da terra'
+            : 'A Natureza rejeitou expansão predatória por equilíbrio',
+        };
+      }
+      return null;
+    case 'shadow':
+      if (currentFocus === 'expansion') {
+        const wantDefense = opts.hasRivalryOrThreat || opts.isAtWar || opts.altRoll < 60;
+        return {
+          requestedFocus: wantDefense ? 'defense' : 'balanced',
+          reason: wantDefense
+            ? 'A Sombra alertou contra expansão aberta e pediu defesa'
+            : 'A Sombra condenou a exposição e pediu equilíbrio',
+        };
+      }
+      if (currentFocus === 'trade' && opts.hasRivalryOrThreat) {
+        return {
+          requestedFocus: 'defense',
+          reason: 'A Sombra alertou contra rotas expostas com rivais',
+        };
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
+export interface FaithClashOutcome {
+  villageId: string;
+  outcome: 'yielded' | 'resisted';
+  dispute: CouncilFaithDispute;
+}
+
+/**
+ * Fase 8A / Cut 1 (`v0.38.0`): Avalia diariamente choques de rumo entre o Profeta vivo
+ * e o Conselho constituído de cada vila (100% determinístico, ZERO RNG global, sem poluir
+ * a Crônica Global com marcos `isMilestone: true`).
+ */
+export function evaluateProphetCouncilClashesDaily(
+  world: WorldState,
+  _emitEvent?: CouncilEventEmitter
+): FaithClashOutcome[] {
+  if (!Array.isArray(world.villages) || world.villages.length === 0) return [];
+  const results: FaithClashOutcome[] = [];
+  const totalDays = world.time.totalDays;
+  const isSevereWinter = world.time.season === 'Inverno';
+
+  for (const village of world.villages) {
+    const council = village.council;
+    if (!council || !council.chiefAgentId) continue;
+
+    const prophet = world.agents.find(
+      (a) => a.alive && a.species === 'human' && a.villageId === village.id && isSacredProphet(a)
+    );
+    if (!prophet || !prophet.prophet) continue;
+
+    const chief = world.agents.find(
+      (a) =>
+        a.id === council.chiefAgentId &&
+        a.alive &&
+        a.species === 'human' &&
+        a.villageId === village.id &&
+        !isSacredProphet(a)
+    );
+    if (!chief) continue;
+
+    if (!village.primaryFaith) {
+      village.primaryFaith = prophet.prophet.aspect;
+    }
+    const aspect = getVillageAnchoredFaith(world, village) ?? prophet.prophet.aspect;
+
+    // Cooldown determinístico de 5–7 dias por vila
+    const cooldownHash = hashStringDeterministic(`${world.seed}:${village.id}:faithCd:${council.lastFaithClashDay ?? 0}`);
+    const cooldownDays =
+      FAITH_CLASH_MIN_COOLDOWN_DAYS +
+      (cooldownHash % (FAITH_CLASH_MAX_COOLDOWN_DAYS - FAITH_CLASH_MIN_COOLDOWN_DAYS + 1));
+    if (
+      council.lastFaithClashDay !== undefined &&
+      totalDays - council.lastFaithClashDay < cooldownDays
+    ) {
+      continue;
+    }
+
+    const aliveVillageHumans = world.agents.filter(
+      (a) => a.alive && a.species === 'human' && a.villageId === village.id
+    );
+    const alivePop = aliveVillageHumans.length;
+    const foodCritical = village.food < Math.max(12, alivePop * 1.5) || alivePop <= 5;
+    const peers = getVillageDiplomaticPeers(world, village.id);
+    const isAtWar = peers.some((p) => p.state === 'war');
+    const villageClans = getActiveClans(world, village.id);
+    const hasRivalryOrThreat =
+      isAtWar ||
+      world.activeGoblinRaid?.targetVillageId === village.id ||
+      Boolean(world.activeBossThreat && world.activeBossThreat.state !== 'defeated') ||
+      villageClans.some((c) => (c.rivalryScore ?? 0) >= 30) ||
+      peers.some((p) => p.trust <= -20);
+
+    const clashSeed = hashStringDeterministic(`${world.seed}:${village.id}:faith:${totalDays}`);
+    const altRoll = clashSeed % 100;
+    const proposal = resolveDoctrinalClashProposal(aspect, council.rulingFocus, {
+      isAtWar,
+      isSevereWinter,
+      foodCritical,
+      alivePop,
+      hasRivalryOrThreat,
+      altRoll,
+    });
+    if (!proposal || proposal.requestedFocus === council.rulingFocus) continue;
+
+    // Decide ceder vs. resistir via sub-RNG determinístico (zero RNG global)
+    const outcomeRoll = (hashStringDeterministic(`${world.seed}:${village.id}:faithOut:${totalDays}`) % 100);
+    const chiefAffinity = chief.relationships[prophet.id]?.affinity ?? 0;
+    const prevTension = Math.max(0, Math.min(MAX_COUNCIL_FAITH_TENSION, Math.floor(council.faithTension ?? 0)));
+    let resistChance = 54;
+    if (chief.personality === 'Ambicioso') resistChance += 18;
+    else if (chief.personality === 'Corajoso') resistChance += 8;
+    else if (chief.personality === 'Pacífico' || chief.personality === 'Cauteloso') resistChance -= 18;
+    else if (chief.personality === 'Sociável') resistChance -= 8;
+    if (chiefAffinity >= 30) resistChance -= 20;
+    else if (chiefAffinity <= -15) resistChance += 16;
+    if (prophet.acquiredTraits.includes('Devoto')) resistChance -= 8;
+    if (prophet.stats.cor >= 8) resistChance -= 6;
+    resistChance -= prevTension * 10;
+    resistChance = Math.max(15, Math.min(88, resistChance));
+
+    const outcome: 'yielded' | 'resisted' = outcomeRoll < resistChance ? 'resisted' : 'yielded';
+    const focusBefore = council.rulingFocus;
+    const focusAfter = outcome === 'yielded' ? proposal.requestedFocus : focusBefore;
+    const trimmedReason = proposal.reason.slice(0, 96);
+    const meta = LOST_GOD_STATUE_CATALOG[aspect];
+
+    if (outcome === 'yielded') {
+      council.rulingFocus = proposal.requestedFocus;
+      const nextTension = Math.max(0, prevTension - 1);
+      council.faithTension = nextTension > 0 ? nextTension : undefined;
+      addMoodMemory(prophet, 'miracle_awe', totalDays, {
+        label: 'Conselho ouviu a fé',
+        delta: 3,
+        durationDays: 2,
+      });
+    } else {
+      const nextTension = Math.min(MAX_COUNCIL_FAITH_TENSION, prevTension + 1);
+      council.faithTension = nextTension;
+      adjustBidirectionalAffinity(prophet, chief, -12);
+      addMoodMemory(prophet, 'social_friction', totalDays, {
+        label: 'Atrito com o Conselho',
+        delta: -4,
+        durationDays: 2,
+      });
+      // Impacta até 3 discípulos fiéis (Devoto ou afinidade >= 35 com o Profeta)
+      const disciples = aliveVillageHumans
+        .filter(
+          (a) =>
+            a.id !== prophet.id &&
+            a.id !== chief.id &&
+            (a.acquiredTraits.includes('Devoto') ||
+              (a.relationships[prophet.id]?.affinity ?? 0) >= 35)
+        )
+        .slice(0, 3);
+      for (const disc of disciples) {
+        addMoodMemory(disc, 'social_friction', totalDays, {
+          label: 'Atrito com o Conselho',
+          delta: -4,
+          durationDays: 2,
+        });
+      }
+    }
+
+    const dispute: CouncilFaithDispute = {
+      day: totalDays,
+      aspect,
+      prophetName: prophet.name.slice(0, 32),
+      requestedFocus: proposal.requestedFocus,
+      councilFocusBefore: focusBefore,
+      councilFocusAfter: focusAfter,
+      outcome,
+      reason: trimmedReason,
+    };
+    council.lastFaithClashDay = totalDays;
+    council.lastFaithDispute = dispute;
+
+    const reqLabel = getVillageCouncilFocusLabel(proposal.requestedFocus);
+    const historyLine =
+      outcome === 'yielded'
+        ? `Dia ${totalDays}: ${prophet.name} (${meta.aspectLabel}) pediu ${reqLabel}; Conselho cedeu.`
+        : `Dia ${totalDays}: ${prophet.name} (${meta.aspectLabel}) pediu ${reqLabel}; Conselho resistiu (${council.faithTension}/3).`;
+    pushVillageHistory(village, historyLine.slice(0, 115));
+
+    addWorldRumor(
+      world,
+      'general',
+      outcome === 'yielded'
+        ? `${chief.name} acatou ${prophet.name} e ajustou ${village.name} para ${reqLabel}.`
+        : `${chief.name} resistiu ao apelo de ${prophet.name} pela fé da ${meta.aspectLabel}.`,
+      { ttlDays: 2, witnessIds: [prophet.id, chief.id] }
+    );
+
+    results.push({ villageId: village.id, outcome, dispute });
+  }
+
+  return results;
 }

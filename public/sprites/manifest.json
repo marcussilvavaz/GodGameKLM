@@ -290,6 +290,7 @@
     "robe_priest_light_rigsheet": "/assets/characters/robe_priest_light_rigsheet.webp",
     "robe_priest_flame_rigsheet": "/assets/characters/robe_priest_flame_rigsheet.webp",
     "robe_priest_nature_rigsheet": "/assets/characters/robe_priest_nature_rigsheet.webp",
-    "robe_priest_shadow_rigsheet": "/assets/characters/robe_priest_shadow_rigsheet.webp"
+    "robe_priest_shadow_rigsheet": "/assets/characters/robe_priest_shadow_rigsheet.webp",
+    "shrine_sanctuary": "/sprites/shrine_sanctuary.webp"
   }
 }

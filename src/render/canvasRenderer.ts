@@ -956,6 +956,7 @@ export function getStructureFootY(
     case 'bandit_tent':
       return s.y + 22;
     case 'herbalist_hut':
+    case 'faith_shrine':
     case 'outpost_shelter':
     case 'market_stall':
     case 'goblin_cage':
@@ -1085,7 +1086,7 @@ export function pickEntityAtWorldPos(
         ? 66
         : s.kind === 'blacksmith_forge'
           ? 62
-          : s.kind === 'herbalist_hut' || s.kind === 'outpost_shelter'
+          : s.kind === 'herbalist_hut' || s.kind === 'outpost_shelter' || s.kind === 'faith_shrine'
             ? 56
             : s.kind === 'market_stall'
               ? 56
@@ -1110,8 +1111,10 @@ export function pickEntityAtWorldPos(
           ? 48
           : s.kind === 'watchtower_wood'
             ? 52
-            : s.kind === 'herbalist_hut' || s.kind === 'outpost_shelter'
-              ? 42
+            : s.kind === 'faith_shrine'
+              ? 52
+              : s.kind === 'herbalist_hut' || s.kind === 'outpost_shelter'
+                ? 42
               : s.kind === 'market_stall'
                 ? 42
                 : s.kind === 'goblin_tent' || s.kind === 'bandit_tent'
@@ -1129,7 +1132,7 @@ export function pickEntityAtWorldPos(
     const cy =
       s.kind === 'house' || s.kind === 'adventurer_guild'
         ? s.y - 24
-        : s.kind === 'watchtower_wood'
+        : s.kind === 'watchtower_wood' || s.kind === 'faith_shrine'
           ? s.y - 28
           : s.kind === 'blacksmith_forge'
             ? s.y - 18

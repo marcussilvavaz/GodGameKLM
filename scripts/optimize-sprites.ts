@@ -84,6 +84,8 @@ const INTERIOR_HOLE_BASENAMES = new Set([
   'camp_tent',
   'backyard_coop',
   'herbalist_hut',
+  // v0.38.0 — Santuário da Fé (vãos fechados entre pilares/arcos; esfera de cristal preservada por área mínima)
+  'shrine_sanctuary',
 ]);
 
 /**
@@ -110,6 +112,7 @@ const MAX_DIM_256_BASENAMES = new Set([
   'statue_lost_god_flame',
   'statue_lost_god_nature',
   'statue_lost_god_shadow',
+  'shrine_sanctuary',
 ]);
 
 /**
@@ -231,24 +234,72 @@ function applyWhiteCutoutInPlace(
   }
 
   if (removeInteriorHoles) {
-    const isWheat = baseName === 'crop_wheat';
-    const isSwampReeds = baseName === 'swamp_reeds';
-    for (let idx = 0; idx < total; idx++) {
-      if (removed[idx]) continue;
-      if (isWheat) {
-        const x = idx % w;
-        const y = (idx - x) / w;
-        if (y >= h * 0.72) continue;
+    if (baseName === 'shrine_sanctuary') {
+      // Remove apenas vãos brancos fechados entre os 4 pilares/arcos (>= 0,06% da área, mín. 40px),
+      // preservando intacto o brilho especular claro da esfera de cristal sobre o altar.
+      const minHoleArea = Math.max(40, Math.round(total * 0.0006));
+      const isHole = (idx: number): boolean => {
+        if (removed[idx]) return false;
+        const p = idx * 4;
+        const minC = Math.min(data[p], data[p + 1], data[p + 2]);
+        const maxC = Math.max(data[p], data[p + 1], data[p + 2]);
+        return minC > 232 && maxC - minC < 18;
+      };
+      const seen = new Uint8Array(total);
+      const compQueue = new Int32Array(total);
+      for (let idx = 0; idx < total; idx++) {
+        if (seen[idx] || !isHole(idx)) continue;
+        let qh = 0;
+        let qt = 0;
+        seen[idx] = 1;
+        compQueue[qt++] = idx;
+        while (qh < qt) {
+          const curr = compQueue[qh++];
+          const cx = curr % w;
+          const cy = (curr - cx) / w;
+          if (cx > 0 && !seen[curr - 1] && isHole(curr - 1)) {
+            seen[curr - 1] = 1;
+            compQueue[qt++] = curr - 1;
+          }
+          if (cx < w - 1 && !seen[curr + 1] && isHole(curr + 1)) {
+            seen[curr + 1] = 1;
+            compQueue[qt++] = curr + 1;
+          }
+          if (cy > 0 && !seen[curr - w] && isHole(curr - w)) {
+            seen[curr - w] = 1;
+            compQueue[qt++] = curr - w;
+          }
+          if (cy < h - 1 && !seen[curr + w] && isHole(curr + w)) {
+            seen[curr + w] = 1;
+            compQueue[qt++] = curr + w;
+          }
+        }
+        if (qt >= minHoleArea) {
+          for (let k = 0; k < qt; k++) {
+            removed[compQueue[k]] = 1;
+          }
+        }
       }
-      const p = idx * 4;
-      const r = data[p];
-      const g = data[p + 1];
-      const b = data[p + 2];
-      const minC = Math.min(r, g, b);
-      const maxC = Math.max(r, g, b);
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      if ((isWheat || isSwampReeds) ? (minC > 224 && maxC - minC < 26 && lum > 234) : (minC > 232 && maxC - minC < 18)) {
-        removed[idx] = 1;
+    } else {
+      const isWheat = baseName === 'crop_wheat';
+      const isSwampReeds = baseName === 'swamp_reeds';
+      for (let idx = 0; idx < total; idx++) {
+        if (removed[idx]) continue;
+        if (isWheat) {
+          const x = idx % w;
+          const y = (idx - x) / w;
+          if (y >= h * 0.72) continue;
+        }
+        const p = idx * 4;
+        const r = data[p];
+        const g = data[p + 1];
+        const b = data[p + 2];
+        const minC = Math.min(r, g, b);
+        const maxC = Math.max(r, g, b);
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if ((isWheat || isSwampReeds) ? (minC > 224 && maxC - minC < 26 && lum > 234) : (minC > 232 && maxC - minC < 18)) {
+          removed[idx] = 1;
+        }
       }
     }
   } else if (baseName === 'crop_roots') {

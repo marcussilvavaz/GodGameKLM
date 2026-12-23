@@ -2153,6 +2153,19 @@ export function InspectorPanel({
                   <Skull className="h-5 w-5 text-[#496A34]" aria-hidden="true" />
                 ) : structure.kind === 'clan_banner' ? (
                   <Flag className="h-5 w-5 text-[#B4532A]" aria-hidden="true" />
+                ) : structure.kind === 'faith_shrine' ? (
+                  <Sparkles
+                    className={`h-5 w-5 ${
+                      structure.shrineAspect === 'flame'
+                        ? 'text-[#B84C28]'
+                        : structure.shrineAspect === 'nature'
+                          ? 'text-[#3B7A4B]'
+                          : structure.shrineAspect === 'shadow'
+                            ? 'text-[#5A4B88]'
+                            : 'text-[#A57A25]'
+                    }`}
+                    aria-hidden="true"
+                  />
                 ) : (
                   <Home className="h-5 w-5" aria-hidden="true" />
                 )}
@@ -2221,11 +2234,19 @@ export function InspectorPanel({
                                     ? `${goblinCampBiomeName ?? 'Terras Periféricas'} · Totem Tribal Goblin`
                                     : structure.kind === 'clan_banner'
                                       ? 'Marco heráldico de clã · Praça da aldeia'
-                                      : structure.complete
-                                        ? getRacialHouseLabel(village?.race, structure.level)
-                                        : structure.upgrading
-                                          ? `Reforma para Nível ${structure.targetLevel} · ${Math.round(structure.buildProgress)}%`
-                                          : `Em construção (${structure.targetLevel === 1 ? 'Nível 1' : `Nível ${structure.targetLevel}`}) · ${Math.round(structure.buildProgress)}%`}
+                                      : structure.kind === 'faith_shrine'
+                                        ? structure.complete
+                                          ? `Santuário da Fé · ${
+                                              structure.shrineAspect
+                                                ? LOST_GOD_STATUE_CATALOG[structure.shrineAspect].aspectLabel
+                                                : 'Culto local'
+                                            }`
+                                          : `Obra do santuário · ${Math.round(structure.buildProgress)}%`
+                                        : structure.complete
+                                          ? getRacialHouseLabel(village?.race, structure.level)
+                                          : structure.upgrading
+                                            ? `Reforma para Nível ${structure.targetLevel} · ${Math.round(structure.buildProgress)}%`
+                                            : `Em construção (${structure.targetLevel === 1 ? 'Nível 1' : `Nível ${structure.targetLevel}`}) · ${Math.round(structure.buildProgress)}%`}
                 </p>
                 {village && isRealmOwnedStructureKind(structure.kind) && (() => {
                   const realmIdentity = getVillageRealmIdentity(village, world?.villages);
@@ -2413,6 +2434,87 @@ export function InspectorPanel({
                       <span className="text-[#6B5A49]">Foco de Governo</span>
                       <span className="font-semibold text-[#2D241E]">{focusLabel}</span>
                     </div>
+
+                    {(() => {
+                      const livingProphet = allAgents.find(
+                        (a) =>
+                          a.alive &&
+                          a.species === 'human' &&
+                          (a.villageId ?? world?.villages[0]?.id) === village.id &&
+                          isSacredProphet(a)
+                      );
+                      const faithAspect =
+                        village.primaryFaith ??
+                        livingProphet?.prophet?.aspect ??
+                        village.discoveredStatues?.[0] ??
+                        null;
+                      const shrine = (world?.structures ?? []).find(
+                        (s) => s.villageId === village.id && s.kind === 'faith_shrine'
+                      );
+                      const dispute = council?.lastFaithDispute;
+                      const showDispute =
+                        Boolean(dispute) &&
+                        Boolean(world) &&
+                        (world?.time.totalDays ?? 0) - (dispute?.day ?? -999) <= 12;
+                      const tension = Math.max(0, Math.min(3, council?.faithTension ?? 0));
+                      if (!faithAspect && !shrine && !showDispute && tension <= 0) return null;
+                      return (
+                        <div
+                          className="rounded-md border border-[#E2D4B5] bg-[#FBF6EA] px-2 py-1.5 space-y-1 text-[10.5px]"
+                          data-testid="inspector-council-faith"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="inline-flex items-center gap-1 font-semibold text-[#4A3B2B]">
+                              <Sparkles
+                                className={`h-3 w-3 shrink-0 ${
+                                  faithAspect === 'flame'
+                                    ? 'text-[#B84C28]'
+                                    : faithAspect === 'nature'
+                                      ? 'text-[#3B7A4B]'
+                                      : faithAspect === 'shadow'
+                                        ? 'text-[#5A4B88]'
+                                        : 'text-[#A57A25]'
+                                }`}
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {faithAspect
+                                  ? `Fé: ${LOST_GOD_STATUE_CATALOG[faithAspect].aspectLabel}`
+                                  : 'Sem fé ancorada'}
+                              </span>
+                            </span>
+                            <span className="text-[10px] font-medium text-[#7A6856]">
+                              {shrine
+                                ? shrine.complete
+                                  ? 'Santuário ativo'
+                                  : `Santuário ${Math.round(shrine.buildProgress)}%`
+                                : 'Sem santuário'}
+                            </span>
+                          </div>
+                          {showDispute && dispute && (
+                            <div className="border-t border-[#EAE0C8] pt-1 leading-snug text-[#4F4032]">
+                              <div className="font-semibold">
+                                Profeta × Conselho:{' '}
+                                <span
+                                  className={
+                                    dispute.outcome === 'yielded'
+                                      ? 'text-[#2D6248]'
+                                      : 'text-[#9B3B2B]'
+                                  }
+                                >
+                                  {dispute.outcome === 'yielded'
+                                    ? 'Cedeu'
+                                    : `Resistiu · Tensão ${tension}/3`}
+                                </span>
+                              </div>
+                              <div className="truncate text-[10px] text-[#6B5A49]" title={dispute.reason}>
+                                {dispute.reason}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     <div className="space-y-1 text-[11px]">
                       <div className="flex items-center justify-between gap-2">

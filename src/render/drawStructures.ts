@@ -888,6 +888,8 @@ export function drawStructure(
     drawBanditTent(ctx, structure, season, isSelected);
   } else if (structure.kind === 'clan_banner') {
     drawClanBanner(ctx, structure, animTime, isSelected, clanCrest);
+  } else if (structure.kind === 'faith_shrine') {
+    drawFaithShrine(ctx, structure, animTime, season, isSelected, nightStrength);
   } else {
     drawHouse(
       ctx,
@@ -4831,3 +4833,124 @@ export function drawLostGodStatue(
   }
   ctx.restore();
 }
+
+const SHRINE_ORB_ANCHOR = { nx: 0.503, ny: 0.495, nr: 0.042 } as const;
+
+function drawFaithShrine(
+  ctx: CanvasRenderingContext2D,
+  structure: Structure,
+  animTime: number,
+  season: Season,
+  isSelected: boolean,
+  nightStrength = 0
+): void {
+  const { x, y, buildProgress, complete, shrineAspect } = structure;
+  const meta = shrineAspect ? LOST_GOD_STATUE_CATALOG[shrineAspect] : null;
+  const accentHex = meta?.accentHex ?? '#E6B84D';
+  const isWinter = season === 'Inverno';
+
+  ctx.save();
+  if (isSelected) {
+    drawSelectionGlow(ctx, x, y + 12, 60, 32, animTime);
+  }
+  drawSoftGroundShadow(ctx, x + 1, y + 18, 48, 22, 0.25);
+
+  if (!complete) {
+    drawHouseUnderConstruction(ctx, x, y - 4, buildProgress, structure.woodTone || '#8E887E');
+    ctx.restore();
+    return;
+  }
+
+  // Pulso sutil no solo colorido pelo aspecto sagrado (zero shadowBlur / ctx.filter)
+  const pulseWave = Math.sin(animTime * 2.1 + x * 0.02);
+  const groundAlpha = (shrineAspect ? 0.14 : 0.08) + 0.05 * pulseWave + nightStrength * 0.08;
+  ctx.save();
+  ctx.globalAlpha *= groundAlpha;
+  ctx.fillStyle = accentHex;
+  ctx.beginPath();
+  ctx.ellipse(x, y + 18, 46, 20, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  const sprite = getLoadedSprite('shrine_sanctuary');
+  if (sprite) {
+    const drawn = drawAnchoredSprite(ctx, sprite, x, y + 26, 108);
+    // Destaque luminoso discreto ancorado exatamente sobre a esfera de cristal do altar
+    const orbX = drawn.left + drawn.drawW * SHRINE_ORB_ANCHOR.nx;
+    const orbY = drawn.top + drawn.drawH * SHRINE_ORB_ANCHOR.ny;
+    const orbR = Math.max(4, drawn.drawW * SHRINE_ORB_ANCHOR.nr);
+    const haloBoost = 1 + nightStrength * 0.7;
+
+    ctx.save();
+    const baseAlpha = ctx.globalAlpha;
+    ctx.fillStyle = accentHex;
+    // Halo externo amplo e suave
+    ctx.globalAlpha = baseAlpha * (0.14 + 0.06 * pulseWave) * haloBoost;
+    ctx.beginPath();
+    ctx.arc(orbX, orbY, orbR * (2.6 + 0.2 * pulseWave), 0, Math.PI * 2);
+    ctx.fill();
+    // Halo intermediário
+    ctx.globalAlpha = baseAlpha * (0.24 + 0.08 * pulseWave) * haloBoost;
+    ctx.beginPath();
+    ctx.arc(orbX, orbY, orbR * 1.55, 0, Math.PI * 2);
+    ctx.fill();
+    // Véu cromático translúcido sobre a esfera pintada (preservando o sombreado original)
+    ctx.globalAlpha = baseAlpha * (shrineAspect ? 0.42 + 0.08 * pulseWave : 0.18 + 0.05 * pulseWave);
+    ctx.beginPath();
+    ctx.arc(orbX, orbY, orbR * 0.96, 0, Math.PI * 2);
+    ctx.fill();
+    // Ponto especular suave no quadrante superior direito
+    ctx.fillStyle = '#FFF9E8';
+    ctx.globalAlpha = baseAlpha * (0.58 + 0.12 * pulseWave);
+    ctx.beginPath();
+    ctx.arc(orbX + orbR * 0.28, orbY - orbR * 0.28, Math.max(1.2, orbR * 0.26), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore();
+    return;
+  }
+
+  // Fallback vetorial leve enquanto o sprite lazy carrega
+  ctx.fillStyle = '#CFC8B8';
+  ctx.strokeStyle = INK_OUTLINE;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.roundRect(x - 36, y + 2, 72, 18, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#E0DACB';
+  for (const px of [-24, -10, 10, 24]) {
+    ctx.beginPath();
+    ctx.roundRect(x + px - 3, y - 40, 6, 44, 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Altar central + esfera brilhante
+  ctx.fillStyle = '#C9C0AD';
+  ctx.beginPath();
+  ctx.roundRect(x - 9, y - 16, 18, 22, 3);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = accentHex;
+  ctx.beginPath();
+  ctx.arc(x, y - 23, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Telhado de ardósia em duas águas
+  ctx.fillStyle = isWinter ? '#CFD9DD' : '#7D8A91';
+  ctx.beginPath();
+  ctx.moveTo(x - 38, y - 36);
+  ctx.lineTo(x, y - 64);
+  ctx.lineTo(x + 38, y - 36);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.restore();
+}
+

@@ -80,6 +80,7 @@ import {
   updateTerritorialInfluenceDaily,
 } from './manorLords';
 import {
+  evaluateProphetCouncilClashesDaily,
   getTreasurerCaravanModifiers,
   updateCouncilsAndSplitsDaily,
 } from './council';
@@ -141,12 +142,18 @@ import {
   pruneExpiredPrayers,
 } from './prayers';
 import {
+  FAITH_SHRINE_MIN_HOUSES,
+  FAITH_SHRINE_MIN_POPULATION,
+  FAITH_SHRINE_WOOD_COST,
   canSafelyPilgrimageToStatue,
   ensureLostGodStatuesInWorld,
   findNearestSafeStatueForAgent,
+  getVillageAnchoredFaith,
+  getVillageFaithShrine,
   hasVillageDiscoveredLostGod,
   isSacredProphet,
   processLostGodSuccessionDaily,
+  startFaithShrineConstruction,
   tryCompleteSilentSuccessionAtStatue,
   updateLostGodDiscovery,
 } from './lostGod';
@@ -1915,6 +1922,32 @@ function tryAssignBuilding(
     return true;
   };
 
+  const existingShrine = getVillageFaithShrine(world, village.id, false);
+  const canBuildFaithShrine = Boolean(
+    !housingDeficit &&
+      !coupleNeedsHome &&
+      hasWaterWell &&
+      hasMarketStall &&
+      world.time.season !== 'Inverno' &&
+      village.food >= Math.max(24, aliveVillagers.length * 3) &&
+      aliveVillagers.length >= FAITH_SHRINE_MIN_POPULATION &&
+      completedHouses.length >= FAITH_SHRINE_MIN_HOUSES &&
+      hasVillageDiscoveredLostGod(village, world) &&
+      !existingShrine &&
+      village.wood >= FAITH_SHRINE_WOOD_COST
+  );
+  const startFaithShrine = (): boolean => {
+    if (!canBuildFaithShrine) return false;
+    const shrine = startFaithShrineConstruction(world, village, rng);
+    if (!shrine) return false;
+    agent.action = 'building';
+    agent.actionLabel = `Construindo ${shrine.name}`;
+    agent.heldItem = 'hammer';
+    agent.targetId = shrine.id;
+    agent.targetPos = { x: shrine.x - 36, y: shrine.y + 24 };
+    return true;
+  };
+
   const postShelterOptions: Array<{
     kind:
       | 'upgrade'
@@ -1925,7 +1958,8 @@ function tryAssignBuilding(
       | 'guild_lv1'
       | 'guild_lv2'
       | 'herbalist_hut'
-      | 'watchtower';
+      | 'watchtower'
+      | 'faith_shrine';
     eligible: boolean;
     score: number;
     run: () => boolean;
@@ -2018,6 +2052,12 @@ function tryAssignBuilding(
         (activeProfile === 'Cauteloso' || activeProfile === 'Corajoso' ? 5 : 0) +
         ((seedPhase + 2) % 6),
       run: startWatchtower,
+    },
+    {
+      kind: 'faith_shrine',
+      eligible: canBuildFaithShrine,
+      score: 18 + ((seedPhase + 3) % 6),
+      run: startFaithShrine,
     },
   ];
 
@@ -2680,6 +2720,26 @@ function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): v
       (intent === 'wandering' && rng() < (isSacredProphet(agent) ? 0.28 : 0.08)))
   ) {
     const safeStatue = findNearestSafeStatueForAgent(agent, world, village);
+    const hasDesecratedToPurify =
+      isSacredProphet(agent) &&
+      Boolean(
+        safeStatue?.desecratedByVillageId &&
+          safeStatue.desecratedByVillageId !== village.id &&
+          safeStatue.discoveredByVillageIds.includes(village.id)
+      );
+    const villageShrine = getVillageFaithShrine(world, village.id, true);
+    if (villageShrine && !hasDesecratedToPurify && (!safeStatue || !isSacredProphet(agent) || rng() < 0.65)) {
+      agent.action = 'praying';
+      agent.actionLabel = `Rezando no ${villageShrine.name}`;
+      agent.heldItem = 'none';
+      agent.targetId = villageShrine.id;
+      agent.targetPos = {
+        x: villageShrine.x + (agent.x < villageShrine.x ? -26 : 26),
+        y: villageShrine.y + 22,
+      };
+      agent.actionTimer = 3.8;
+      return;
+    }
     if (safeStatue) {
       agent.action = 'praying';
       agent.actionLabel = `Peregrinando até ${safeStatue.name}`;
@@ -5266,6 +5326,24 @@ function updateAgent(
             updateVillageProfessions(world, (type, msg, target) =>
               pushWorldEvent(world, type, msg, target)
             );
+          } else if (structure.kind === 'faith_shrine') {
+            const structVillage =
+              world.villages.find((v) => v.id === structure.villageId) ??
+              getAgentVillage(world, agent);
+            if (!structure.shrineAspect) {
+              const anchored = getVillageAnchoredFaith(world, structVillage);
+              if (anchored) structure.shrineAspect = anchored;
+            }
+            addDiaryEntry(
+              agent,
+              world.time,
+              `Consagrou o ${structure.name}, oferecendo um local seguro de recolhimento.`,
+              'milestone'
+            );
+            pushVillageHistory(
+              structVillage,
+              `Ano ${world.time.year}: ${structure.name} concluído por ${agent.name}.`
+            );
           }
 
           chooseNextAction(world, agent, rng);
@@ -5810,6 +5888,35 @@ function updateAgent(
               delta: 5,
               durationDays: 2,
             });
+            chooseNextAction(world, agent, rng);
+          }
+        }
+        break;
+      }
+
+      const shrine = !statue && agent.targetId
+        ? world.structures.find(
+            (s) => s.id === agent.targetId && s.kind === 'faith_shrine' && s.complete
+          )
+        : undefined;
+      if (shrine) {
+        const tx = shrine.x + (agent.x < shrine.x ? -26 : 26);
+        const ty = shrine.y + 22;
+        const dist = moveTowardWithBridge(agent, tx, ty, moveSpeed * 0.85, simDt, world);
+        if (dist <= 32) {
+          agent.vx = 0;
+          agent.vy = 0;
+          agent.facing = shrine.x >= agent.x ? 1 : -1;
+          agent.actionLabel = `Rezando no ${shrine.name}`;
+          agent.actionTimer -= simDt;
+          agent.actionProgress += simDt * 1.8;
+          if (agent.actionTimer <= 0) {
+            addMoodMemory(agent, 'miracle_awe', world.time.totalDays, {
+              label: 'Serenidade no Santuário',
+              delta: 4,
+              durationDays: 2,
+            });
+            world.divineFaith = Math.max(0, Math.min(100, (world.divineFaith ?? 100) + 1));
             chooseNextAction(world, agent, rng);
           }
         }
@@ -7321,6 +7428,10 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
   // Fase 5B (The Guild): Conselho da Vila, rivalidade dinástica e Cisão Orgânica (1×/dia)
   updateCouncilsAndSplitsDaily(world, (type, message, target, crest) =>
     pushWorldEvent(world, type, message, target, crest)
+  );
+  // Fase 8A Cut 1: Choque de Rumo entre Profeta e Conselho (1×/dia, antes da diplomacia)
+  evaluateProphetCouncilClashesDaily(world, (type, message, target) =>
+    pushWorldEvent(world, type, message, target)
   );
   // Fase 5C: Diplomacia em 4 estados e assentamentos raciais periféricos (1×/dia)
   updateDiplomacyDaily(world, (type, message, target) =>

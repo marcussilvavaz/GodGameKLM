@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from 'react';
-import { BookOpen, ChevronDown, Crown, Handshake, MapPin, Shield, Swords, Truck, X } from 'lucide-react';
+import { BookOpen, ChevronDown, Crown, Handshake, MapPin, Shield, Sparkles, Swords, Truck, X } from 'lucide-react';
 import type { Clan, DiplomaticRelation, DiplomaticState, WorldState } from '../types/world';
 import {
   CLAN_RELATION_REASON_LABELS,
@@ -10,7 +10,12 @@ import {
   getLivingClanMembers,
 } from '../simulation/clans';
 import { getDiplomaticKey, RACE_PROFILES } from '../simulation/diplomacy';
-import { getVillageCouncilFocusLabel } from '../simulation/council';
+import {
+  FAITH_DISPUTE_UI_RECENCY_DAYS,
+  MAX_COUNCIL_FAITH_TENSION,
+  getVillageCouncilFocusLabel,
+} from '../simulation/council';
+import { LOST_GOD_STATUE_CATALOG, isSacredProphet } from '../simulation/lostGod';
 import { getVillageRealmIdentity } from '../render/realmIdentity';
 import { ClanCrestSvg } from './ClanCrestSvg';
 
@@ -286,6 +291,27 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
               return { other, rel };
             });
 
+          const livingProphet = world.agents.find(
+            (a) =>
+              a.alive &&
+              a.species === 'human' &&
+              (a.villageId ?? villages[0]?.id) === village.id &&
+              isSacredProphet(a)
+          );
+          const faithAspect =
+            village.primaryFaith ??
+            livingProphet?.prophet?.aspect ??
+            village.discoveredStatues?.[0] ??
+            null;
+          const faithTension = Math.max(
+            0,
+            Math.min(MAX_COUNCIL_FAITH_TENSION, village.council?.faithTension ?? 0)
+          );
+          const lastDispute = village.council?.lastFaithDispute;
+          const hasRecentDispute =
+            Boolean(lastDispute) &&
+            world.time.totalDays - (lastDispute?.day ?? -999) <= FAITH_DISPUTE_UI_RECENCY_DAYS;
+
           return (
             <div
               key={village.id}
@@ -293,7 +319,7 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#2D241E] min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-[#2D241E] min-w-0">
                     <span
                       className="h-2.5 w-2.5 shrink-0 rounded-full border"
                       style={{
@@ -303,6 +329,41 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
                       aria-hidden="true"
                     />
                     <span className="truncate">{village.name}</span>
+                    {faithAspect && (
+                      <span
+                        className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-semibold text-[#6B5A49]"
+                        title={`Fé ancorada: ${LOST_GOD_STATUE_CATALOG[faithAspect].aspectLabel}`}
+                      >
+                        <Sparkles
+                          className={`h-2.5 w-2.5 ${
+                            faithAspect === 'flame'
+                              ? 'text-[#B84C28]'
+                              : faithAspect === 'nature'
+                                ? 'text-[#3B7A4B]'
+                                : faithAspect === 'shadow'
+                                  ? 'text-[#5A4B88]'
+                                  : 'text-[#A57A25]'
+                          }`}
+                          aria-hidden="true"
+                        />
+                        {LOST_GOD_STATUE_CATALOG[faithAspect].aspectLabel}
+                      </span>
+                    )}
+                    {(faithTension > 0 || hasRecentDispute) && (
+                      <span
+                        className={`shrink-0 rounded border px-1 py-0.5 text-[9.5px] font-semibold leading-none ${
+                          faithTension > 0
+                            ? 'border-[#D9A79C] bg-[#F8E7E3] text-[#8E3526]'
+                            : 'border-[#B8D4C2] bg-[#E8F3EC] text-[#2D6248]'
+                        }`}
+                      >
+                        {faithTension > 0
+                          ? `Tensão ${faithTension}/${MAX_COUNCIL_FAITH_TENSION}`
+                          : lastDispute?.outcome === 'yielded'
+                            ? 'Cedeu'
+                            : 'Ajuste de fé'}
+                      </span>
+                    )}
                   </div>
                   <div className="text-[10.5px] text-[#7A6856]">
                     {raceProfile.label} · {pop} hab. · Foco: {focusLabel}

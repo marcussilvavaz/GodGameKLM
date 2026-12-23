@@ -1311,7 +1311,8 @@ export type StructureKind =
   | 'goblin_banner'
   | 'goblin_totem'
   | 'goblin_cage'
-  | 'bandit_tent';
+  | 'bandit_tent'
+  | 'faith_shrine';
 export type HouseLevel = 1 | 2 | 3;
 
 export interface MemorialEntry {
@@ -1387,6 +1388,8 @@ export interface Structure {
   clanId?: string;
   /** Fase 5A (Manor Lords): quintal produtivo doméstico em casas Lv.2 / Lv.3 */
   backyardKind?: BackyardKind;
+  /** Fase 8A / Cut 1: aspecto sagrado exibido no Santuário da Fé (`faith_shrine`) */
+  shrineAspect?: LostGodAspect;
 }
 
 export interface LootPouch {
@@ -1413,6 +1416,17 @@ export interface LootPouch {
 export type CouncilRole = 'chief' | 'marshal' | 'treasurer';
 export type CouncilRulingFocus = 'expansion' | 'defense' | 'trade' | 'balanced';
 
+export interface CouncilFaithDispute {
+  day: number;
+  aspect: LostGodAspect;
+  prophetName: string;
+  requestedFocus: CouncilRulingFocus;
+  councilFocusBefore: CouncilRulingFocus;
+  councilFocusAfter: CouncilRulingFocus;
+  outcome: 'yielded' | 'resisted';
+  reason: string;
+}
+
 export interface VillageCouncilState {
   chiefAgentId: string | null;
   marshalAgentId: string | null;
@@ -1420,6 +1434,12 @@ export interface VillageCouncilState {
   chiefClanId: string | null;
   nextElectionYear: number;
   rulingFocus: CouncilRulingFocus;
+  /** v0.38.0: Tensão acumulada entre Profeta e Conselho (0..3) */
+  faithTension?: number;
+  /** v0.38.0: Último dia em que houve choque doutrinário nesta vila */
+  lastFaithClashDay?: number;
+  /** v0.38.0: Detalhe compacto do último choque Profeta × Conselho */
+  lastFaithDispute?: CouncilFaithDispute;
 }
 
 export interface Village {
@@ -1447,6 +1467,8 @@ export interface Village {
   lastSalvationImmigrationDay?: number;
   /** v0.36.10b: Vertentes do Deus Perdido já descobertas por esta vila */
   discoveredStatues?: LostGodAspect[];
+  /** v0.38.0: Fé primária ancorada da vila (1ª estátua descoberta ou Profeta vivo) */
+  primaryFaith?: LostGodAspect;
   /** v0.36.11: Diário do Reino (teto 16 marcos, preservando [0] de fundação, <= 120 chars/linha) */
   history?: string[];
 }

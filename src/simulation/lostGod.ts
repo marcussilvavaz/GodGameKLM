@@ -3,6 +3,7 @@ import {
   type AgentProphetState,
   type LostGodAspect,
   type LostGodStatue,
+  type Structure,
   type Village,
   type WorldEventTarget,
   type WorldEventType,
@@ -19,6 +20,11 @@ import { base64ToUint8Array, isWorldPointExplored } from './fogOfWar';
 import { addDiaryEntry, addAcquiredTrait } from './traits';
 import { pushVillageHistory } from './villages';
 import { addClanHistoryMilestone, getClanById } from './clans';
+import {
+  clearNaturalObstaclesInFootprint,
+  evaluateNaturalObstacles,
+  overlapsBuiltObjects,
+} from './placement';
 
 export const LOST_GOD_ASPECTS: readonly LostGodAspect[] = [
   'light',
@@ -135,6 +141,40 @@ export function hasVillageDiscoveredLostGod(
   return statues.some((s) => s.discoveredByVillageIds.includes(village.id));
 }
 
+export function anchorVillagePrimaryFaith(
+  village: Village | null | undefined,
+  aspect: LostGodAspect | null | undefined
+): void {
+  if (!village || !aspect) return;
+  if (!village.primaryFaith) {
+    village.primaryFaith = aspect;
+  }
+}
+
+export function getVillageAnchoredFaith(
+  world: Pick<WorldState, 'agents' | 'lostGodStatues'>,
+  village: Pick<Village, 'id' | 'primaryFaith' | 'discoveredStatues'> | null | undefined
+): LostGodAspect | null {
+  if (!village) return null;
+  if (village.primaryFaith) return village.primaryFaith;
+  for (let i = 0; i < world.agents.length; i++) {
+    const a = world.agents[i];
+    if (a.alive && a.species === 'human' && a.villageId === village.id && isSacredProphet(a)) {
+      return a.prophet!.aspect;
+    }
+  }
+  if (Array.isArray(village.discoveredStatues) && village.discoveredStatues.length > 0) {
+    return village.discoveredStatues[0];
+  }
+  const statues = world.lostGodStatues ?? [];
+  for (let i = 0; i < statues.length; i++) {
+    if (statues[i].discoveredByVillageIds.includes(village.id)) {
+      return statues[i].aspect;
+    }
+  }
+  return null;
+}
+
 export function syncVillageDiscoveredStatues(world: WorldState): void {
   const statues = world.lostGodStatues ?? [];
   for (let i = 0; i < world.villages.length; i++) {
@@ -147,6 +187,16 @@ export function syncVillageDiscoveredStatues(world: WorldState): void {
       }
     }
     v.discoveredStatues = aspects.length > 0 ? aspects : undefined;
+    if (!v.primaryFaith) {
+      const prophet = world.agents.find(
+        (a) => a.alive && a.species === 'human' && a.villageId === v.id && isSacredProphet(a)
+      );
+      if (prophet?.prophet?.aspect) {
+        v.primaryFaith = prophet.prophet.aspect;
+      } else if (aspects.length > 0) {
+        v.primaryFaith = aspects[0];
+      }
+    }
   }
 }
 
@@ -403,6 +453,23 @@ export function consecrateProphet(
 
   addAcquiredTrait(agent, 'Iluminado');
 
+  // v0.38.0: Ancora a fé primária da vila e garante separação de poderes (vaga assento do Conselho)
+  anchorVillagePrimaryFaith(village, statue.aspect);
+  if (village?.council) {
+    if (village.council.chiefAgentId === agent.id) {
+      village.council.chiefAgentId = null;
+    }
+    if (village.council.marshalAgentId === agent.id) {
+      village.council.marshalAgentId = null;
+    }
+    if (village.council.treasurerAgentId === agent.id) {
+      village.council.treasurerAgentId = null;
+    }
+  }
+  if (agent.councilRole) {
+    agent.councilRole = null;
+  }
+
   if (village && statue.silentUntilDayByVillage?.[village.id] !== undefined) {
     delete statue.silentUntilDayByVillage[village.id];
     if (Object.keys(statue.silentUntilDayByVillage).length === 0) {
@@ -578,15 +645,26 @@ export function processLostGodSuccessionDaily(
     if (!hasVillageDiscoveredLostGod(village, world)) continue;
     if (getVillageLivingProphet(world, village.id)) continue;
 
-    // Procura primeira estátua descoberta pela vila cuja janela de silêncio já terminou
+    // Prioriza a estátua da fé ancorada da vila (`primaryFaith`) para evitar troca silenciosa pela ordem do catálogo
     let chosenStatue: LostGodStatue | null = null;
-    for (let j = 0; j < statues.length; j++) {
-      const s = statues[j];
-      if (!s.discoveredByVillageIds.includes(village.id)) continue;
-      const silentUntil = s.silentUntilDayByVillage?.[village.id] ?? 0;
-      if (world.time.totalDays >= silentUntil) {
-        chosenStatue = s;
-        break;
+    if (village.primaryFaith) {
+      const anchored = statues.find(
+        (s) =>
+          s.aspect === village.primaryFaith &&
+          s.discoveredByVillageIds.includes(village.id) &&
+          world.time.totalDays >= (s.silentUntilDayByVillage?.[village.id] ?? 0)
+      );
+      if (anchored) chosenStatue = anchored;
+    }
+    if (!chosenStatue) {
+      for (let j = 0; j < statues.length; j++) {
+        const s = statues[j];
+        if (!s.discoveredByVillageIds.includes(village.id)) continue;
+        const silentUntil = s.silentUntilDayByVillage?.[village.id] ?? 0;
+        if (world.time.totalDays >= silentUntil) {
+          chosenStatue = s;
+          break;
+        }
       }
     }
     if (!chosenStatue) continue;
@@ -653,6 +731,7 @@ export function updateLostGodDiscovery(
       const isNewForVillage = !statue.discoveredByVillageIds.includes(village.id);
       if (isNewForVillage) {
         statue.discoveredByVillageIds.push(village.id);
+        anchorVillagePrimaryFaith(village, statue.aspect);
         dirtyVillages = true;
         if (!statue.firstDiscovererName) {
           statue.firstDiscovererName = ag.name;
@@ -716,6 +795,7 @@ export function updateLostGodDiscovery(
         !statue.discoveredByVillageIds.includes(fallbackVillage.id)
       ) {
         statue.discoveredByVillageIds.push(fallbackVillage.id);
+        anchorVillagePrimaryFaith(fallbackVillage, statue.aspect);
         dirtyVillages = true;
         if (!statue.firstDiscovererName && explorer) {
           statue.firstDiscovererName = explorer.name;
@@ -851,4 +931,110 @@ export function findNearestSafeStatueForAgent(
     }
   }
   return best;
+}
+
+export const FAITH_SHRINE_WOOD_COST = 14;
+export const FAITH_SHRINE_MIN_POPULATION = 7;
+export const FAITH_SHRINE_MIN_HOUSES = 2;
+
+export function getVillageFaithShrine(
+  world: WorldState,
+  villageId: string,
+  requireComplete = false
+): Structure | undefined {
+  return world.structures.find(
+    (s) =>
+      s.villageId === villageId &&
+      s.kind === 'faith_shrine' &&
+      (!requireComplete || s.complete)
+  );
+}
+
+/**
+ * Encontra um lote seco e livre próximo ao centro da vila para o Santuário da Fé (`faith_shrine`).
+ */
+export function findFaithShrineSite(
+  world: WorldState,
+  village: Village,
+  rng: () => number
+): { x: number; y: number; needsClear: boolean } | null {
+  const rings = [175, 222, 270, 320];
+  const slots = 16;
+  const startAngle = rng() * Math.PI * 2;
+  let best: { x: number; y: number; costScore: number; dist: number } | null = null;
+
+  for (const radius of rings) {
+    for (let i = 0; i < slots; i++) {
+      const angle = startAngle + (i / slots) * Math.PI * 2;
+      const x = Math.round(village.centerX + Math.cos(angle) * radius);
+      const y = Math.round(village.centerY + Math.sin(angle) * radius * 0.78);
+      if (x < 140 || x > world.map.width - 140) continue;
+      if (y < MOUNTAIN_BAND_Y + 95 || y > world.map.height - 140) continue;
+      if (isPointInWater(x, y, world.map, 48)) continue;
+      if (
+        isBridgeActive(world.map.bridge) &&
+        Math.hypot(x - world.map.bridge.x, y - world.map.bridge.y) < 120
+      ) {
+        continue;
+      }
+      if (overlapsBuiltObjects(x, y, 'faith_shrine', world.structures, world.farmPlots)) {
+        continue;
+      }
+      const obs = evaluateNaturalObstacles(
+        x,
+        y,
+        'faith_shrine',
+        world.resources,
+        world.map.decor
+      );
+      const dist = Math.hypot(x - village.centerX, y - village.centerY);
+      if (
+        !best ||
+        obs.costScore < best.costScore ||
+        (obs.costScore === best.costScore && dist < best.dist)
+      ) {
+        best = { x, y, costScore: obs.costScore, dist };
+      }
+    }
+    if (best && best.costScore === 0) break;
+  }
+
+  if (!best) return null;
+  return { x: best.x, y: best.y, needsClear: best.costScore > 0 };
+}
+
+export function startFaithShrineConstruction(
+  world: WorldState,
+  village: Village,
+  rng: () => number
+): Structure | null {
+  if (getVillageFaithShrine(world, village.id, false)) return null;
+  if (village.wood < FAITH_SHRINE_WOOD_COST) return null;
+  const site = findFaithShrineSite(world, village, rng);
+  if (!site) return null;
+
+  village.wood -= FAITH_SHRINE_WOOD_COST;
+  clearNaturalObstaclesInFootprint(world, site.x, site.y, 'faith_shrine', village);
+  const shrineAspect = getVillageAnchoredFaith(world, village) ?? undefined;
+  const shrineMeta = shrineAspect ? LOST_GOD_STATUE_CATALOG[shrineAspect] : null;
+  const shrine: Structure = {
+    id: `str_${world.nextId++}`,
+    kind: 'faith_shrine',
+    name: shrineMeta ? `Santuário da ${shrineMeta.aspectLabel}` : 'Santuário da Fé',
+    villageId: village.id,
+    x: site.x,
+    y: site.y,
+    buildProgress: 0,
+    complete: false,
+    level: 1,
+    targetLevel: 1,
+    upgrading: false,
+    capacity: 0,
+    roofColor: shrineMeta?.accentHex ?? '#8E7B64',
+    woodTone: '#8C6A4A',
+    variant: 0,
+    ...(shrineAspect ? { shrineAspect } : {}),
+  };
+  world.structures.push(shrine);
+  return shrine;
 }

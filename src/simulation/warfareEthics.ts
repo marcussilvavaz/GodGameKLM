@@ -117,20 +117,29 @@ function pickWeightedReaction(
 
 /**
  * Resolve a vertente de fé dominante de uma vila:
- * 1) Profeta sagrado vivo da vila;
- * 2) Primeira estátua descoberta pela vila;
- * 3) null.
+ * 1) Fé primária ancorada (`village.primaryFaith`);
+ * 2) Profeta sagrado vivo da vila;
+ * 3) Primeira estátua em `village.discoveredStatues`;
+ * 4) Primeira estátua descoberta em `world.lostGodStatues`;
+ * 5) null.
  */
 export function getVillageFaithAspect(
   world: WorldState,
   villageId: string | undefined | null
 ): LostGodAspect | null {
   if (!villageId) return null;
+  const village = world.villages.find((v) => v.id === villageId);
+  if (village?.primaryFaith) {
+    return village.primaryFaith;
+  }
   for (let i = 0; i < world.agents.length; i++) {
     const a = world.agents[i];
     if (a.alive && a.species === 'human' && a.villageId === villageId && isSacredProphet(a)) {
       return a.prophet!.aspect;
     }
+  }
+  if (village?.discoveredStatues && village.discoveredStatues.length > 0) {
+    return village.discoveredStatues[0];
   }
   const statues = world.lostGodStatues ?? [];
   for (let i = 0; i < statues.length; i++) {
