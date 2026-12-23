@@ -14,6 +14,7 @@ export const RESOURCE_STACK_SIZE = 4;
 export const MATERIAL_STACK_SIZE = 8;
 export const RATION_PACK_CHARGES = 4;
 export const MAX_TRAVEL_RATIONS = 8;
+export const MAX_AGENT_POTIONS = 2;
 export const DUNGEON_LOOT_STACK_SIZE = 2;
 
 export const ALL_BIOME_MATERIAL_IDS: readonly BiomeMaterialId[] = [
@@ -54,6 +55,7 @@ export function createDefaultBag(): AgentBag {
     spareRelic: null,
     materials: {},
     spareCraftedItem: null,
+    potions: 0,
   };
 }
 
@@ -160,6 +162,10 @@ export function ensureAgentBag(agent: Agent): AgentBag {
   if (agent.bag.spareCraftedItem === undefined) {
     agent.bag.spareCraftedItem = null;
   }
+  agent.bag.potions =
+    typeof agent.bag.potions === 'number' && Number.isFinite(agent.bag.potions)
+      ? Math.max(0, Math.min(MAX_AGENT_POTIONS, Math.floor(agent.bag.potions)))
+      : 0;
   return agent.bag;
 }
 
@@ -406,6 +412,16 @@ export function getAgentBagDisplayItems(agent: Agent): BagDisplayItem[] {
       label: 'Ração',
       quantityText: `×${bag.travelRations}`,
       slots: Math.ceil(bag.travelRations / RATION_PACK_CHARGES),
+    });
+  }
+
+  if ((bag.potions ?? 0) > 0) {
+    items.push({
+      key: 'potions',
+      kind: 'rations',
+      label: 'Poção de Cura',
+      quantityText: `×${bag.potions}`,
+      slots: 0,
     });
   }
 

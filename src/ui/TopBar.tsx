@@ -2,6 +2,7 @@ import {
   ChevronDown,
   ChevronUp,
   Compass,
+  Crown,
   FolderOpen,
   Moon,
   Pause,
@@ -47,6 +48,8 @@ export interface TopBarProps {
   onRecenter: () => void;
   pendingPrayerCount?: number;
   onOpenPrayerModal?: () => void;
+  showGeopoliticsButton?: boolean;
+  onOpenGeopolitics?: () => void;
 }
 
 const SPEED_OPTIONS: Array<{ value: SimulationSpeed; label: string; aria: string }> = [
@@ -107,6 +110,8 @@ export function TopBar({
   onRecenter,
   pendingPrayerCount = 0,
   onOpenPrayerModal,
+  showGeopoliticsButton = false,
+  onOpenGeopolitics,
 }: TopBarProps) {
   const [isMobileExpanded, setIsMobileExpanded] = useState(false);
   const [copiedSeed, setCopiedSeed] = useState(false);
@@ -172,11 +177,11 @@ export function TopBar({
               data-testid="mobile-prayer-alert-btn"
               aria-label={`Ouvir ${pendingPrayerCount} ${pendingPrayerCount === 1 ? 'oração pendente' : 'orações pendentes'}`}
               title="Ouvir oração dos aldeões"
-              className="relative flex h-11 min-w-[44px] -my-3 items-center justify-center gap-1 rounded-full px-1.5 text-[#9A4B16] hover:bg-[#EFE6D4]/70 cursor-pointer"
+              className="relative flex h-11 w-[44px] -my-3 items-center justify-center rounded-full px-0.5 text-[#9A4B16] hover:bg-[#EFE6D4]/70 cursor-pointer shrink-0"
             >
-              <span className="relative flex h-7 items-center gap-1 rounded-full border border-[#D4A64A] bg-[#FCECC8] px-2 shadow-xs">
-                <Sparkles className="h-3.5 w-3.5 text-[#B45309] motion-safe:animate-pulse" aria-hidden="true" />
-                <span className="text-[10px] font-bold tabular-nums text-[#7C3A0B]">
+              <span className="prayer-btn-pulse relative flex h-7 w-full items-center justify-center gap-1 rounded-full border border-[#D4A64A] bg-[#FCECC8] px-1.5 shadow-xs">
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#B45309]" aria-hidden="true" />
+                <span className="min-w-[1ch] text-center text-[10px] font-bold tabular-nums text-[#7C3A0B]">
                   {pendingPrayerCount}
                 </span>
               </span>
@@ -252,7 +257,7 @@ export function TopBar({
                   onSelectVillage?.(e.target.value);
                   setIsMobileExpanded(false);
                 }}
-                className="min-w-0 flex-1 rounded-md border border-[#C9B390] bg-[#FAF5E8] px-2 py-1 text-xs font-semibold text-[#2D241E] focus:outline-2 focus:outline-[#C25934]"
+                className="min-h-[44px] min-w-0 flex-1 rounded-md border border-[#C9B390] bg-[#FAF5E8] px-2 py-1 text-xs font-semibold text-[#2D241E] focus:outline-2 focus:outline-[#C25934]"
               >
                 {villages.map((v) => (
                   <option key={v.id} value={v.id}>
@@ -261,6 +266,21 @@ export function TopBar({
                 ))}
               </select>
             </div>
+          )}
+
+          {showGeopoliticsButton && onOpenGeopolitics && (
+            <button
+              type="button"
+              data-testid="mobile-geopolitics-btn"
+              onClick={() => {
+                setIsMobileExpanded(false);
+                onOpenGeopolitics();
+              }}
+              className="flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-[#C9B390] bg-[#F2E9D6] px-3 py-1.5 text-xs font-semibold text-[#3C2F26] hover:bg-[#E7DBC0] cursor-pointer"
+            >
+              <Crown className="h-3.5 w-3.5 text-[#A27228]" aria-hidden="true" />
+              <span>Clãs &amp; Reinos</span>
+            </button>
           )}
 
           <div className="flex items-center justify-between pt-1">
@@ -281,7 +301,7 @@ export function TopBar({
                     }}
                     aria-label={opt.aria}
                     aria-pressed={active}
-                    className={`flex h-11 min-w-[40px] items-center justify-center gap-1 rounded-md px-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`flex h-11 min-w-[44px] items-center justify-center gap-1 rounded-md px-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                       active
                         ? 'bg-[#C25934] text-[#FFFDF8] shadow-xs'
                         : 'text-[#5C4B3C] hover:bg-[#E4D9C1]'
@@ -502,7 +522,7 @@ export function TopBar({
                 }}
                 aria-label={opt.aria}
                 aria-pressed={active}
-                className={`flex h-7 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934] sm:px-2 ${
+                className={`flex h-11 lg:h-7 min-w-[44px] lg:min-w-0 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934] sm:px-2 ${
                   active
                     ? 'bg-[#C25934] text-[#FFFDF8] shadow-xs'
                     : 'text-[#5C4B3C] hover:bg-[#E4D9C1] hover:text-[#2D241E]'
@@ -519,24 +539,58 @@ export function TopBar({
           })}
         </div>
 
-        {pendingPrayerCount > 0 && onOpenPrayerModal && (
+        {onOpenPrayerModal && (
+          <button
+            type="button"
+            disabled={pendingPrayerCount <= 0}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              if (pendingPrayerCount > 0) onOpenPrayerModal();
+            }}
+            data-testid="desktop-prayer-alert-btn"
+            aria-label={
+              pendingPrayerCount > 0
+                ? `Ouvir ${pendingPrayerCount} ${pendingPrayerCount === 1 ? 'oração pendente' : 'orações pendentes'}`
+                : 'Nenhuma oração pendente'
+            }
+            title={
+              pendingPrayerCount > 0
+                ? 'Há aldeões erguendo preces ao céu'
+                : 'Nenhuma prece pendente no momento'
+            }
+            className={`relative flex h-11 w-[48px] items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#C25934] lg:h-8 lg:w-[92px] ${
+              pendingPrayerCount > 0
+                ? 'prayer-btn-pulse border-[#D4A64A] bg-[#FBF0D4] text-[#7C3A0B] hover:bg-[#F6E2B3] cursor-pointer'
+                : 'border-[#D8C9AE]/75 bg-[#EFE7D4]/55 text-[#8A7967] opacity-60 cursor-default'
+            }`}
+          >
+            <Sparkles
+              className={`h-3.5 w-3.5 shrink-0 ${
+                pendingPrayerCount > 0 ? 'text-[#B45309]' : 'text-[#8A7967]'
+              }`}
+              aria-hidden="true"
+            />
+            <span className="hidden lg:inline">Prece</span>
+            <span className="inline-block min-w-[1.2ch] text-center tabular-nums font-bold">
+              {pendingPrayerCount}
+            </span>
+          </button>
+        )}
+
+        {showGeopoliticsButton && onOpenGeopolitics && (
           <button
             type="button"
             onClick={(e) => {
               e.currentTarget.blur();
-              onOpenPrayerModal();
+              onOpenGeopolitics();
             }}
-            data-testid="desktop-prayer-alert-btn"
-            aria-label={`Ouvir ${pendingPrayerCount} ${pendingPrayerCount === 1 ? 'oração pendente' : 'orações pendentes'}`}
-            title="Há aldeões erguendo preces ao céu"
-            className="relative flex h-8 items-center gap-1.5 rounded-lg border border-[#D4A64A] bg-[#FBF0D4] px-2.5 text-xs font-semibold text-[#7C3A0B] transition-colors hover:bg-[#F6E2B3] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934]"
+            data-testid="desktop-geopolitics-btn"
+            aria-label="Abrir painel de Clãs e Reinos"
+            title="Clãs, relações entre casas e geopolítica"
+            className="hidden md:flex h-8 items-center gap-1.5 rounded-lg border border-[#C9B390] bg-[#F4ECDC] px-2.5 text-xs font-semibold text-[#3C2F26] transition-colors hover:bg-[#EAE0C8] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934]"
           >
-            <Sparkles
-              className="h-3.5 w-3.5 text-[#B45309] motion-safe:animate-pulse"
-              aria-hidden="true"
-            />
-            <span className="hidden lg:inline">Prece</span>
-            <span className="tabular-nums font-bold">{pendingPrayerCount}</span>
+            <Crown className="h-3.5 w-3.5 text-[#A27228]" aria-hidden="true" />
+            <span>Reinos</span>
           </button>
         )}
 
@@ -550,7 +604,7 @@ export function TopBar({
           aria-pressed={!muted}
           title={muted ? 'Ativar som' : 'Silenciar som'}
           data-testid="toggle-sound"
-          className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934] ${
+          className={`flex h-11 w-11 lg:h-8 lg:w-8 items-center justify-center rounded-lg border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934] ${
             muted
               ? 'border-[#D8C9AE] bg-[#EAE1CE] text-[#8A7967] hover:text-[#2D241E]'
               : 'border-[#D8C9AE] bg-[#F4ECDC] text-[#5C4B3C] hover:bg-[#EAE0C8] hover:text-[#2D241E]'
@@ -571,7 +625,7 @@ export function TopBar({
           }}
           aria-label="Centralizar no bando"
           title="Centralizar câmera no bando"
-          className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#D8C9AE] bg-[#F4ECDC] text-[#5C4B3C] transition-colors hover:bg-[#EAE0C8] hover:text-[#2D241E] cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934]"
+          className="flex h-11 w-11 lg:h-8 lg:w-8 items-center justify-center rounded-lg border border-[#D8C9AE] bg-[#F4ECDC] text-[#5C4B3C] transition-colors hover:bg-[#EAE0C8] hover:text-[#2D241E] cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934]"
         >
           <Compass className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -585,7 +639,7 @@ export function TopBar({
           aria-label="Abrir menu Mundo e Arquivo"
           title="Mundo, Salvar e Exportar"
           data-testid="open-world-menu"
-          className="relative flex h-8 items-center gap-1.5 rounded-lg border border-[#B5502D] bg-[#C25934] px-2.5 text-xs font-semibold text-[#FFFDF8] transition-colors hover:bg-[#AA4B2A] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C25934] sm:px-3"
+          className="relative flex h-11 lg:h-8 items-center gap-1.5 rounded-lg border border-[#B5502D] bg-[#C25934] px-2.5 text-xs font-semibold text-[#FFFDF8] transition-colors hover:bg-[#AA4B2A] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C25934] sm:px-3"
         >
           <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Mundo</span>

@@ -23,6 +23,7 @@ import {
   revealFogAroundPosition,
   uint8ArrayToBase64,
 } from './fogOfWar';
+import { hasVillageDiscoveredLostGod, isSacredProphet } from './lostGod';
 
 export const MAX_PENDING_PRAYERS = 2;
 export const PRAYER_TTL_DAYS = 2;
@@ -385,14 +386,17 @@ export function maybeGeneratePrayerDaily(
     if (!isEligiblePrayerAgent(ag, world)) continue;
     const village = villageById.get(ag.villageId);
     if (!village) continue;
+    if (!options?.force && !hasVillageDiscoveredLostGod(village, world)) continue;
     const race: CivilizedRace = ag.race ?? village.race ?? 'human';
     const ctx = detectPrayerContext(ag, village, world);
     const devotionBonus = ag.acquiredTraits.includes('Devoto') ? 6 : 0;
+    const prophetBonus = isSacredProphet(ag) ? 5 : 0;
     const skepticPenalty = ag.acquiredTraits.includes('Cético') ? -10 : 0;
     const priorityScore =
       ctx.score +
       CONTEXT_BASE_PRIORITY[ctx.kind] +
       devotionBonus +
+      prophetBonus +
       skepticPenalty +
       rng() * 5;
 

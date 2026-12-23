@@ -238,6 +238,10 @@ test('v0.35.8 (2): clear_dungeon fura fila de macro/auto, ignora monstro errante
   assert.equal(party.questId, 'q_dungeon', 'clear_dungeon deve ter prioridade sobre macro/auto');
   assert.equal(party.maxDays, 3, 'mapa 5x5 deve conceder +1 dia de folga (2 -> 3)');
 
+  // v0.37.1: grupos iniciam em reunião universal ('forming') antes da marcha/execução
+  assert.equal(party.state, 'forming', 'deve iniciar reunindo na Guilda');
+  party.state = 'executing';
+
   // Coloca os membros na entrada do portal e confirma entrada mesmo com monstro errante sem dungeonId
   for (const id of party.memberIds) {
     const m = world.agents.find((a) => a.id === id)!;

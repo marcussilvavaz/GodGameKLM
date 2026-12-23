@@ -82,7 +82,7 @@ export function updateOrganicDiscoveries(
       world.eraLabel = getEraLabel(disc);
 
       const hasCampfire = world.structures.some(
-        (s) => s.villageId === village.id && s.kind === 'campfire'
+        (s) => s.kind === 'campfire' && s.villageId === village.id
       );
       if (!hasCampfire) {
         const campfire: Structure = {
@@ -155,7 +155,8 @@ export function updateOrganicDiscoveries(
     const activeWorkers = alive.filter(
       (a) => a.action === 'chopping' || a.action === 'foraging' || a.action === 'wandering'
     ).length;
-    const rate = (1.6 + activeWorkers * 0.65 + (village.wood >= 8 ? 1.0 : 0)) * curiousBonus;
+    const maxVillageWood = world.villages.reduce((max, v) => Math.max(max, v.wood), 0);
+    const rate = (1.6 + activeWorkers * 0.65 + (maxVillageWood >= 8 ? 1.0 : 0)) * curiousBonus;
     disc.toolsProgress = Math.min(100, disc.toolsProgress + rate * simDt);
 
     if (disc.toolsProgress >= 100) {
@@ -208,7 +209,8 @@ export function updateOrganicDiscoveries(
 
   // 3. Descoberta dos Primeiros Abrigos / Casas (habilita Construtor)
   if (!disc.shelter) {
-    const woodReadiness = village.wood >= 10 ? 1.8 : 0.6;
+    const maxVillageWood = world.villages.reduce((max, v) => Math.max(max, v.wood), 0);
+    const woodReadiness = maxVillageWood >= 10 ? 1.8 : 0.6;
     const rate = (1.4 + woodReadiness + (isEveningOrNight ? 1.6 : 0)) * curiousBonus;
     disc.shelterProgress = Math.min(100, disc.shelterProgress + rate * simDt);
 

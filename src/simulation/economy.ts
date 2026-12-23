@@ -34,6 +34,8 @@ import {
 import { addDiaryEntry } from './traits';
 import { addMoodMemory } from './mood';
 import { notifyProtagonistEvent } from './protagonists';
+import { isSacredProphet } from './lostGod';
+import { pushVillageHistory } from './villages';
 import {
   addVillageMaterial,
   ALL_BIOME_MATERIAL_IDS,
@@ -1267,6 +1269,7 @@ export function tryAutonomousGearUpgrade(
 
   const nextArmorCategory = nextArmor === 'wood' ? 'light' : nextArmor === 'stone' ? 'light' : 'heavy';
   if (
+    !isSacredProphet(agent) &&
     nextArmor &&
     nextArmor !== 'iron' &&
     nextArmorKey &&
@@ -1393,6 +1396,7 @@ export function tryAutonomousGearUpgrade(
 
   // 6. Armadura de ferro (pesada — exige proficiência de armadura pesada)
   if (
+    !isSacredProphet(agent) &&
     eq.armorTier === 'stone' &&
     inv.ironArmor > 0 &&
     agent.coins >= ARMOR_COST_BY_TIER.iron + rationReserve &&
@@ -1606,7 +1610,9 @@ export function craftItemAtForge(
       a.lifeStage !== 'youth'
   );
   const needsWeapon = villagers.filter((a) => !a.equipment || a.equipment.weaponTier === 'wood').length;
-  const needsArmor = villagers.filter((a) => !a.equipment || a.equipment.armorTier === 'none').length;
+  const needsArmor = villagers.filter(
+    (a) => !isSacredProphet(a) && (!a.equipment || a.equipment.armorTier === 'none')
+  ).length;
   const needsShield = villagers.filter(
     (a) =>
       !a.equipment?.hasShield &&
@@ -1614,6 +1620,7 @@ export function craftItemAtForge(
   ).length;
   const needsLightArmor = villagers.filter(
     (a) =>
+      !isSacredProphet(a) &&
       (a.guildClass === 'Ladrão' || a.guildClass === 'Arqueiro') &&
       (!a.equipment || a.equipment.armorTier === 'none')
   ).length;
@@ -1742,6 +1749,11 @@ export function craftItemAtForge(
   if (rarity !== 'Comum') {
     const msg = `${blacksmith.name} forjou ${item.name} [${rarity}] na ${forge.name}!`;
     addDiaryEntry(blacksmith, world.time, msg, 'milestone');
+    const forgeVillage = world.villages.find((v) => v.id === forge.villageId) ?? world.villages[0];
+    pushVillageHistory(
+      forgeVillage,
+      `Ano ${world.time.year}: ${blacksmith.name} forjou ${item.name} [${rarity}].`
+    );
     emitEvent?.('construction', msg, {
       agentId: blacksmith.id,
       structureId: forge.id,
@@ -1814,15 +1826,17 @@ export function tryRepairEquipmentAtForge(
       clearHeirloomBreakFlag(agent, 'weapon');
     }
   );
-  trySlot(
-    eq.armorDurability,
-    eq.armorMaxDurability,
-    estimateSlotBaseValue(eq.armorName, eq.armorTier, 'armor'),
-    () => {
-      eq.armorDurability = eq.armorMaxDurability;
-      clearHeirloomBreakFlag(agent, 'armor');
-    }
-  );
+  if (!isSacredProphet(agent)) {
+    trySlot(
+      eq.armorDurability,
+      eq.armorMaxDurability,
+      estimateSlotBaseValue(eq.armorName, eq.armorTier, 'armor'),
+      () => {
+        eq.armorDurability = eq.armorMaxDurability;
+        clearHeirloomBreakFlag(agent, 'armor');
+      }
+    );
+  }
   trySlot(
     eq.shieldDurability,
     eq.shieldMaxDurability,

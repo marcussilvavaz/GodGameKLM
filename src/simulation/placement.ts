@@ -597,7 +597,9 @@ export function resolveSolidObstacleSlide(
   targetY: number,
   step: number,
   entityRadius: number,
-  world: Pick<WorldState, 'structures' | 'resources' | 'map'>,
+  world: Pick<WorldState, 'structures' | 'resources' | 'map'> & {
+    lostGodStatues?: WorldState['lostGodStatues'];
+  },
   exemptStructureId?: string | null
 ): { x: number; y: number; slid: boolean } {
   let outX = nextX;
@@ -687,6 +689,19 @@ export function resolveSolidObstacleSlide(
       continue;
     }
     testObstacle(d.x, d.y, solidR, solidR + 22);
+  }
+
+  const statues = world.lostGodStatues ?? [];
+  for (let i = 0; i < statues.length; i++) {
+    const st = statues[i];
+    const solidR = 20;
+    if (
+      Math.abs(outX - st.x) > solidR + entityRadius + 44 ||
+      Math.abs(outY - st.y) > solidR + entityRadius + 44
+    ) {
+      continue;
+    }
+    testObstacle(st.x, st.y, solidR, 44);
   }
 
   return { x: outX, y: outY, slid };

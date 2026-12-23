@@ -1,0 +1,854 @@
+import {
+  type Agent,
+  type AgentProphetState,
+  type LostGodAspect,
+  type LostGodStatue,
+  type Village,
+  type WorldEventTarget,
+  type WorldEventType,
+  type WorldState,
+} from '../types/world';
+import {
+  MOUNTAIN_BAND_Y,
+  arePointsSameSideOfRiver,
+  createRng,
+  isBridgeActive,
+  isPointInWater,
+} from './mapGenerator';
+import { base64ToUint8Array, isWorldPointExplored } from './fogOfWar';
+import { addDiaryEntry, addAcquiredTrait } from './traits';
+import { pushVillageHistory } from './villages';
+import { addClanHistoryMilestone, getClanById } from './clans';
+
+export const LOST_GOD_ASPECTS: readonly LostGodAspect[] = [
+  'light',
+  'flame',
+  'nature',
+  'shadow',
+];
+
+export interface LostGodAspectMeta {
+  aspect: LostGodAspect;
+  statueName: string;
+  aspectLabel: string;
+  robeName: string;
+  loreSummary: string;
+  blessingSummary: string;
+  accentHex: string;
+  secondaryStat: 'ast' | 'vig' | 'agi';
+  secondaryStatLabel: string;
+}
+
+export const LOST_GOD_STATUE_CATALOG: Record<LostGodAspect, LostGodAspectMeta> = {
+  light: {
+    aspect: 'light',
+    statueName: 'Estátua da Aurora Antiga',
+    aspectLabel: 'Luz',
+    robeName: 'Manto Sacerdotal da Luz',
+    loreSummary:
+      'Mármore claro esculpido com raios solares ao redor de uma bacia ritual que jamais acumula poeira.',
+    blessingSummary: '+1 COR, +1 AST, aura serena (+6 humor) e +3 CA no manto sagrado.',
+    accentHex: '#E6B84D',
+    secondaryStat: 'ast',
+    secondaryStatLabel: 'AST',
+  },
+  flame: {
+    aspect: 'flame',
+    statueName: 'Estátua da Chama Eterna',
+    aspectLabel: 'Chama',
+    robeName: 'Manto Sacerdotal da Chama',
+    loreSummary:
+      'Basalto escuro e bronze antigo guardando uma brasa silenciosa que aquece mesmo sob nevascas.',
+    blessingSummary: '+1 COR, +1 VIG, fervor em combate (+1 ataque/dano) e +3 CA no manto sagrado.',
+    accentHex: '#D96B27',
+    secondaryStat: 'vig',
+    secondaryStatLabel: 'VIG',
+  },
+  nature: {
+    aspect: 'nature',
+    statueName: 'Estátua da Raiz Primordial',
+    aspectLabel: 'Natureza',
+    robeName: 'Manto Sacerdotal da Natureza',
+    loreSummary:
+      'Pedra ancestral tomada por musgos, trepadeiras vivas e cogumelos brilhantes ao pé do pedestal.',
+    blessingSummary: '+1 COR, +1 AGI, vigor persistente (-15% gasto de energia) e +3 CA no manto sagrado.',
+    accentHex: '#4E8C54',
+    secondaryStat: 'agi',
+    secondaryStatLabel: 'AGI',
+  },
+  shadow: {
+    aspect: 'shadow',
+    statueName: 'Estátua do Véu Silencioso',
+    aspectLabel: 'Sombra',
+    robeName: 'Manto Sacerdotal da Sombra',
+    loreSummary:
+      'Ardósia escura segurando um tomo cerrado sob luas crescentes e velas jamais consumidas.',
+    blessingSummary: '+1 COR, +1 AST, passo evasivo (+1 CA de esquiva) e +3 CA no manto sagrado.',
+    accentHex: '#636DA6',
+    secondaryStat: 'ast',
+    secondaryStatLabel: 'AST',
+  },
+};
+
+export type LostGodEventEmitter = (
+  type: WorldEventType,
+  message: string,
+  target?: WorldEventTarget
+) => void;
+
+const STATUE_SUBRNG_SALT = 0x51a70e01;
+const STATUE_MIN_INTER_DIST = 340;
+const STATUE_FOG_SAFE_DIST = 520;
+const STATUE_DISCOVERY_PROXIMITY = 240;
+const STATUE_PILGRIMAGE_MAX_DIST = 1350;
+
+function hashStr32(text: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export function isSacredProphet(
+  agent: Partial<Pick<Agent, 'species' | 'lifeStage' | 'prophet'>> | null | undefined
+): boolean {
+  return Boolean(
+    agent && (agent.species ?? 'human') === 'human' && agent.lifeStage !== 'child' && agent.prophet
+  );
+}
+
+export function getSacredRobeInfo(aspect: LostGodAspect): LostGodAspectMeta {
+  return LOST_GOD_STATUE_CATALOG[aspect];
+}
+
+export function hasVillageDiscoveredLostGod(
+  village: Pick<Village, 'id' | 'discoveredStatues'> | null | undefined,
+  world?: Pick<WorldState, 'lostGodStatues'> | null
+): boolean {
+  if (!village) return false;
+  if (Array.isArray(village.discoveredStatues) && village.discoveredStatues.length > 0) {
+    return true;
+  }
+  const statues = world?.lostGodStatues ?? [];
+  return statues.some((s) => s.discoveredByVillageIds.includes(village.id));
+}
+
+export function syncVillageDiscoveredStatues(world: WorldState): void {
+  const statues = world.lostGodStatues ?? [];
+  for (let i = 0; i < world.villages.length; i++) {
+    const v = world.villages[i];
+    const aspects: LostGodAspect[] = [];
+    for (let j = 0; j < statues.length; j++) {
+      const s = statues[j];
+      if (s.discoveredByVillageIds.includes(v.id) && !aspects.includes(s.aspect)) {
+        aspects.push(s.aspect);
+      }
+    }
+    v.discoveredStatues = aspects.length > 0 ? aspects : undefined;
+  }
+}
+
+function isValidStatueCoordinate(
+  x: number,
+  y: number,
+  world: WorldState,
+  placed: LostGodStatue[],
+  minFogDist = STATUE_FOG_SAFE_DIST
+): boolean {
+  const marginX = 150;
+  const minY = MOUNTAIN_BAND_Y + 90;
+  const maxY = world.map.height - 140;
+  if (x < marginX || x > world.map.width - marginX || y < minY || y > maxY) {
+    return false;
+  }
+  if (isPointInWater(x, y, world.map, 48)) {
+    return false;
+  }
+  for (const v of world.villages) {
+    if (Math.hypot(x - v.centerX, y - v.centerY) < minFogDist) {
+      return false;
+    }
+  }
+  for (const p of placed) {
+    if (Math.hypot(x - p.x, y - p.y) < STATUE_MIN_INTER_DIST) {
+      return false;
+    }
+  }
+  for (const s of world.structures) {
+    if (Math.hypot(x - s.x, y - s.y) < 130) {
+      return false;
+    }
+  }
+  for (const d of world.dungeons ?? []) {
+    if (Math.hypot(x - d.x, y - d.y) < 180) {
+      return false;
+    }
+  }
+  for (const camp of world.goblinCamps ?? []) {
+    if (Math.hypot(x - camp.centerX, y - camp.centerY) < 180) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function pickAccessibleStatueSpotNearVillage(
+  village: Village,
+  world: WorldState,
+  placed: LostGodStatue[],
+  rng: () => number,
+  minDist: number,
+  maxDist: number,
+  minFogDist = STATUE_FOG_SAFE_DIST
+): { x: number; y: number } | null {
+  const bridgeActive = isBridgeActive(world.map.bridge);
+  for (let attempt = 0; attempt < 90; attempt++) {
+    const angle = rng() * Math.PI * 2;
+    const dist = minDist + rng() * (maxDist - minDist);
+    const x = village.centerX + Math.cos(angle) * dist;
+    const y = village.centerY + Math.sin(angle) * dist * 0.85;
+    if (!isValidStatueCoordinate(x, y, world, placed, minFogDist)) continue;
+    if (
+      !bridgeActive &&
+      !arePointsSameSideOfRiver(x, y, village.centerX, village.centerY, world.map)
+    ) {
+      continue;
+    }
+    return { x: Math.round(x), y: Math.round(y) };
+  }
+  return null;
+}
+
+function pickQuadrantStatueSpot(
+  quadrantIndex: number,
+  world: WorldState,
+  placed: LostGodStatue[],
+  rng: () => number
+): { x: number; y: number } {
+  const minY = MOUNTAIN_BAND_Y + 110;
+  const maxY = Math.max(minY + 120, world.map.height - 150);
+  const midX = world.map.width * 0.5;
+  const midY = (minY + maxY) * 0.5;
+  const qCol = quadrantIndex % 2;
+  const qRow = Math.floor(quadrantIndex / 2) % 2;
+  const qMinX = qCol === 0 ? 160 : midX + 60;
+  const qMaxX = qCol === 0 ? Math.max(240, midX - 60) : world.map.width - 160;
+  const qMinY = qRow === 0 ? minY : midY + 40;
+  const qMaxY = qRow === 0 ? Math.max(minY + 80, midY - 40) : maxY;
+
+  for (let attempt = 0; attempt < 110; attempt++) {
+    const x = qMinX + rng() * Math.max(40, qMaxX - qMinX);
+    const y = qMinY + rng() * Math.max(40, qMaxY - qMinY);
+    if (isValidStatueCoordinate(x, y, world, placed, STATUE_FOG_SAFE_DIST)) {
+      return { x: Math.round(x), y: Math.round(y) };
+    }
+  }
+  // Fallback mais amplo fora da água caso quadrante seja dominado por lago/ilha
+  for (let attempt = 0; attempt < 120; attempt++) {
+    const x = 160 + rng() * Math.max(100, world.map.width - 320);
+    const y = minY + rng() * Math.max(100, maxY - minY);
+    if (isValidStatueCoordinate(x, y, world, placed, 380)) {
+      return { x: Math.round(x), y: Math.round(y) };
+    }
+  }
+  const primary = world.villages[0];
+  return {
+    x: Math.round(Math.min(world.map.width - 180, Math.max(180, (primary?.centerX ?? midX) + 640))),
+    y: Math.round(Math.min(maxY, Math.max(minY, (primary?.centerY ?? midY) + (quadrantIndex - 1.5) * 220))),
+  };
+}
+
+/**
+ * Garante exatamente as 4 Estátuas do Deus Perdido (`light`, `flame`, `nature`, `shadow`) no mundo
+ * usando apenas um sub-RNG determinístico isolado (zero consumo do `rng` global da simulação).
+ * Também atua como migração defensiva em saves antigos.
+ */
+export function ensureLostGodStatuesInWorld(world: WorldState): boolean {
+  const existing = Array.isArray(world.lostGodStatues) ? world.lostGodStatues : [];
+  const presentAspects = new Set(existing.map((s) => s.aspect));
+  if (
+    existing.length === LOST_GOD_ASPECTS.length &&
+    LOST_GOD_ASPECTS.every((a) => presentAspects.has(a))
+  ) {
+    syncVillageDiscoveredStatues(world);
+    return false;
+  }
+
+  const subRng = createRng(((world.seed || 1) ^ STATUE_SUBRNG_SALT) >>> 0);
+  const nextList: LostGodStatue[] = [...existing];
+  const villageCount = world.villages.length;
+  const isFourKingdoms = villageCount >= 2;
+
+  for (let i = 0; i < LOST_GOD_ASPECTS.length; i++) {
+    const aspect = LOST_GOD_ASPECTS[i];
+    if (presentAspects.has(aspect)) {
+      // Consome passo equivalente do subRng para determinismo
+      subRng();
+      continue;
+    }
+
+    const meta = LOST_GOD_STATUE_CATALOG[aspect];
+    let pos: { x: number; y: number } | null = null;
+
+    if (i === 0 && world.villages[0]) {
+      // 1ª estátua acessível (600–1100 px) da capital principal na mesma margem
+      pos = pickAccessibleStatueSpotNearVillage(
+        world.villages[0],
+        world,
+        nextList,
+        subRng,
+        600,
+        1100,
+        STATUE_FOG_SAFE_DIST
+      );
+    } else if (isFourKingdoms && world.villages[i]) {
+      // Em Quatro Reinos, distribui 1 estátua na zona acessível (600–1250 px) de cada capital
+      pos = pickAccessibleStatueSpotNearVillage(
+        world.villages[i],
+        world,
+        nextList,
+        subRng,
+        600,
+        1250,
+        STATUE_FOG_SAFE_DIST
+      );
+    }
+
+    if (!pos) {
+      pos = pickQuadrantStatueSpot(i, world, nextList, subRng);
+    }
+
+    nextList.push({
+      id: `statue_lost_god_${aspect}`,
+      aspect,
+      name: meta.statueName,
+      x: pos.x,
+      y: pos.y,
+      discoveredByVillageIds: [],
+    });
+    presentAspects.add(aspect);
+  }
+
+  world.lostGodStatues = nextList;
+  syncVillageDiscoveredStatues(world);
+  return true;
+}
+
+function getAgentVillageSafe(world: WorldState, agent: Agent): Village | null {
+  return (
+    world.villages.find((v) => v.id === agent.villageId) ??
+    world.villages[0] ??
+    null
+  );
+}
+
+export function getVillageLivingProphet(
+  world: WorldState,
+  villageId: string
+): Agent | null {
+  for (let i = 0; i < world.agents.length; i++) {
+    const a = world.agents[i];
+    if (a.alive && a.villageId === villageId && isSacredProphet(a)) {
+      return a;
+    }
+  }
+  return null;
+}
+
+/**
+ * Consagra um morador como o Primeiro Iluminado (Profeta) vinculado a uma estátua.
+ * Aplica bônus permanentes 1 única vez (teto 10), concede traço `'Iluminado'` protegido
+ * e mantém o ofício produtivo intacto.
+ */
+export function consecrateProphet(
+  agent: Agent,
+  statue: LostGodStatue,
+  world: WorldState,
+  emitEvent?: LostGodEventEmitter
+): boolean {
+  if (!agent.alive || agent.species !== 'human' || agent.lifeStage === 'child') {
+    return false;
+  }
+  if (agent.prophet?.statsGranted) {
+    return false;
+  }
+
+  const village = getAgentVillageSafe(world, agent);
+  if (village) {
+    const existingProphet = getVillageLivingProphet(world, village.id);
+    if (existingProphet && existingProphet.id !== agent.id) {
+      return false;
+    }
+  }
+
+  const meta = LOST_GOD_STATUE_CATALOG[statue.aspect];
+  const prophetState: AgentProphetState = {
+    aspect: statue.aspect,
+    statueId: statue.id,
+    ordainedDay: world.time.totalDays,
+    statsGranted: true,
+  };
+  agent.prophet = prophetState;
+
+  agent.stats.cor = Math.min(10, Math.max(1, agent.stats.cor + 1));
+  if (meta.secondaryStat === 'ast') {
+    agent.stats.ast = Math.min(10, Math.max(1, agent.stats.ast + 1));
+  } else if (meta.secondaryStat === 'vig') {
+    agent.stats.vig = Math.min(10, Math.max(1, agent.stats.vig + 1));
+  } else {
+    agent.stats.agi = Math.min(10, Math.max(1, agent.stats.agi + 1));
+  }
+
+  addAcquiredTrait(agent, 'Iluminado');
+
+  if (village && statue.silentUntilDayByVillage?.[village.id] !== undefined) {
+    delete statue.silentUntilDayByVillage[village.id];
+    if (Object.keys(statue.silentUntilDayByVillage).length === 0) {
+      statue.silentUntilDayByVillage = undefined;
+    }
+  }
+
+  const ordainText = `${agent.name} tornou-se o Primeiro Iluminado de ${meta.aspectLabel} diante da ${statue.name}, trajando o ${meta.robeName}.`;
+  addDiaryEntry(
+    agent,
+    world.time,
+    `Recebeu a consagração sagrada diante da ${statue.name} e agora guarda o ${meta.robeName}.`,
+    'milestone',
+    `prophet_ord_${statue.aspect}_${world.time.totalDays}`
+  );
+  agent.thought = `A luz de ${meta.aspectLabel} agora guia minhas mãos e minhas preces.`;
+  agent.speech = {
+    text: `O Deus Perdido falou através da ${meta.statueName}!`,
+    timer: 5.5,
+    priority: 8,
+  };
+
+  pushVillageHistory(
+    village,
+    `Ano ${world.time.year}: ${agent.name} consagrado Profeta de ${meta.aspectLabel}.`
+  );
+  if (agent.clanId) {
+    const prophetClan = getClanById(world, agent.clanId);
+    if (prophetClan) {
+      addClanHistoryMilestone(
+        prophetClan,
+        `${agent.name} consagrado Profeta de ${meta.aspectLabel} no Ano ${world.time.year}`
+      );
+    }
+  }
+
+  if (emitEvent) {
+    emitEvent('discovery', ordainText, {
+      agentId: agent.id,
+      x: agent.x,
+      y: agent.y,
+    });
+  }
+  return true;
+}
+
+function findEligibleSuccessionCandidate(
+  world: WorldState,
+  villageId: string,
+  deceasedProphet?: Agent | null,
+  requireBond = false
+): Agent | null {
+  let bestAgent: Agent | null = null;
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < world.agents.length; i++) {
+    const cand = world.agents[i];
+    if (
+      !cand.alive ||
+      cand.species !== 'human' ||
+      cand.lifeStage === 'child' ||
+      cand.villageId !== villageId ||
+      cand.inDungeonId ||
+      cand.captiveInStructureId ||
+      isSacredProphet(cand)
+    ) {
+      continue;
+    }
+    if (deceasedProphet && cand.id === deceasedProphet.id) continue;
+
+    let affinity = 0;
+    if (deceasedProphet) {
+      const relFromDead = deceasedProphet.relationships[cand.id]?.affinity ?? 0;
+      const relToDead = cand.relationships[deceasedProphet.id]?.affinity ?? 0;
+      affinity = Math.max(relFromDead, relToDead);
+      if (requireBond && affinity < 35) continue;
+    }
+
+    let score = affinity;
+    if (cand.acquiredTraits.includes('Devoto')) score += 35;
+    if (cand.personality === 'Curioso') score += 16;
+    if (cand.acquiredTraits.includes('Cético')) score -= 24;
+    if (deceasedProphet?.clanId && cand.clanId === deceasedProphet.clanId) score += 14;
+    if (cand.lifeStage === 'adult') score += 10;
+    else if (cand.lifeStage === 'youth') score += 6;
+    if (cand.profession === 'Curandeiro') score += 8;
+
+    // Desempate determinístico por id
+    const tie = (hashStr32(cand.id) % 100) * 0.001;
+    if (score + tie > bestScore) {
+      bestScore = score + tie;
+      bestAgent = cand;
+    }
+  }
+
+  return bestAgent;
+}
+
+/**
+ * Gerencia a sucessão quando o Profeta Iluminado morre:
+ * se houver discípulo com vínculo (afinidade >= 35), consagra imediatamente;
+ * caso contrário, coloca a estátua da vila em luto silencioso por 2–3 dias antes da próxima ordenação.
+ */
+export function handleProphetLoss(
+  deadAgent: Agent,
+  world: WorldState,
+  emitEvent?: LostGodEventEmitter
+): void {
+  if (!deadAgent.prophet || deadAgent.species !== 'human') return;
+  const statues = world.lostGodStatues ?? [];
+  const statue =
+    statues.find((s) => s.id === deadAgent.prophet?.statueId) ??
+    statues.find((s) => s.aspect === deadAgent.prophet?.aspect) ??
+    null;
+  if (!statue) return;
+
+  const village = getAgentVillageSafe(world, deadAgent);
+  if (!village) return;
+
+  if (!statue.discoveredByVillageIds.includes(village.id)) {
+    statue.discoveredByVillageIds.push(village.id);
+    syncVillageDiscoveredStatues(world);
+  }
+
+  // Se outro profeta vivo já existir nesta vila por algum motivo, não duplica
+  const otherLivingProphet = world.agents.find(
+    (a) =>
+      a.alive &&
+      a.id !== deadAgent.id &&
+      a.villageId === village.id &&
+      isSacredProphet(a)
+  );
+  if (otherLivingProphet) return;
+
+  const disciple = findEligibleSuccessionCandidate(world, village.id, deadAgent, true);
+  if (disciple) {
+    consecrateProphet(disciple, statue, world, emitEvent);
+    return;
+  }
+
+  const subRng = createRng(
+    ((world.seed || 1) ^ hashStr32(deadAgent.id) ^ (world.time.totalDays + 17)) >>> 0
+  );
+  const silentDays = 2 + Math.floor(subRng() * 2); // 2 ou 3 dias
+  if (!statue.silentUntilDayByVillage) {
+    statue.silentUntilDayByVillage = {};
+  }
+  statue.silentUntilDayByVillage[village.id] = world.time.totalDays + silentDays;
+
+  if (emitEvent) {
+    const meta = LOST_GOD_STATUE_CATALOG[statue.aspect];
+    emitEvent(
+      'discovery',
+      `Com a partida de ${deadAgent.name}, a ${meta.statueName} recolheu-se em silêncio por ${silentDays} dias em ${village.name}.`,
+      { x: statue.x, y: statue.y }
+    );
+  }
+}
+
+/**
+ * Chamado diariamente em handleNewDayEcosystem para encerrar períodos de silêncio expirados
+ * e ordenar o próximo discípulo apto da vila.
+ */
+export function processLostGodSuccessionDaily(
+  world: WorldState,
+  emitEvent?: LostGodEventEmitter
+): void {
+  const statues = world.lostGodStatues ?? [];
+  if (statues.length === 0) return;
+
+  for (let i = 0; i < world.villages.length; i++) {
+    const village = world.villages[i];
+    if (!hasVillageDiscoveredLostGod(village, world)) continue;
+    if (getVillageLivingProphet(world, village.id)) continue;
+
+    // Procura primeira estátua descoberta pela vila cuja janela de silêncio já terminou
+    let chosenStatue: LostGodStatue | null = null;
+    for (let j = 0; j < statues.length; j++) {
+      const s = statues[j];
+      if (!s.discoveredByVillageIds.includes(village.id)) continue;
+      const silentUntil = s.silentUntilDayByVillage?.[village.id] ?? 0;
+      if (world.time.totalDays >= silentUntil) {
+        chosenStatue = s;
+        break;
+      }
+    }
+    if (!chosenStatue) continue;
+
+    const candidate = findEligibleSuccessionCandidate(world, village.id, null, false);
+    if (candidate) {
+      consecrateProphet(candidate, chosenStatue, world, emitEvent);
+    }
+  }
+}
+
+export function tryCompleteSilentSuccessionAtStatue(
+  agent: Agent,
+  statue: LostGodStatue,
+  world: WorldState,
+  emitEvent?: LostGodEventEmitter
+): boolean {
+  if (!agent.alive || agent.species !== 'human' || agent.lifeStage === 'child') return false;
+  const village = getAgentVillageSafe(world, agent);
+  if (!village) return false;
+  if (!statue.discoveredByVillageIds.includes(village.id)) return false;
+  if (getVillageLivingProphet(world, village.id)) return false;
+  const silentUntil = statue.silentUntilDayByVillage?.[village.id] ?? 0;
+  if (world.time.totalDays < silentUntil) return false;
+  return consecrateProphet(agent, statue, world, emitEvent);
+}
+
+/**
+ * Atualiza descobertas de estátuas quando aldeões se aproximam (<= 240 px) ou revelam a célula na névoa.
+ */
+export function updateLostGodDiscovery(
+  world: WorldState,
+  emitEvent?: LostGodEventEmitter
+): void {
+  const statues = world.lostGodStatues ?? [];
+  if (statues.length === 0 || world.villages.length === 0) return;
+
+  const fog = world.fogOfWar;
+  const fogBytes = fog ? base64ToUint8Array(fog.exploredData) : undefined;
+  let dirtyVillages = false;
+
+  for (let sIdx = 0; sIdx < statues.length; sIdx++) {
+    const statue = statues[sIdx];
+    const meta = LOST_GOD_STATUE_CATALOG[statue.aspect];
+
+    // 1. Proximidade direta de qualquer morador vivo na superfície
+    for (let aIdx = 0; aIdx < world.agents.length; aIdx++) {
+      const ag = world.agents[aIdx];
+      if (
+        !ag.alive ||
+        ag.species !== 'human' ||
+        ag.inDungeonId ||
+        ag.captiveInStructureId ||
+        ag.unconscious
+      ) {
+        continue;
+      }
+      const d = Math.hypot(ag.x - statue.x, ag.y - statue.y);
+      if (d > STATUE_DISCOVERY_PROXIMITY) continue;
+
+      const village = getAgentVillageSafe(world, ag);
+      if (!village) continue;
+
+      const isNewForVillage = !statue.discoveredByVillageIds.includes(village.id);
+      if (isNewForVillage) {
+        statue.discoveredByVillageIds.push(village.id);
+        dirtyVillages = true;
+        if (!statue.firstDiscovererName) {
+          statue.firstDiscovererName = ag.name;
+        }
+        addDiaryEntry(
+          ag,
+          world.time,
+          `Descobriu a antiga ${statue.name} (${meta.aspectLabel}) além das clareiras.`,
+          'milestone',
+          `statue_disc_${statue.aspect}`
+        );
+        pushVillageHistory(
+          village,
+          `Ano ${world.time.year}: ${ag.name} revelou a ${statue.name} (${meta.aspectLabel}).`
+        );
+        if (emitEvent) {
+          emitEvent(
+            'discovery',
+            `${ag.name} (${village.name}) revelou a ${statue.name}, santuário antigo de ${meta.aspectLabel}!`,
+            { agentId: ag.id, x: statue.x, y: statue.y }
+          );
+        }
+      }
+
+      if (!getVillageLivingProphet(world, village.id)) {
+        const silentUntil = statue.silentUntilDayByVillage?.[village.id] ?? 0;
+        if (world.time.totalDays >= silentUntil) {
+          const ordained = consecrateProphet(ag, statue, world, emitEvent);
+          if (!ordained) {
+            const fallback = findEligibleSuccessionCandidate(world, village.id, null, false);
+            if (fallback) {
+              consecrateProphet(fallback, statue, world, emitEvent);
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Descoberta pela Névoa de Guerra quando um explorador revelou a célula
+    if (fog && fogBytes && isWorldPointExplored(fog, statue.x, statue.y, fogBytes)) {
+      let explorer: Agent | null = null;
+      let explorerDist = 440;
+      for (let aIdx = 0; aIdx < world.agents.length; aIdx++) {
+        const ag = world.agents[aIdx];
+        if (!ag.alive || ag.species !== 'human' || ag.inDungeonId || ag.captiveInStructureId) {
+          continue;
+        }
+        const d = Math.hypot(ag.x - statue.x, ag.y - statue.y);
+        if (d < explorerDist) {
+          explorerDist = d;
+          explorer = ag;
+        }
+      }
+      const fallbackVillage = explorer
+        ? getAgentVillageSafe(world, explorer)
+        : world.villages.length === 1
+          ? world.villages[0]
+          : null;
+      if (
+        fallbackVillage &&
+        !statue.discoveredByVillageIds.includes(fallbackVillage.id)
+      ) {
+        statue.discoveredByVillageIds.push(fallbackVillage.id);
+        dirtyVillages = true;
+        if (!statue.firstDiscovererName && explorer) {
+          statue.firstDiscovererName = explorer.name;
+        }
+        pushVillageHistory(
+          fallbackVillage,
+          `Ano ${world.time.year}: ${explorer ? explorer.name : fallbackVillage.name} avistou a ${statue.name} (${meta.aspectLabel}).`
+        );
+        if (emitEvent) {
+          emitEvent(
+            'discovery',
+            `${explorer ? explorer.name : fallbackVillage.name} avistou a ${statue.name} através da névoa!`,
+            { ...(explorer ? { agentId: explorer.id } : {}), x: statue.x, y: statue.y }
+          );
+        }
+        if (!getVillageLivingProphet(world, fallbackVillage.id)) {
+          const targetAgent =
+            explorer && explorer.lifeStage !== 'child'
+              ? explorer
+              : findEligibleSuccessionCandidate(world, fallbackVillage.id, null, false);
+          if (targetAgent) {
+            consecrateProphet(targetAgent, statue, world, emitEvent);
+          }
+        }
+      }
+    }
+  }
+
+  if (dirtyVillages) {
+    syncVillageDiscoveredStatues(world);
+  }
+}
+
+function computeSimpleColdResist(agent: Agent): number {
+  if (isSacredProphet(agent)) return 0.72;
+  let resist = 0;
+  const eq = agent.equipment;
+  if (eq) {
+    if (eq.armorTier === 'iron' || eq.armorCategory === 'heavy') resist += 0.52;
+    else if (eq.armorTier === 'stone' || eq.armorCategory === 'medium') resist += 0.36;
+    else if (eq.armorTier === 'wood' || eq.armorCategory === 'light') resist += 0.22;
+  }
+  if (agent.race === 'dwarf' || agent.race === 'orc') resist += 0.2;
+  if (agent.innateTraits.includes('Vigoroso')) resist += 0.15;
+  return Math.min(0.95, resist);
+}
+
+/**
+ * Guardrails de segurança para peregrinação física até uma estátua descoberta.
+ */
+export function canSafelyPilgrimageToStatue(
+  agent: Agent,
+  statue: LostGodStatue,
+  world: WorldState,
+  village: Village
+): boolean {
+  if (!agent.alive || agent.species !== 'human' || agent.lifeStage === 'child') return false;
+  if (agent.unconscious || agent.inDungeonId || agent.captiveInStructureId) return false;
+  if (!statue.discoveredByVillageIds.includes(village.id)) return false;
+
+  if (world.activeGoblinRaid && world.activeGoblinRaid.targetVillageId === village.id) {
+    return false;
+  }
+
+  if (
+    agent.needs.hunger >= 65 ||
+    agent.needs.energy <= 35 ||
+    agent.needs.health < 60
+  ) {
+    return false;
+  }
+
+  if (
+    world.time.season === 'Inverno' &&
+    !isSacredProphet(agent) &&
+    computeSimpleColdResist(agent) < 0.35
+  ) {
+    return false;
+  }
+
+  const dist = Math.hypot(statue.x - agent.x, statue.y - agent.y);
+  if (dist > STATUE_PILGRIMAGE_MAX_DIST) return false;
+
+  if (
+    !isBridgeActive(world.map.bridge) &&
+    !arePointsSameSideOfRiver(agent.x, agent.y, statue.x, statue.y, world.map)
+  ) {
+    return false;
+  }
+
+  const monsters = world.monsters ?? [];
+  for (let i = 0; i < monsters.length; i++) {
+    const m = monsters[i];
+    if (m.state === 'dead' || m.hp <= 0) continue;
+    if (
+      Math.hypot(m.x - agent.x, m.y - agent.y) <= 380 ||
+      Math.hypot(m.x - statue.x, m.y - statue.y) <= 380
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function findNearestSafeStatueForAgent(
+  agent: Agent,
+  world: WorldState,
+  village: Village
+): LostGodStatue | null {
+  const statues = world.lostGodStatues ?? [];
+  let best: LostGodStatue | null = null;
+  let bestDist = Infinity;
+
+  for (let i = 0; i < statues.length; i++) {
+    const s = statues[i];
+    if (!canSafelyPilgrimageToStatue(agent, s, world, village)) continue;
+    const d = Math.hypot(s.x - agent.x, s.y - agent.y);
+    // Profeta prioriza purificar estátua profanada da própria vila; senão prefere a da própria vertente
+    const needsPurification =
+      Boolean(agent.prophet) &&
+      Boolean(s.desecratedByVillageId) &&
+      s.desecratedByVillageId !== village.id &&
+      s.discoveredByVillageIds.includes(village.id);
+    const weightedDist = needsPurification
+      ? d * 0.25
+      : agent.prophet?.statueId === s.id
+        ? d * 0.72
+        : d;
+    if (weightedDist < bestDist) {
+      bestDist = weightedDist;
+      best = s;
+    }
+  }
+  return best;
+}

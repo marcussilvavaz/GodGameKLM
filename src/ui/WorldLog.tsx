@@ -5,6 +5,7 @@ import {
   ChevronUp,
   Coins,
   Compass,
+  Eye,
   MapPin,
   ScrollText,
   Shield,
@@ -19,6 +20,7 @@ import { ClanCrestSvg } from './ClanCrestSvg';
 export interface WorldLogProps {
   events: WorldEvent[];
   chroniclesCount?: number;
+  activeDungeonIds?: ReadonlySet<string>;
   onOpenChronicleBook?: () => void;
   onSelectEvent?: (event: WorldEvent) => void;
   onInteract?: () => void;
@@ -27,6 +29,7 @@ export interface WorldLogProps {
 export function WorldLog({
   events,
   chroniclesCount = 0,
+  activeDungeonIds,
   onOpenChronicleBook,
   onSelectEvent,
   onInteract,
@@ -49,35 +52,54 @@ export function WorldLog({
       {collapsed ? (
         <div className="flex items-center gap-1 px-2.5 py-1.5">
           {latest && latest.target && onSelectEvent ? (
-            <button
-              type="button"
-              onClick={() => onSelectEvent(latest)}
-              title="Ir até este evento no mapa"
-              className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1 py-0.5 text-left text-xs transition-colors hover:bg-[#EFE4CC]/80 cursor-pointer"
-            >
-              {latest.type === 'clan' && latest.crest ? (
-                <ClanCrestSvg crest={latest.crest} size={14} />
-              ) : latest.type === 'clan' ? (
-                <Shield className="h-3.5 w-3.5 shrink-0 text-[#8A4D2B]" aria-hidden="true" />
-              ) : latest.type === 'discovery' ? (
-                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#B66418]" aria-hidden="true" />
-              ) : latest.type === 'divine' ? (
-                <Sun className="h-3.5 w-3.5 shrink-0 text-[#5D7B4A]" aria-hidden="true" />
-              ) : latest.type === 'trade' ? (
-                <Coins className="h-3.5 w-3.5 shrink-0 text-[#B47D1A]" aria-hidden="true" />
-              ) : latest.type === 'monster' ? (
-                <Skull className="h-3.5 w-3.5 shrink-0 text-[#A63522]" aria-hidden="true" />
-              ) : latest.type === 'raid' ? (
-                <Swords className="h-3.5 w-3.5 shrink-0 text-[#A63522]" aria-hidden="true" />
-              ) : latest.type === 'dungeon' ? (
-                <Compass className="h-3.5 w-3.5 shrink-0 text-[#8C5B24]" aria-hidden="true" />
-              ) : latest.type === 'guild' ? (
-                <Shield className="h-3.5 w-3.5 shrink-0 text-[#3A5A8C]" aria-hidden="true" />
-              ) : (
-                <ScrollText className="h-3.5 w-3.5 shrink-0 text-[#A85936]" aria-hidden="true" />
-              )}
-              <span className="truncate font-medium text-[#3C2E24]">{latest.message}</span>
-            </button>
+            (() => {
+              const latestIsLiveDungeon = Boolean(
+                latest.type === 'dungeon' &&
+                  latest.target?.dungeonId &&
+                  activeDungeonIds?.has(latest.target.dungeonId)
+              );
+              return (
+                <button
+                  type="button"
+                  onClick={() => onSelectEvent(latest)}
+                  title={
+                    latestIsLiveDungeon
+                      ? 'Assistir expedição ao vivo'
+                      : 'Ir até este evento no mapa'
+                  }
+                  className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1 py-0.5 text-left text-xs transition-colors hover:bg-[#EFE4CC]/80 cursor-pointer"
+                >
+                  {latest.type === 'clan' && latest.crest ? (
+                    <ClanCrestSvg crest={latest.crest} size={14} />
+                  ) : latest.type === 'clan' ? (
+                    <Shield className="h-3.5 w-3.5 shrink-0 text-[#8A4D2B]" aria-hidden="true" />
+                  ) : latest.type === 'discovery' ? (
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#B66418]" aria-hidden="true" />
+                  ) : latest.type === 'divine' ? (
+                    <Sun className="h-3.5 w-3.5 shrink-0 text-[#5D7B4A]" aria-hidden="true" />
+                  ) : latest.type === 'trade' ? (
+                    <Coins className="h-3.5 w-3.5 shrink-0 text-[#B47D1A]" aria-hidden="true" />
+                  ) : latest.type === 'monster' ? (
+                    <Skull className="h-3.5 w-3.5 shrink-0 text-[#A63522]" aria-hidden="true" />
+                  ) : latest.type === 'raid' ? (
+                    <Swords className="h-3.5 w-3.5 shrink-0 text-[#A63522]" aria-hidden="true" />
+                  ) : latest.type === 'dungeon' ? (
+                    <Compass className="h-3.5 w-3.5 shrink-0 text-[#8C5B24]" aria-hidden="true" />
+                  ) : latest.type === 'guild' ? (
+                    <Shield className="h-3.5 w-3.5 shrink-0 text-[#3A5A8C]" aria-hidden="true" />
+                  ) : (
+                    <ScrollText className="h-3.5 w-3.5 shrink-0 text-[#A85936]" aria-hidden="true" />
+                  )}
+                  <span className="truncate font-medium text-[#3C2E24]">{latest.message}</span>
+                  {latestIsLiveDungeon && (
+                    <span className="shrink-0 inline-flex items-center gap-0.5 rounded bg-[#B87B22] px-1.5 py-0.5 text-[9.5px] font-bold text-[#FFF9EE]">
+                      <Eye className="h-2.5 w-2.5" aria-hidden="true" />
+                      Ver
+                    </span>
+                  )}
+                </button>
+              );
+            })()
           ) : (
             <button
               type="button"
@@ -188,6 +210,9 @@ export function WorldLog({
                 const isRaid = ev.type === 'raid';
                 const isDungeon = ev.type === 'dungeon';
                 const isGuild = ev.type === 'guild';
+                const isLiveDungeon = Boolean(
+                  isDungeon && ev.target?.dungeonId && activeDungeonIds?.has(ev.target.dungeonId)
+                );
                 const clickable = Boolean(ev.target && onSelectEvent);
 
                 const body = (
@@ -259,12 +284,18 @@ export function WorldLog({
                           Ano {ev.year} · {ev.season} · Dia {ev.day}
                         </span>
                       </span>
-                      {clickable && (
-                        <MapPin
-                          className="h-3 w-3 shrink-0 text-[#9B856E] opacity-70 group-hover:opacity-100 group-hover:text-[#A85936]"
-                          aria-hidden="true"
-                        />
-                      )}
+                      {clickable &&
+                        (isLiveDungeon ? (
+                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[#B87B22] px-1.5 py-0.5 text-[9.5px] font-bold text-[#FFF9EE]">
+                            <Eye className="h-2.5 w-2.5" aria-hidden="true" />
+                            Assistir
+                          </span>
+                        ) : (
+                          <MapPin
+                            className="h-3 w-3 shrink-0 text-[#9B856E] opacity-70 group-hover:opacity-100 group-hover:text-[#A85936]"
+                            aria-hidden="true"
+                          />
+                        ))}
                     </div>
                     <p
                       className={
@@ -316,7 +347,7 @@ export function WorldLog({
                       <button
                         type="button"
                         onClick={() => onSelectEvent?.(ev)}
-                        title="Focar câmera neste evento"
+                        title={isLiveDungeon ? 'Assistir expedição ao vivo' : 'Focar câmera neste evento'}
                         className={`group block w-full text-left leading-snug transition-colors cursor-pointer ${itemBoxClass}`}
                       >
                         {body}

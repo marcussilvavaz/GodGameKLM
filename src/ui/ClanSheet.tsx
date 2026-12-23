@@ -9,6 +9,7 @@ export interface ClanSheetProps {
   onSelectAgent?: (id: string) => void;
   onSelectStructure?: (id: string) => void;
   onCenterPos?: (x: number, y: number) => void;
+  onOpenGeopolitics?: () => void;
 }
 
 export function ClanSheet({
@@ -18,6 +19,7 @@ export function ClanSheet({
   onSelectAgent,
   onSelectStructure,
   onCenterPos,
+  onOpenGeopolitics,
 }: ClanSheetProps) {
   const livingMembers = world.agents.filter((a) => a.alive && a.clanId === clan.id);
   const leader = world.agents.find((a) => a.id === clan.leaderId);
@@ -151,15 +153,15 @@ export function ClanSheet({
         {/* Histórico do Clã */}
         <div className="space-y-1">
           <div className="text-[10.5px] font-semibold uppercase text-[#786655] tracking-wide">
-            Marcos Históricos
+            Marcos Históricos ({clan.history?.length ?? 0})
           </div>
-          <div className="rounded-lg border border-[#E8DEC8] bg-[#FDFBF7] p-2 space-y-1 text-xs">
+          <div className="max-h-44 overflow-y-auto warm-scroll rounded-lg border border-[#E8DEC8] bg-[#FDFBF7] p-2 space-y-1 text-xs">
             {(!clan.history || clan.history.length === 0) ? (
               <div className="text-[11px] text-[#8C7A6B] italic">Nenhum marco registrado ainda.</div>
             ) : (
               clan.history.map((milestone, idx) => (
                 <div key={idx} className="flex items-start gap-1.5 text-[11px] text-[#4A3B2F]">
-                  <span className="text-[#A27838] mt-0.5">•</span>
+                  <span className="text-[#A27838] mt-0.5 shrink-0">•</span>
                   <span>{milestone}</span>
                 </div>
               ))
@@ -182,6 +184,18 @@ export function ClanSheet({
             <div className="text-center text-[11px] text-[#8C7A6B] italic py-1">
               Jazigo da Família ainda não foi construído no Cemitério.
             </div>
+          )}
+          {onOpenGeopolitics && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenGeopolitics();
+              }}
+              className="mt-2 w-full min-h-[44px] sm:min-h-[34px] flex items-center justify-center gap-1.5 rounded-lg border border-[#C9B390] bg-[#FAF5E8] hover:bg-[#EFE6D4] px-3 py-1.5 text-xs font-semibold text-[#3C2F26] transition-colors cursor-pointer"
+            >
+              <span>Ver painel de Clãs &amp; Reinos</span>
+            </button>
           )}
         </div>
       </div>

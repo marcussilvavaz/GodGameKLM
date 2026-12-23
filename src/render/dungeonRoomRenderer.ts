@@ -11,7 +11,7 @@ import {
 } from './spriteAssets';
 
 const INK = '#2B211A';
-const WALL_HEIGHT = 68;
+const WALL_HEIGHT = 56;
 
 interface DungeonThemeVisualSpec {
   floorSprite: SpriteKey;
@@ -150,7 +150,8 @@ export function buildDungeonBackdropCacheKey(
   floor: number,
   roomIndex: number,
   totalRooms: number,
-  roomKind: DungeonRoomKind
+  roomKind: DungeonRoomKind,
+  scaleKey = 8
 ): string {
   const floorKey = THEME_SPECS[theme].floorSprite;
   let mask = getLoadedSprite(floorKey) ? 1 : 0;
@@ -159,7 +160,7 @@ export function buildDungeonBackdropCacheKey(
       mask |= 1 << (i + 1);
     }
   }
-  return `${theme}:${floor}:${roomIndex}/${totalRooms}:${roomKind}:m${mask.toString(36)}`;
+  return `${theme}:${floor}:${roomIndex}/${totalRooms}:${roomKind}:m${mask.toString(36)}:s${scaleKey}`;
 }
 
 /**
@@ -174,16 +175,25 @@ export function renderDungeonRoomBackdropOffscreen(
   floor: number,
   roomIndex: number,
   totalRooms: number,
-  roomKind: DungeonRoomKind
+  roomKind: DungeonRoomKind,
+  renderScale = 1
 ): void {
   const w = DUNGEON_ROOM_WIDTH;
   const h = DUNGEON_ROOM_HEIGHT;
-  if (offscreen.width !== w || offscreen.height !== h) {
-    offscreen.width = w;
-    offscreen.height = h;
+  const scale = Math.max(1, Math.min(4, renderScale));
+  const pw = Math.round(w * scale);
+  const ph = Math.round(h * scale);
+  if (offscreen.width !== pw || offscreen.height !== ph) {
+    offscreen.width = pw;
+    offscreen.height = ph;
   }
   const ctx = offscreen.getContext('2d');
   if (!ctx) return;
+
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   const spec = THEME_SPECS[theme];
   const wallSprite = getLoadedSprite('dungeon_wall_stone');
@@ -191,7 +201,7 @@ export function renderDungeonRoomBackdropOffscreen(
 
   // 1. Parede traseira 2.5D (tile seamless `dungeon_wall_stone` + matiz temático leve)
   if (wallSprite) {
-    drawTiledRegion(ctx, wallSprite, 0, 0, w, WALL_HEIGHT, 90, 68);
+    drawTiledRegion(ctx, wallSprite, 0, 0, w, WALL_HEIGHT, 90, WALL_HEIGHT);
     ctx.fillStyle = spec.wallTint;
     ctx.fillRect(0, 0, w, WALL_HEIGHT);
   } else {
@@ -204,7 +214,7 @@ export function renderDungeonRoomBackdropOffscreen(
     ctx.strokeStyle = 'rgba(18, 14, 12, 0.35)';
     ctx.lineWidth = 1;
     for (let row = 0; row < 3; row++) {
-      const ry = 14 + row * 18;
+      const ry = 12 + row * 15;
       ctx.beginPath();
       ctx.moveTo(0, ry);
       ctx.lineTo(w, ry);
@@ -213,18 +223,18 @@ export function renderDungeonRoomBackdropOffscreen(
       for (let bx = offset; bx < w; bx += 44) {
         ctx.beginPath();
         ctx.moveTo(bx, ry);
-        ctx.lineTo(bx, Math.min(WALL_HEIGHT, ry + 18));
+        ctx.lineTo(bx, Math.min(WALL_HEIGHT, ry + 15));
         ctx.stroke();
       }
     }
   }
 
   // Sombra arquitetônica no topo da parede (dá contraste para o minimapa compacto)
-  const topShade = ctx.createLinearGradient(0, 0, 0, 26);
+  const topShade = ctx.createLinearGradient(0, 0, 0, 24);
   topShade.addColorStop(0, 'rgba(12, 9, 8, 0.52)');
   topShade.addColorStop(1, 'rgba(12, 9, 8, 0)');
   ctx.fillStyle = topShade;
-  ctx.fillRect(0, 0, w, 26);
+  ctx.fillRect(0, 0, w, 24);
 
   // 2. Piso 2.5D (tile seamless temático ou fallback em perspectiva)
   if (floorSprite) {
@@ -276,7 +286,7 @@ export function renderDungeonRoomBackdropOffscreen(
   // 3. Portal de entrada à esquerda (sempre aberto — de onde o grupo veio)
   const doorOpen = getLoadedSprite('dungeon_door_open');
   if (doorOpen) {
-    drawSpriteCenteredBottom(ctx, doorOpen, 30, WALL_HEIGHT + 3, 46);
+    drawSpriteCenteredBottom(ctx, doorOpen, 30, WALL_HEIGHT + 3, 44);
   } else {
     drawFallbackDoorArch(ctx, 30, WALL_HEIGHT, false, spec.torchHalo);
   }
@@ -287,13 +297,13 @@ export function renderDungeonRoomBackdropOffscreen(
   for (let i = 0; i < torchXs.length; i++) {
     const tx = torchXs[i];
     if (torchSprite) {
-      drawSpriteCenteredBottom(ctx, torchSprite, tx, WALL_HEIGHT - 14, 28);
+      drawSpriteCenteredBottom(ctx, torchSprite, tx, WALL_HEIGHT - 12, 24);
     } else {
       ctx.fillStyle = '#5D3E24';
-      ctx.fillRect(tx - 2, 34, 4, 14);
+      ctx.fillRect(tx - 2, 30, 4, 14);
       ctx.fillStyle = spec.flameCore;
       ctx.beginPath();
-      ctx.arc(tx, 32, 4.2, 0, Math.PI * 2);
+      ctx.arc(tx, 28, 4, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -302,8 +312,8 @@ export function renderDungeonRoomBackdropOffscreen(
   const pillarSprite = getLoadedSprite('ruins_pillar_arch');
   if (roomKind === 'boss' || roomKind === 'elite') {
     if (pillarSprite) {
-      drawSpriteCenteredBottom(ctx, pillarSprite, 74, WALL_HEIGHT + 10, 44);
-      drawSpriteCenteredBottom(ctx, pillarSprite, w - 74, WALL_HEIGHT + 10, 44, true);
+      drawSpriteCenteredBottom(ctx, pillarSprite, 74, WALL_HEIGHT + 10, 42);
+      drawSpriteCenteredBottom(ctx, pillarSprite, w - 74, WALL_HEIGHT + 10, 42, true);
     }
     // Sigilo discreto no piso de câmara de chefe/elite
     ctx.strokeStyle =
@@ -422,9 +432,9 @@ function drawFallbackDoorArch(
   ctx.strokeStyle = INK;
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.arc(cx, wallH - 18, 16, Math.PI, 0);
-  ctx.lineTo(cx + 16, wallH);
-  ctx.lineTo(cx - 16, wallH);
+  ctx.arc(cx, wallH - 16, 15, Math.PI, 0);
+  ctx.lineTo(cx + 15, wallH);
+  ctx.lineTo(cx - 15, wallH);
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
@@ -432,23 +442,23 @@ function drawFallbackDoorArch(
   if (isOpen) {
     ctx.fillStyle = openGlow;
     ctx.beginPath();
-    ctx.arc(cx, wallH - 14, 11, Math.PI, 0);
-    ctx.lineTo(cx + 11, wallH - 1);
-    ctx.lineTo(cx - 11, wallH - 1);
+    ctx.arc(cx, wallH - 13, 10.5, Math.PI, 0);
+    ctx.lineTo(cx + 10.5, wallH - 1);
+    ctx.lineTo(cx - 10.5, wallH - 1);
     ctx.closePath();
     ctx.fill();
   } else {
     ctx.fillStyle = '#5C4028';
     ctx.beginPath();
-    ctx.arc(cx, wallH - 16, 13, Math.PI, 0);
-    ctx.lineTo(cx + 13, wallH - 1);
-    ctx.lineTo(cx - 13, wallH - 1);
+    ctx.arc(cx, wallH - 14, 12, Math.PI, 0);
+    ctx.lineTo(cx + 12, wallH - 1);
+    ctx.lineTo(cx - 12, wallH - 1);
     ctx.closePath();
     ctx.fill();
     ctx.strokeStyle = '#3B2819';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(cx, wallH - 29);
+    ctx.moveTo(cx, wallH - 26);
     ctx.lineTo(cx, wallH - 1);
     ctx.stroke();
   }
@@ -492,8 +502,8 @@ export function drawDungeonLiveRoomLayer(
   const flicker = 0.86 + Math.sin(tSec * 7.4) * 0.09 + Math.cos(tSec * 12.1) * 0.05;
   ctx.fillStyle = spec.torchHalo;
   ctx.beginPath();
-  ctx.arc(106, 36, 20 * flicker, 0, Math.PI * 2);
-  ctx.arc(254, 36, 20 * flicker, 0, Math.PI * 2);
+  ctx.arc(106, 28, 19 * flicker, 0, Math.PI * 2);
+  ctx.arc(254, 28, 19 * flicker, 0, Math.PI * 2);
   ctx.fill();
 
   // 2. Porta de saída à direita (troca `dungeon_door_closed` -> `dungeon_door_open` ao limpar sala)
@@ -503,11 +513,11 @@ export function drawDungeonLiveRoomLayer(
     const inviteAlpha = 0.2 + Math.sin(tSec * 4.5) * 0.08;
     ctx.fillStyle = `rgba(253, 224, 71, ${inviteAlpha.toFixed(3)})`;
     ctx.beginPath();
-    ctx.ellipse(exitX, WALL_HEIGHT - 16, 18, 22, 0, 0, Math.PI * 2);
+    ctx.ellipse(exitX, WALL_HEIGHT - 15, 17, 21, 0, 0, Math.PI * 2);
     ctx.fill();
   }
   if (exitSprite) {
-    drawSpriteCenteredBottom(ctx, exitSprite, exitX, WALL_HEIGHT + 3, 46);
+    drawSpriteCenteredBottom(ctx, exitSprite, exitX, WALL_HEIGHT + 3, 44);
   } else {
     drawFallbackDoorArch(ctx, exitX, WALL_HEIGHT, isRoomCleared, spec.torchHalo);
   }

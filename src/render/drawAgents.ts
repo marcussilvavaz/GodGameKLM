@@ -1883,6 +1883,7 @@ const BUBBLE_SUPPORTED_ACTIONS: ReadonlySet<AgentAction> = new Set<AgentAction>(
   'visiting_memorial',
   'celebrating',
   'ritual',
+  'praying',
   'mental_break',
   'watching',
 ]);
@@ -2265,6 +2266,27 @@ function drawActionBubble(
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
+      break;
+    }
+    case 'praying': {
+      // Halo solar dourado sereno
+      ctx.strokeStyle = '#C98A1C';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(0, -1.2, 4.1, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = '#F6CE65';
+      ctx.beginPath();
+      ctx.moveTo(0, -4.4);
+      ctx.lineTo(1.2, -2.2);
+      ctx.lineTo(3.4, -1.2);
+      ctx.lineTo(1.2, -0.2);
+      ctx.lineTo(0, 2.0);
+      ctx.lineTo(-1.2, -0.2);
+      ctx.lineTo(-3.4, -1.2);
+      ctx.lineTo(-1.2, -2.2);
+      ctx.closePath();
+      ctx.fill();
       break;
     }
     case 'mental_break': {

@@ -16,6 +16,7 @@ import type {
 import { getAgentRace } from './races';
 import { getAgentVillage } from './villages';
 import { MONSTER_CATALOG } from './monsterCatalog';
+import { ALL_DUNGEON_THEMES, getDungeonHighestVisitedFloor } from './dungeons';
 import { createRng } from './mapGenerator';
 import {
   createDailyLifeRng,
@@ -203,10 +204,10 @@ export function extractDialogueFacts(
     ? MONSTER_CATALOG[monsterSpecies].label
     : 'fera da névoa';
 
-  const deepestMap = world.deepestFloorByTheme;
-  const deepestFloor = deepestMap
-    ? Math.max(0, ...Object.values(deepestMap).map((n) => (Number.isFinite(n) ? Number(n) : 0)))
-    : 0;
+  const deepestFloor = Math.max(
+    0,
+    ...ALL_DUNGEON_THEMES.map((theme) => getDungeonHighestVisitedFloor(world, theme))
+  );
 
   let legendaryItem = 'Lâmina Solar';
   let foundLegendary = false;
@@ -1023,7 +1024,7 @@ export function triggerContextualSpeech(
   world: WorldState,
   rng: () => number
 ): void {
-  if (!agent.alive) return;
+  if (!agent.alive || agent.unconscious || agent.action === 'unconscious') return;
 
   const priority = CONTEXT_PRIORITIES[context.kind];
   if (agent.speech && agent.speech.priority >= priority) return;
@@ -1592,6 +1593,11 @@ export function computeLiveThought(agent: Agent, world: WorldState): string {
   }
   if (agent.action === 'hunting') return 'Passo leve na relva e olhos atentos nos rastros da mata.';
   if (agent.action === 'healing') return 'Concentrando calma e calor para devolver o fôlego a quem precisa.';
+  if (agent.action === 'praying') {
+    return agent.prophet
+      ? 'Em silêncio diante do sagrado, escuto o pulso antigo deste vale.'
+      : 'Elevo uma prece serena para que a paz e a proteção sigam com a nossa vila.';
+  }
   if (agent.action === 'building') return 'Viga firme no lugar — mais um teto seguro para a nossa aldeia.';
   if (agent.action === 'chopping') return 'Boa madeira garante fogueira acesa e abrigos resistentes.';
   if (agent.action === 'mining') return 'Cada golpe na rocha aproxima a forja de armas melhores.';
@@ -1702,6 +1708,12 @@ export function updateAgentDialogue(
       nextUpdateSec: nowSec + LIVE_THOUGHT_THROTTLE_SEC,
       lastAction: agent.action,
     });
+  }
+
+  if (agent.unconscious || agent.action === 'unconscious') {
+    agent.speech = null;
+    agent.pendingReply = null;
+    return;
   }
 
   if (agent.speech) {

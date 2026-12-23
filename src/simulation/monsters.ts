@@ -32,12 +32,14 @@ import {
   revealRandomFogSector,
 } from './fogOfWar';
 import { syncAgentEquipmentSlots } from './equipmentSets';
+import { isSacredProphet } from './lostGod';
 import {
   arePointsSameSideOfRiver,
   createRng,
   getBridgeCrossingAxis,
   getChunkBiomeAt,
   isBridgeActive,
+  isPointInAnyVillageChunk,
   isPointInCentralChunk,
   isPointInLake,
   isPointInRiver,
@@ -53,6 +55,7 @@ import {
   populatePeripheralBiomeDecorForChunk,
 } from './mapGenerator';
 import { isNearCompletedOutpost } from './settlement6A';
+import { isPointInsideHill } from './placement';
 import {
   applyAgentHpDelta,
   applyHitToUnconsciousAgent,
@@ -468,7 +471,7 @@ export function findDryPeripheralSpotInChunk(
 
   const isSpotValid = (x: number, y: number, strictDist: boolean): boolean => {
     if (x < minX || x > maxX || y < minY || y > maxY) return false;
-    if (isPointInCentralChunk(x, y, 70, world.map)) return false;
+    if (isPointInAnyVillageChunk(world, x, y, 70)) return false;
     const distThreshold = strictDist ? minVillageDist : VILLAGE_MONSTER_SAFE_RADIUS;
     if (villages.length > 0) {
       for (const v of villages) {
@@ -489,6 +492,7 @@ export function findDryPeripheralSpotInChunk(
       return false;
     }
     if (existingDungeons.some((d) => Math.hypot(d.x - x, d.y - y) < 380)) return false;
+
     return true;
   };
 
@@ -555,7 +559,7 @@ export function spawnPortalEntryGuards(
     const dist = 54 + i * 24;
     let mx = dungeon.x + Math.cos(angle) * dist;
     let my = dungeon.y + Math.sin(angle) * dist * 0.68 + 26;
-    if (isPointInWater(mx, my, world.map, 32) || isPointInCentralChunk(mx, my, 40, world.map)) {
+    if (isPointInWater(mx, my, world.map, 32) || isPointInAnyVillageChunk(world, mx, my, 40)) {
       mx = dungeon.x + (i === 0 ? -36 : 36);
       my = dungeon.y + 38;
     }
@@ -633,7 +637,7 @@ function spawnGuardiansForDungeon(
     const dist = dungeon.isBossLair ? 56 : 64 + i * 24;
     let mx = dungeon.x + Math.cos(angle) * dist;
     let my = dungeon.y + Math.sin(angle) * dist * 0.72 + 24;
-    if (isPointInWater(mx, my, world.map, 32) || isPointInCentralChunk(mx, my, 40, world.map)) {
+    if (isPointInWater(mx, my, world.map, 32) || isPointInAnyVillageChunk(world, mx, my, 40)) {
       mx = dungeon.x;
       my = dungeon.y + 34;
     }
@@ -865,6 +869,15 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
       cursed_crypt: 0,
       volcanic_cavern: 0,
       toxic_pit: 0,
+    };
+    mutated = true;
+  }
+  if (!world.highestVisitedFloorByTheme) {
+    world.highestVisitedFloorByTheme = {
+      spider_den: world.deepestFloorByTheme.spider_den ?? 0,
+      cursed_crypt: world.deepestFloorByTheme.cursed_crypt ?? 0,
+      volcanic_cavern: world.deepestFloorByTheme.volcanic_cavern ?? 0,
+      toxic_pit: world.deepestFloorByTheme.toxic_pit ?? 0,
     };
     mutated = true;
   }
@@ -1328,6 +1341,15 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
       if (Math.hypot(px - dungeon.chest.x, py - dungeon.chest.y) < 38) continue;
       if (world.structures.some((s) => Math.hypot(s.x - px, s.y - py) < 62)) continue;
       if (world.resources.some((r) => Math.hypot(r.x - px, r.y - py) < 38)) continue;
+      if (
+        world.map.decor.some(
+          (d) =>
+            (d.kind === 'rock' || d.kind === 'coastal_rock' || d.kind === 'alpine_boulder') &&
+            Math.hypot(d.x - px, d.y - py) < 48
+        )
+      ) {
+        continue;
+      }
       world.map.decor.push({
         x: px,
         y: py,
@@ -1628,6 +1650,7 @@ export function applyCraftedItemToAgent(
   }
 
   if (item.slot === 'armor') {
+    if (isSacredProphet(agent)) return false;
     clearEquipmentSlotMetadata(eq, 'armor');
     eq.armorTier = item.tier;
     eq.armorCategory = inferArmorCategory(item);
@@ -2936,11 +2959,20 @@ function stepMonsterMoveTowardWithBridge(
   const dy = targetY - m.y;
   const dist = Math.max(1, Math.hypot(dx, dy));
   const villages = world.villages ?? [];
+  const curDistHome = Math.hypot(m.x - m.homeX, m.y - m.homeY);
+  const currentlyOutsideLeash = curDistHome > effectiveLeashRadius;
+  const currentlyInVillageChunk = !allowCentral && isPointInAnyVillageChunk(world, m.x, m.y, 25);
+  const homeOutsideVillageChunk = !isPointInAnyVillageChunk(world, m.homeX, m.homeY, 25);
   const canStep = (px: number, py: number, ignoreLeashForBridge = false): boolean => {
     if (px < 64 || px > world.map.width - 64 || py < MOUNTAIN_BAND_Y + 32 || py > world.map.height - 64) {
       return false;
     }
-    if (!allowCentral && isPointInCentralChunk(px, py, 25, world.map)) return false;
+    const nextDistHome = Math.hypot(px - m.homeX, py - m.homeY);
+    if (!allowCentral && isPointInAnyVillageChunk(world, px, py, 25)) {
+      if (!(currentlyInVillageChunk && homeOutsideVillageChunk && nextDistHome < curDistHome - 0.1)) {
+        return false;
+      }
+    }
     if (minVillageCenterDist > 0 && villages.length > 0) {
       for (const v of villages) {
         if (Math.hypot(px - v.centerX, py - v.centerY) < minVillageCenterDist) {
@@ -2948,8 +2980,10 @@ function stepMonsterMoveTowardWithBridge(
         }
       }
     }
-    if (!ignoreLeashForBridge && Math.hypot(px - m.homeX, py - m.homeY) > effectiveLeashRadius) {
-      return false;
+    if (!ignoreLeashForBridge && nextDistHome > effectiveLeashRadius) {
+      if (!(currentlyOutsideLeash && nextDistHome < curDistHome - 0.1)) {
+        return false;
+      }
     }
     return !isPointInWater(px, py, world.map, waterStepMargin) || isPointOnBridge(px, py, world.map.bridge);
   };
@@ -3042,13 +3076,58 @@ function stepMonsterMoveTowardWithBridge(
 // Acumulador transitório de hibernação em névoa para mapas 5×5+ (0 bytes no save)
 const monsterFogHibernationAccum = new WeakMap<Monster, number>();
 const MONSTER_FOG_HIBERNATION_INTERVAL_SEC = 1.5;
+// Cooldown transitório de recuo territorial e detector de impasse em perseguição (0 bytes no save)
+const monsterLeashRetreatUntilSec = new WeakMap<Monster, number>();
+const monsterChaseStallByRef = new WeakMap<
+  Monster,
+  { targetId: string; timer: number; lastDist: number }
+>();
+const MONSTER_LEASH_RETREAT_COOLDOWN_SEC = 4.5;
+const MONSTER_CHASE_STALL_TIMEOUT_SEC = 1.2;
+
+export interface StepMonstersOptions {
+  skipDistantPassive?: boolean;
+  onlyDistantPassive?: boolean;
+}
+
+export function isMonsterDistantPassive(
+  world: WorldState,
+  m: Monster
+): boolean {
+  if (world.divineEyeActive) return false;
+  const spec = MONSTER_CATALOG[m.species];
+  if (spec.isBoss || m.isDivineSummon || m.aggroTargetId) return false;
+  if (m.state === 'fighting' || m.state === 'chasing' || m.state === 'fleeing') return false;
+  const radiusSq = 900 * 900;
+  for (let vi = 0; vi < world.villages.length; vi++) {
+    const v = world.villages[vi];
+    const dxV = v.centerX - m.x;
+    const dyV = v.centerY - m.y;
+    if (dxV * dxV + dyV * dyV <= radiusSq) return false;
+  }
+  for (let ai = 0; ai < world.agents.length; ai++) {
+    const ag = world.agents[ai];
+    if (!ag.alive || ag.species !== 'human') continue;
+    const dxA = ag.x - m.x;
+    const dyA = ag.y - m.y;
+    if (dxA * dxA + dyA * dyA <= radiusSq) return false;
+  }
+  const activeCaravan = world.merchantCaravan ?? null;
+  if (activeCaravan) {
+    const dxC = activeCaravan.x - m.x;
+    const dyC = activeCaravan.y - m.y;
+    if (dxC * dxC + dyC * dyC <= radiusSq) return false;
+  }
+  return true;
+}
 
 export function stepMonsters(
   world: WorldState,
   dt: number,
   rng: () => number,
   onAgentKilledByMonster: (agent: Agent, monster: Monster) => void,
-  onAgentDamagedByMonster?: (agent: Agent, monster: Monster) => void
+  onAgentDamagedByMonster?: (agent: Agent, monster: Monster) => void,
+  options?: StepMonstersOptions
 ): void {
   const monsters = world.monsters;
   if (!monsters || monsters.length === 0) return;
@@ -3057,10 +3136,18 @@ export function stepMonsters(
   const activeCaravan = world.merchantCaravan ?? null;
   const fogBytes =
     isExpandedMap && world.fogOfWar ? getCachedFogBytes(world.fogOfWar) : undefined;
+  const skipDistant = Boolean(options?.skipDistantPassive);
+  const onlyDistant = Boolean(options?.onlyDistantPassive);
 
   for (let i = monsters.length - 1; i >= 0; i--) {
     const m = monsters[i];
     const spec = MONSTER_CATALOG[m.species];
+
+    if (skipDistant || onlyDistant) {
+      const distantPassive = isMonsterDistantPassive(world, m);
+      if (skipDistant && distantPassive) continue;
+      if (onlyDistant && !distantPassive) continue;
+    }
 
     if (m.attackAnimTimer > 0) m.attackAnimTimer = Math.max(0, m.attackAnimTimer - dt);
     if (m.hitAnimTimer > 0) m.hitAnimTimer = Math.max(0, m.hitAnimTimer - dt);
@@ -3081,11 +3168,13 @@ export function stepMonsters(
       continue;
     }
 
-    // Hibernação leve em névoa (v0.31.0 — apenas em mapas 5×5+): monstros em chunks sob Fog of War
-    // e distantes de qualquer humano/caravana rodam em cadência reduzida (~1.5s) preservando 60 FPS mobile.
+    // Hibernação leve em névoa: monstros sob Fog of War não explorado e distantes de humanos/caravanas
+    // rodam em cadência controlada suave (respeitando divineEyeActive e sem saltos de 1.5s num único frame).
+    // Quando chamado via pass dedicado de hibernação espacial (`onlyDistantPassive`), não re-acumula.
     let stepDt = dt;
     if (
-      isExpandedMap &&
+      !onlyDistant &&
+      !world.divineEyeActive &&
       !spec.isBoss &&
       !m.isDivineSummon &&
       !m.aggroTargetId &&
@@ -3113,14 +3202,15 @@ export function stepMonsters(
       }
       if (!nearCivilized) {
         const accum = (monsterFogHibernationAccum.get(m) ?? 0) + dt;
-        if (accum < MONSTER_FOG_HIBERNATION_INTERVAL_SEC) {
+        if (accum < 0.35) {
           monsterFogHibernationAccum.set(m, accum);
           m.vx = 0;
           m.vy = 0;
           continue;
         }
         monsterFogHibernationAccum.set(m, 0);
-        stepDt = Math.min(MONSTER_FOG_HIBERNATION_INTERVAL_SEC, accum);
+        // Mantém stepDt acumulado para timers lógicos (regen/fome/cooldown); deslocamento físico é clampado em 0.25s nos passos de movimento
+        stepDt = accum;
       }
     }
 
@@ -3175,15 +3265,21 @@ export function stepMonsters(
     const waterStepMargin = allowCentral ? 14 : 26;
     const distHome = Math.hypot(m.x - m.homeX, m.y - m.homeY);
 
+    const nowSec = world.elapsedRealSeconds ?? 0;
+    const retreatCooldownUntil = monsterLeashRetreatUntilSec.get(m) ?? 0;
+    const inLeashRetreatCooldown = nowSec < retreatCooldownUntil;
+
     // Coleira territorial rígida: monstros naturais não ultrapassam leashRadius nem invadem o Chunk Central (1,1),
     // salvo quando predador faminto (>= 90) expande ronda após o Dia 7 por escassez no território.
     if (
       distHome > effectiveLeashRadius ||
-      (!allowCentral && isPointInCentralChunk(m.x, m.y, 20, world.map))
+      (!allowCentral && isPointInAnyVillageChunk(world, m.x, m.y, 20))
     ) {
       m.aggroTargetId = null;
       m.state = 'patrolling';
       m.targetPos = { x: m.homeX, y: m.homeY };
+      monsterLeashRetreatUntilSec.set(m, nowSec + MONSTER_LEASH_RETREAT_COOLDOWN_SEC);
+      monsterChaseStallByRef.delete(m);
     }
 
     // Recuo natural em HP crítico (< 25%) para monstros não-destemidos (Slime, Lobo, Aranha)
@@ -3203,15 +3299,18 @@ export function stepMonsters(
             !a.captiveInStructureId &&
             a.species === 'human' &&
             !a.isInsideHouse &&
+            !a.inDungeonId &&
             !a.activeCamp &&
-            (allowCentral || !isPointInCentralChunk(a.x, a.y, 10, world.map)) &&
+            (allowCentral || !isPointInAnyVillageChunk(world, a.x, a.y, 24)) &&
             Math.hypot(a.x - m.homeX, a.y - m.homeY) <= effectiveLeashRadius + 60
         ) ?? null;
       if (!targetAgent) {
         m.aggroTargetId = null;
+        monsterChaseStallByRef.delete(m);
         if (m.state === 'fighting' || m.state === 'chasing') {
           m.state = 'patrolling';
           m.targetPos = { x: m.homeX, y: m.homeY };
+          monsterLeashRetreatUntilSec.set(m, nowSec + MONSTER_LEASH_RETREAT_COOLDOWN_SEC);
         }
       } else if (targetAgent.action === 'fleeing') {
         const blocker = world.agents.find(
@@ -3223,7 +3322,7 @@ export function stepMonsters(
             !a.inDungeonId &&
             a.action === 'defending' &&
             a.targetId === m.id &&
-            (allowCentral || !isPointInCentralChunk(a.x, a.y, 10, world.map)) &&
+            (allowCentral || !isPointInAnyVillageChunk(world, a.x, a.y, 10)) &&
             Math.hypot(a.x - m.x, a.y - m.y) <= 75
         );
         if (blocker) {
@@ -3233,7 +3332,7 @@ export function stepMonsters(
       }
     }
 
-    if (!targetAgent && m.state !== 'fleeing') {
+    if (!targetAgent && m.state !== 'fleeing' && !inLeashRetreatCooldown) {
       const bloodMoonAggroMult = world.activeWorldEvent?.kind === 'blood_moon' ? 1.35 : 1;
       let closestDist =
         (m.isDivineSummon ? Math.max(spec.aggroRadius, 260) : spec.aggroRadius) *
@@ -3252,7 +3351,7 @@ export function stepMonsters(
         ) {
           continue;
         }
-        if (!allowCentral && isPointInCentralChunk(a.x, a.y, 20, world.map)) continue;
+        if (!allowCentral && isPointInAnyVillageChunk(world, a.x, a.y, 28)) continue;
         if (
           minVillageCenterDist > 0 &&
           villages.some((v) => Math.hypot(a.x - v.centerX, a.y - v.centerY) < minVillageCenterDist)
@@ -3283,7 +3382,7 @@ export function stepMonsters(
         : null;
       if (
         targetCorpse &&
-        ((!allowCentral && isPointInCentralChunk(targetCorpse.x, targetCorpse.y, 20, world.map)) ||
+        ((!allowCentral && isPointInAnyVillageChunk(world, targetCorpse.x, targetCorpse.y, 20)) ||
           Math.hypot(targetCorpse.x - m.homeX, targetCorpse.y - m.homeY) > effectiveLeashRadius)
       ) {
         targetCorpse = null;
@@ -3296,7 +3395,7 @@ export function stepMonsters(
           if (c.ttl <= 0) continue;
           const corpseKey = c.entityId || c.id;
           if (consumed.includes(corpseKey) || consumed.includes(c.id)) continue;
-          if (!allowCentral && isPointInCentralChunk(c.x, c.y, 20, world.map)) continue;
+          if (!allowCentral && isPointInAnyVillageChunk(world, c.x, c.y, 20)) continue;
           if (Math.hypot(c.x - m.homeX, c.y - m.homeY) > effectiveLeashRadius) continue;
           const d = Math.hypot(c.x - m.x, c.y - m.y);
           if (d < bestDist) {
@@ -3322,7 +3421,7 @@ export function stepMonsters(
         if (Math.abs(dx) > 2) m.facing = dx >= 0 ? 1 : -1;
 
         if (dist > 22) {
-          const step = spec.moveSpeed * 0.85 * stepDt;
+          const step = spec.moveSpeed * 0.85 * Math.min(0.25, stepDt);
           const moved = stepMonsterMoveTowardWithBridge(
             m,
             targetCorpse.x,
@@ -3394,7 +3493,7 @@ export function stepMonsters(
       let bestAnimalDist = Infinity;
       for (const an of world.animals) {
         if (an.state === 'dead' || an.health <= 0) continue;
-        if (!allowCentral && isPointInCentralChunk(an.x, an.y, 20, world.map)) continue;
+        if (!allowCentral && isPointInAnyVillageChunk(world, an.x, an.y, 20)) continue;
         if (Math.hypot(an.x - m.homeX, an.y - m.homeY) > effectiveLeashRadius) continue;
         const d = Math.hypot(an.x - m.x, an.y - m.y);
         if (d < bestAnimalDist) {
@@ -3432,7 +3531,7 @@ export function stepMonsters(
           }
         } else {
           m.state = 'chasing';
-          const step = spec.moveSpeed * 1.05 * stepDt;
+          const step = spec.moveSpeed * 1.05 * Math.min(0.25, stepDt);
           stepMonsterMoveTowardWithBridge(
             m,
             bestAnimal.x,
@@ -3460,7 +3559,7 @@ export function stepMonsters(
         ) {
           continue;
         }
-        if (!allowCentral && isPointInCentralChunk(other.x, other.y, 20, world.map)) continue;
+        if (!allowCentral && isPointInAnyVillageChunk(world, other.x, other.y, 20)) continue;
         if (Math.hypot(other.x - m.homeX, other.y - m.homeY) > effectiveLeashRadius) continue;
         const d = Math.hypot(other.x - m.x, other.y - m.y);
         if (d < bestPreyDist) {
@@ -3517,7 +3616,7 @@ export function stepMonsters(
           }
         } else {
           m.state = 'chasing';
-          const step = spec.moveSpeed * 1.02 * stepDt;
+          const step = spec.moveSpeed * 1.02 * Math.min(0.25, stepDt);
           stepMonsterMoveTowardWithBridge(
             m,
             preyMonster.x,
@@ -3539,11 +3638,12 @@ export function stepMonsters(
       const dy = m.y - targetAgent.y;
       const len = Math.max(1, Math.hypot(dx, dy));
       const fleeSpeed = spec.moveSpeed * 1.15;
-      const nx = m.x + (dx / len) * fleeSpeed * stepDt;
-      const ny = m.y + (dy / len) * fleeSpeed * stepDt;
+      const moveDt = Math.min(0.25, stepDt);
+      const nx = m.x + (dx / len) * fleeSpeed * moveDt;
+      const ny = m.y + (dy / len) * fleeSpeed * moveDt;
       if (
         !isPointInWater(nx, ny, world.map, waterStepMargin) &&
-        (allowCentral || !isPointInCentralChunk(nx, ny, 30, world.map)) &&
+        (allowCentral || !isPointInAnyVillageChunk(world, nx, ny, 30)) &&
         Math.hypot(nx - m.homeX, ny - m.homeY) <= effectiveLeashRadius &&
         nx >= 64 &&
         nx <= world.map.width - 64 &&
@@ -3553,7 +3653,7 @@ export function stepMonsters(
         m.x = nx;
         m.y = ny;
         m.facing = dx >= 0 ? 1 : -1;
-        m.walkPhase += fleeSpeed * stepDt * 0.16;
+        m.walkPhase += fleeSpeed * moveDt * 0.16;
       } else {
         m.state = 'patrolling';
         m.aggroTargetId = null;
@@ -3645,7 +3745,7 @@ export function stepMonsters(
       } else {
         m.state = 'chasing';
         const bloodMoonSpeedMult = world.activeWorldEvent?.kind === 'blood_moon' ? 1.12 : 1;
-        const step = spec.moveSpeed * 1.12 * bloodMoonSpeedMult * stepDt;
+        const step = spec.moveSpeed * 1.12 * bloodMoonSpeedMult * Math.min(0.25, stepDt);
         const moved = stepMonsterMoveTowardWithBridge(
           m,
           targetAgent.x,
@@ -3657,11 +3757,40 @@ export function stepMonsters(
           world,
           minVillageCenterDist
         );
+        const distAfter = Math.hypot(targetAgent.x - m.x, targetAgent.y - m.y);
+        const prevStall = monsterChaseStallByRef.get(m);
+        const madeProgress =
+          prevStall && prevStall.targetId === targetAgent.id
+            ? distAfter < prevStall.lastDist - Math.max(0.25, step * 0.15)
+            : distAfter < dist - Math.max(0.25, step * 0.15);
         if (!moved) {
-          // Respeita a coleira/água apenas se nem mesmo a ponte permitir o avanço
+          // Respeita a coleira/água/borda de chunk e aplica cooldown para não re-aggrar no mesmo tick
           m.aggroTargetId = null;
           m.state = 'patrolling';
           m.targetPos = { x: m.homeX, y: m.homeY };
+          monsterLeashRetreatUntilSec.set(m, nowSec + MONSTER_LEASH_RETREAT_COOLDOWN_SEC);
+          monsterChaseStallByRef.delete(m);
+        } else if (madeProgress) {
+          monsterChaseStallByRef.set(m, { targetId: targetAgent.id, timer: 0, lastDist: distAfter });
+        } else {
+          const nextTimer =
+            (prevStall && prevStall.targetId === targetAgent.id ? prevStall.timer : 0) + stepDt;
+          if (nextTimer >= MONSTER_CHASE_STALL_TIMEOUT_SEC) {
+            m.aggroTargetId = null;
+            m.state = 'patrolling';
+            m.targetPos = { x: m.homeX, y: m.homeY };
+            monsterLeashRetreatUntilSec.set(m, nowSec + MONSTER_LEASH_RETREAT_COOLDOWN_SEC);
+            monsterChaseStallByRef.delete(m);
+          } else {
+            monsterChaseStallByRef.set(m, {
+              targetId: targetAgent.id,
+              timer: nextTimer,
+              lastDist: Math.min(
+                prevStall && prevStall.targetId === targetAgent.id ? prevStall.lastDist : dist,
+                distAfter
+              ),
+            });
+          }
         }
       }
       continue;
@@ -3675,7 +3804,7 @@ export function stepMonsters(
       const dist = Math.hypot(dx, dy);
       if (dist < 10) {
         m.state = 'idle';
-        m.stateTimer = m.isDivineSummon ? 0.5 + rng() * 1.1 : 2.0 + rng() * 3.5;
+        m.stateTimer = m.isDivineSummon ? 0.5 + rng() * 1.1 : 1.2 + rng() * 1.8;
         m.targetPos = null;
         m.vx = 0;
         m.vy = 0;
@@ -3684,7 +3813,7 @@ export function stepMonsters(
           m.homeY = m.y;
         }
       } else {
-        const step = spec.moveSpeed * (m.isDivineSummon ? 0.8 : 0.65) * stepDt;
+        const step = spec.moveSpeed * (m.isDivineSummon ? 0.8 : 0.65) * Math.min(0.25, stepDt);
         const moved = stepMonsterMoveTowardWithBridge(
           m,
           m.targetPos.x,
@@ -3699,7 +3828,7 @@ export function stepMonsters(
         if (!moved) {
           m.state = 'idle';
           m.targetPos = null;
-          m.stateTimer = m.isDivineSummon ? 0.4 : 1.5;
+          m.stateTimer = m.isDivineSummon ? 0.3 : 0.8;
         }
       }
     } else if (m.stateTimer <= 0) {
@@ -3740,7 +3869,7 @@ export function stepMonsters(
       }
       if (
         !isPointInWater(tx, ty, world.map, allowCentral ? 16 : 32) &&
-        (allowCentral || !isPointInCentralChunk(tx, ty, 30, world.map)) &&
+        (allowCentral || !isPointInAnyVillageChunk(world, tx, ty, 30)) &&
         (minVillageCenterDist <= 0 || !village || Math.hypot(tx - village.centerX, ty - village.centerY) >= minVillageCenterDist)
       ) {
         m.state = 'patrolling';
@@ -4116,7 +4245,7 @@ export function updateBossThreatDaily(
     x <= world.map.width - 160 &&
     y >= MOUNTAIN_BAND_Y + 90 &&
     y <= world.map.height - 160 &&
-    !isPointInCentralChunk(x, y, 50, world.map) &&
+    !isPointInAnyVillageChunk(world, x, y, 50) &&
     !world.villages.some((v) => Math.hypot(x - v.centerX, y - v.centerY) < VILLAGE_MONSTER_SAFE_RADIUS) &&
     !isPointInWater(x, y, world.map, 24) &&
     !isPointNearTradeRoad(x, y, world.map.tradeRoad, 200);
@@ -4318,7 +4447,7 @@ export function populateRoamingTier12Patrols(
         const oy = k === 0 ? 0 : 24;
         const sx = isPointInWater(spot.x + ox, spot.y + oy, world.map, 32) ? spot.x : spot.x + ox;
         const sy = isPointInWater(spot.x + ox, spot.y + oy, world.map, 32) ? spot.y : spot.y + oy;
-        if (isPointInCentralChunk(sx, sy, 40, world.map)) continue;
+        if (isPointInAnyVillageChunk(world, sx, sy, 40)) continue;
         world.monsters.push(
           createMonsterEntity(`mon_${world.nextId++}`, bp.species, Math.round(sx), Math.round(sy), null, rng, statMult)
         );
@@ -4485,7 +4614,7 @@ export function pickExplorationTarget(
       MOUNTAIN_BAND_Y + 130,
       Math.min(world.map.height - 220, village.centerY + Math.sin(angle) * dist * 0.85)
     );
-    if (isPointInCentralChunk(tx, ty, 30, world.map)) continue;
+    if (isPointInAnyVillageChunk(world, tx, ty, 30)) continue;
     if (isPointInWater(tx, ty, world.map, 48)) continue;
     return { kind: 'scout', x: tx, y: ty };
   }
@@ -4535,7 +4664,7 @@ export function tryTriggerNightAmbush(
   emitEvent?: EventEmitterFn
 ): Monster | null {
   if (!agent.alive || agent.isInsideHouse || agent.activeCamp) return null;
-  if (isPointInCentralChunk(agent.x, agent.y, 0, world.map)) return null;
+  if (isPointInAnyVillageChunk(world, agent.x, agent.y, 0)) return null;
   if (
     (world.villages ?? []).some(
       (v) => Math.hypot(agent.x - v.centerX, agent.y - v.centerY) < VILLAGE_MONSTER_SAFE_RADIUS
@@ -4565,7 +4694,7 @@ export function tryTriggerNightAmbush(
   let bestDist = 360;
   for (const m of world.monsters) {
     if (m.state === 'dead' || m.hp <= 0 || m.isBoss || m.dangerTier > 2) continue;
-    if (isPointInCentralChunk(m.x, m.y, 0, world.map)) continue;
+    if (isPointInAnyVillageChunk(world, m.x, m.y, 0)) continue;
     const d = Math.hypot(m.x - agent.x, m.y - agent.y);
     if (d < bestDist) {
       bestDist = d;
@@ -4587,7 +4716,7 @@ export function tryTriggerNightAmbush(
         MOUNTAIN_BAND_Y + 60,
         Math.min(world.map.height - 96, agent.y + Math.sin(ang) * dist)
       );
-      if (isPointInCentralChunk(cx, cy, 0, world.map)) continue;
+      if (isPointInAnyVillageChunk(world, cx, cy, 0)) continue;
       if (isPointInWater(cx, cy, world.map, 26)) continue;
       spawnX = cx;
       spawnY = cy;

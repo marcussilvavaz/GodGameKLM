@@ -144,6 +144,7 @@ interface SquadEntry {
   dirY: number;
   moraleRatio: number;
   routing: boolean;
+  initialCount: number;
   slotCount: number;
   slots: SquadSlot[];
   slotIndexById: Map<string, number>;
@@ -277,6 +278,7 @@ function getOrCreateEntry(
       dirY: 0,
       moraleRatio: 1,
       routing: false,
+      initialCount: 0,
       slotCount: 0,
       slots: [],
       slotIndexById: new Map(),
@@ -557,7 +559,8 @@ export function evaluateSquadRuntime(input: SquadEvalInput): SquadEvalView | nul
       entry.dirY = dy / dist;
     }
 
-    const totalInitial = Math.max(initialCount, members.length);
+    entry.initialCount = Math.max(entry.initialCount, initialCount, members.length);
+    const totalInitial = Math.max(1, entry.initialCount);
     const deadOrMissing = Math.max(0, totalInitial - members.length);
     const incapacitatedOrLow = deadOrMissing + woundedAlive;
     entry.moraleRatio = Math.max(0, Math.min(1, 1 - incapacitatedOrLow / totalInitial));

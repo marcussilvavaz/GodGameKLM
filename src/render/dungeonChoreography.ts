@@ -18,8 +18,8 @@ export const MAX_MONSTER_SLOTS = 8;
 export const VFX_POOL_SIZE = 28;
 export const FLOAT_TEXT_POOL_SIZE = 20;
 
-const WALL_Y = 68;
-const FLOOR_MIN_Y = 92;
+const WALL_Y = 56;
+const FLOOR_MIN_Y = 82;
 const FLOOR_MAX_Y = DUNGEON_ROOM_HEIGHT - 22;
 const FLOOR_MIN_X = 24;
 const FLOOR_MAX_X = DUNGEON_ROOM_WIDTH - 24;
@@ -1410,10 +1410,10 @@ export function stepAndDrawDungeonFloatTexts(
     const alpha = clamp(slot.life / Math.max(0.1, slot.maxLife * 0.42), 0, 1);
     ctx.globalAlpha = alpha;
     ctx.font = slot.isCrit
-      ? 'bold 11.5px "Plus Jakarta Sans", sans-serif'
+      ? 'bold 12px "Plus Jakarta Sans", sans-serif'
       : slot.isSkillTag
-        ? '700 8.5px "Plus Jakarta Sans", sans-serif'
-        : 'bold 9.5px "Plus Jakarta Sans", sans-serif';
+        ? '700 9px "Plus Jakarta Sans", sans-serif'
+        : 'bold 10px "Plus Jakarta Sans", sans-serif';
 
     ctx.fillStyle = '#140E0A';
     ctx.fillText(slot.text, slot.x + 1, slot.y + 1);

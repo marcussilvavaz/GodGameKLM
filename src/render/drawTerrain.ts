@@ -22,6 +22,7 @@ import {
 import { getHouseDoorPosition } from '../simulation/villages';
 import { notifyExternalSpriteAssetLoaded, getLoadedSprite } from './spriteAssets';
 import { isSoftwareRenderer } from './canvasRenderer';
+import { getVillageRealmIdentity } from './realmIdentity';
 
 const INK = '#3b2f24';
 
@@ -405,6 +406,36 @@ function paintTexturedGroundChunk(
     maskGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
     sCtx.fillStyle = maskGrad;
     sCtx.fillRect(0, 0, bandW, bandH);
+
+    // Modulação orgânica ondulada ao longo da divisa (elimina linha reta rígida entre biomas)
+    const isVert = y0 === y1;
+    const spanLen = isVert ? bandH : bandW;
+    const dabs = Math.max(6, Math.min(20, Math.floor(spanLen / 56)));
+    sCtx.globalCompositeOperation = 'destination-out';
+    for (let di = 0; di < dabs; di++) {
+      const t = (di + 0.5) / dabs;
+      const along = t * spanLen;
+      const hVal = hashGrid2D(
+        world.seed ^ seamSeedSalt,
+        Math.floor((bandX + (isVert ? 0 : along)) / 70),
+        Math.floor((bandY + (isVert ? along : 0)) / 70),
+        0x7a31b
+      );
+      if (hVal < 0.44) continue;
+      const wave = Math.sin(along * 0.022 + seamSeedSalt) * 14 + Math.cos(along * 0.048) * 8;
+      const rad = 24 + hVal * 28;
+      const seamOffset = isVert ? (x0 === 0 ? 0 : bandW) : y0 === 0 ? 0 : bandH;
+      const px = isVert
+        ? Math.max(0, Math.min(bandW, seamOffset + (x0 === 0 ? wave + rad * 0.4 : -wave - rad * 0.4)))
+        : along;
+      const py = isVert
+        ? along
+        : Math.max(0, Math.min(bandH, seamOffset + (y0 === 0 ? wave + rad * 0.4 : -wave - rad * 0.4)));
+      sCtx.beginPath();
+      sCtx.ellipse(px, py, isVert ? rad * 0.75 : rad, isVert ? rad : rad * 0.75, 0, 0, Math.PI * 2);
+      sCtx.fillStyle = `rgba(0, 0, 0, ${(0.18 + hVal * 0.28).toFixed(3)})`;
+      sCtx.fill();
+    }
     sCtx.restore();
 
     ctx.drawImage(scratch.canvas, 0, 0, bandW, bandH, bandX, bandY, bandW, bandH);
@@ -1198,20 +1229,20 @@ function paintPeripheralBiomeOverlay(
       hs = (Math.imul(hs, 1664525) + 1013904223) >>> 0;
       return hs / 4294967296;
     };
-    const count = 18;
+    const count = Math.max(26, Math.min(36, Math.round(spanLen / 68)));
     for (let i = 0; i < count; i++) {
       const tAlong = (i + 0.15 + nextH() * 0.7) / count;
       const along = spanStart + tAlong * spanLen;
-      const offset = (nextH() - 0.5) * 280;
+      const offset = (nextH() - 0.5) * 320;
       const px = isVertical ? seamPos + offset : along;
       const py = isVertical ? along : seamPos + offset;
-      const rx = 56 + nextH() * 76;
-      const ry = 28 + nextH() * 44;
+      const rx = 64 + nextH() * 88;
+      const ry = 36 + nextH() * 54;
       const rot = (nextH() - 0.5) * 0.8;
       if (isPointInWater(px, py, world.map, 16)) continue;
       const dabColor = offset >= 0 ? colorA : colorB;
       if (dabColor.a <= 0.004) continue;
-      ctx.fillStyle = `rgba(${dabColor.r}, ${dabColor.g}, ${dabColor.b}, ${(dabColor.a * 0.34).toFixed(3)})`;
+      ctx.fillStyle = `rgba(${dabColor.r}, ${dabColor.g}, ${dabColor.b}, ${(dabColor.a * 0.42).toFixed(3)})`;
       ctx.beginPath();
       ctx.ellipse(px, py, rx, ry, rot, 0, Math.PI * 2);
       ctx.fill();
@@ -1455,6 +1486,9 @@ function buildChunkTerrain(
   tile.canvas.height = chunkH;
   const ctx = tile.canvas.getContext('2d');
   if (!ctx) return;
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   ctx.save();
   ctx.translate(-chunkX, -chunkY);
@@ -2504,23 +2538,25 @@ function paintRiverBankDetails(
       ctx.fill();
     }
 
-    // 2. Tufo ribeirinho na transição entre areia e grama
+    // 2. Tufo ribeirinho na transição entre areia e grama (apenas em terra seca, nunca na água)
     if (next() < 0.68) {
-      const tuftOut = 10 + next() * 9;
+      const tuftOut = 12 + next() * 11;
       const tuftTang = (next() - 0.5) * 8;
       const tx = bx + outX * tuftOut - outY * tuftTang;
       const ty = by + outY * tuftOut + outX * tuftTang;
-      ctx.strokeStyle = tuftColor;
-      ctx.lineWidth = 1.45;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(tx - 2.5, ty);
-      ctx.quadraticCurveTo(tx - 4, ty - 5, tx - 5.5, ty - 7.5);
-      ctx.moveTo(tx, ty + 0.5);
-      ctx.quadraticCurveTo(tx + 0.5, ty - 5.5, tx + 1.2, ty - 8.5);
-      ctx.moveTo(tx + 2.8, ty);
-      ctx.quadraticCurveTo(tx + 4.4, ty - 4.5, tx + 6, ty - 6.8);
-      ctx.stroke();
+      if (!isPointInWater(tx, ty, map, 2)) {
+        ctx.strokeStyle = tuftColor;
+        ctx.lineWidth = 1.45;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(tx - 2.5, ty);
+        ctx.quadraticCurveTo(tx - 4, ty - 5, tx - 5.5, ty - 7.5);
+        ctx.moveTo(tx, ty + 0.5);
+        ctx.quadraticCurveTo(tx + 0.5, ty - 5.5, tx + 1.2, ty - 8.5);
+        ctx.moveTo(tx + 2.8, ty);
+        ctx.quadraticCurveTo(tx + 4.4, ty - 4.5, tx + 6, ty - 6.8);
+        ctx.stroke();
+      }
     }
   };
 
@@ -2556,8 +2592,8 @@ function paintRiverBankDetails(
     for (let i = 0; i < spots; i++) {
       const a = (i / spots) * Math.PI * 2 + (next() - 0.5) * 0.25;
       const wobble = 1 + Math.sin(a * 3 + 0.5) * 0.08 + Math.cos(a * 5) * 0.04;
-      const lx = Math.cos(a) * (lk.rx + 10) * wobble;
-      const ly = Math.sin(a) * (lk.ry + 8) * wobble;
+      const lx = Math.cos(a) * (lk.rx + 16) * wobble;
+      const ly = Math.sin(a) * (lk.ry + 13) * wobble;
       const bx = lk.x + lx * cosR - ly * sinR;
       const by = lk.y + lx * sinR + ly * cosR;
       const outLen = Math.hypot(bx - lk.x, by - lk.y) || 1;
@@ -3127,13 +3163,6 @@ export function drawTerrain(
   drawTerritorialBorders(ctx, world, viewBounds);
 }
 
-const TERRITORY_BORDER_COLORS = [
-  'rgba(196, 154, 84, 0.36)', // Ocre dourado suave (Vila 1)
-  'rgba(92, 146, 122, 0.36)', // Sálvia suave (Vila 2)
-  'rgba(110, 142, 184, 0.36)', // Azul linho (Vila 3)
-  'rgba(182, 108, 86, 0.36)', // Terracota suave (Vila 4)
-];
-
 function drawTerritorialBorders(
   ctx: CanvasRenderingContext2D,
   world: WorldState,
@@ -3159,7 +3188,7 @@ function drawTerritorialBorders(
     if (world.villages.length === 1 && chunks.length <= 1) continue;
 
     const owned = new Set(chunks);
-    ctx.strokeStyle = TERRITORY_BORDER_COLORS[vIdx % TERRITORY_BORDER_COLORS.length];
+    ctx.strokeStyle = getVillageRealmIdentity(village, world.villages).borderRgba;
     ctx.beginPath();
 
     for (let i = 0; i < chunks.length; i++) {

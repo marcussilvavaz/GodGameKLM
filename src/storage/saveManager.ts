@@ -12,6 +12,7 @@ import {
   type AgentAppearance,
   type AgentGender,
   type AgentInspiration,
+  type AgentProphetState,
   type AgentSpecies,
   type AgentStats,
   type Animal,
@@ -27,6 +28,8 @@ import {
   type ChronicleVignetteKey,
   type CivilizedRace,
   type Clan,
+  type ClanRelationEntry,
+  type ClanRelationReason,
   type CouncilRole,
   type CouncilRulingFocus,
   type CraftedItem,
@@ -44,6 +47,7 @@ import {
   type EquipRequirements,
   type FarmPlot,
   type FogOfWarState,
+  type FrictionCode,
   type GoblinCamp,
   type GoblinRaidState,
   type GoblinRole,
@@ -58,6 +62,8 @@ import {
   type LifeGoalKind,
   type LifeGoalState,
   type LootPouch,
+  type LostGodAspect,
+  type LostGodStatue,
   type MacroDirective,
   type MacroDirectorState,
   type MacroDirectorStatus,
@@ -128,24 +134,51 @@ import {
 import { base64ToUint8Array, createInitialFog } from '../simulation/fogOfWar';
 import { hydratePeripheralWorld } from '../simulation/monsters';
 import { rebalanceVillageHousing } from '../simulation/social';
+import { clearOrphanPartyIds } from '../simulation/guild';
 import {
+  buildLegacyVillageFoundingEntry,
   FEMALE_HUMAN_NAMES,
   getChunkKeyFromPosition,
   getLifeStage,
   MALE_HUMAN_NAMES,
+  MAX_HISTORY_LINE_CHARS,
+  MAX_VILLAGE_HISTORY,
 } from '../simulation/villages';
+import { MAX_CLAN_HISTORY } from '../simulation/clans';
 import { getGenderAppropriateHairStyle } from '../simulation/traits';
 import { MAX_MOOD_MEMORIES } from '../simulation/mood';
 import { getWorldRules, sanitizePartialWorldRules } from '../simulation/worldRules';
-import { MAX_HERBALIST_HERBS, MAX_HERBALIST_MEDICINE } from '../simulation/medicine';
+import {
+  MAX_HERBALIST_HERBS,
+  MAX_HERBALIST_MEDICINE,
+  MAX_HERBALIST_POTIONS,
+} from '../simulation/medicine';
 import { VALID_MONSTER_SPECIES_SET } from '../simulation/monsterCatalog';
 import { compactChroniclesHistory } from '../simulation/storytellers';
+import {
+  LOST_GOD_ASPECTS,
+  LOST_GOD_STATUE_CATALOG,
+  ensureLostGodStatuesInWorld,
+} from '../simulation/lostGod';
 import type { DecorProp } from '../types/world';
 
 export const SAVE_VERSION = 1;
 export const AUTOSAVE_STORAGE_KEY = 'projetogod:autosave:v1';
 export const AUTOSAVE_INTERVAL_MS = 15_000;
 export const MAX_SAFE_SAVE_BYTES = 3_500_000;
+
+function sanitizeHistoryLines(raw: unknown, maxItems: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, MAX_HISTORY_LINE_CHARS);
+    if (!trimmed) continue;
+    cleaned.push(trimmed);
+  }
+  if (cleaned.length <= maxItems) return cleaned;
+  return [cleaned[0], ...cleaned.slice(cleaned.length - (maxItems - 1))];
+}
 
 export interface SavedCameraSnapshot {
   x: number;
@@ -168,8 +201,22 @@ export interface SaveWriteResult {
   ok: boolean;
   savedAt: string;
   bytes: number;
+  json?: string;
   error?: string;
 }
+
+const VALID_FRICTION_CODES = new Set<FrictionCode>([
+  'argument',
+  'brawl',
+  'sabotage',
+  'duel',
+  'exile',
+  'theft',
+  'rivalry',
+  'trait_clash',
+  'culture_clash',
+  'ambition_clash',
+]);
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -389,6 +436,9 @@ export function sanitizeWorldForSave(
       militiaRallyBannerId: _mrb,
       militiaRallyUntilSec: _mru,
       diplomaticMission: _dm,
+      vendettaMission: _vm,
+      downedByAgentId: _dba,
+      potionCooldownSec: _pcd,
       pendingReply: _pr,
       ...cleanAgent
     } = agent;
@@ -419,6 +469,76 @@ export function sanitizeWorldForSave(
         lowMoodSustainedSec: 0,
       };
     }
+    const sanitizeRelationships = (
+      owner: Agent,
+      rawRels: Agent['relationships'],
+      compactWeakStrangers: boolean
+    ): Agent['relationships'] => {
+      const entries = Object.entries(rawRels ?? {});
+      if (entries.length === 0) return {};
+      const kinIds = new Set<string>([
+        ...(owner.parents ?? []),
+        ...(owner.partnerId ? [owner.partnerId] : []),
+        ...owner.childrenIds,
+      ]);
+      const result: Agent['relationships'] = {};
+      const keepEntries: Array<[string, Agent['relationships'][string]]> = [];
+      for (const [targetId, rel] of entries) {
+        if (!rel || typeof rel !== 'object') continue;
+        const clampedAff = Math.max(
+          -100,
+          Math.min(100, Number.isFinite(rel.affinity) ? rel.affinity : 0)
+        );
+        const validFriction =
+          rel.lastFriction &&
+          typeof rel.lastFriction === 'object' &&
+          typeof rel.lastFriction.code === 'string' &&
+          VALID_FRICTION_CODES.has(rel.lastFriction.code as FrictionCode) &&
+          Number.isFinite(rel.lastFriction.day)
+            ? {
+                code: rel.lastFriction.code as FrictionCode,
+                day: Math.floor(rel.lastFriction.day),
+              }
+            : undefined;
+        const cleanEntry: Agent['relationships'][string] = {
+          targetId: typeof rel.targetId === 'string' ? rel.targetId : targetId,
+          affinity: Math.round(clampedAff * 10) / 10,
+          relation:
+            rel.relation === 'partner' ||
+            rel.relation === 'friend' ||
+            rel.relation === 'rival'
+              ? rel.relation
+              : 'stranger',
+          ...(validFriction ? { lastFriction: validFriction } : {}),
+        };
+        keepEntries.push([targetId, cleanEntry]);
+      }
+      if (compactWeakStrangers && keepEntries.length > 20) {
+        keepEntries.sort((aEntry, bEntry) => {
+          const [idA, rA] = aEntry;
+          const [idB, rB] = bEntry;
+          const impA =
+            (kinIds.has(idA) || protagonistSet.has(idA) ? 1000 : 0) +
+            (rA.relation !== 'stranger' ? 200 : 0) +
+            (rA.lastFriction ? 60 : 0) +
+            Math.abs(rA.affinity);
+          const impB =
+            (kinIds.has(idB) || protagonistSet.has(idB) ? 1000 : 0) +
+            (rB.relation !== 'stranger' ? 200 : 0) +
+            (rB.lastFriction ? 60 : 0) +
+            Math.abs(rB.affinity);
+          return impB - impA;
+        });
+        for (const [tid, entry] of keepEntries.slice(0, 20)) {
+          result[tid] = entry;
+        }
+        return result;
+      }
+      for (const [tid, entry] of keepEntries) {
+        result[tid] = entry;
+      }
+      return result;
+    };
     const cleanBonds =
       Array.isArray(cleanAgent.bondMemories) && cleanAgent.bondMemories.length > 0
         ? cleanAgent.bondMemories.slice(0, 4)
@@ -429,6 +549,11 @@ export function sanitizeWorldForSave(
         : undefined;
     return {
       ...cleanAgent,
+      relationships: sanitizeRelationships(
+        cleanAgent,
+        cleanAgent.relationships,
+        compactDeadDiaries && !protagonistSet.has(cleanAgent.id)
+      ),
       diary: sanitizeDiaryList(cleanAgent.diary),
       ...(cleanBonds ? { bondMemories: cleanBonds } : { bondMemories: undefined }),
       ...(cleanAgent.lifeGoal ? { lifeGoal: cleanAgent.lifeGoal } : { lifeGoal: undefined }),
@@ -526,6 +651,38 @@ export function sanitizeWorldForSave(
       )
     : undefined;
 
+  const activeClanIdSet = new Set(world.clans.filter((c) => !c.extinct).map((c) => c.id));
+  const aliveAgentIdSet = new Set(world.agents.filter((a) => a.alive).map((a) => a.id));
+  const sanitizedClanRelations: Record<string, ClanRelationEntry> | undefined = world.clanRelations
+    ? (() => {
+        const res: Record<string, ClanRelationEntry> = {};
+        for (const [rawKey, entry] of Object.entries(world.clanRelations)) {
+          const parts = rawKey.split('::');
+          if (parts.length !== 2 || parts[0] === parts[1]) continue;
+          if (!activeClanIdSet.has(parts[0]) || !activeClanIdSet.has(parts[1])) continue;
+          if (!entry || typeof entry.score !== 'number' || !Number.isFinite(entry.score)) continue;
+          const score = Math.round(Math.max(-100, Math.min(100, entry.score)) * 10) / 10;
+          if (Math.abs(score) < 0.1) continue;
+          const canonical = parts[0] < parts[1] ? `${parts[0]}::${parts[1]}` : `${parts[1]}::${parts[0]}`;
+          res[canonical] = {
+            score,
+            ...(entry.lastReason ? { lastReason: entry.lastReason } : {}),
+            ...(typeof entry.lastDay === 'number' && Number.isFinite(entry.lastDay)
+              ? { lastDay: Math.floor(entry.lastDay) }
+              : {}),
+            ...(typeof entry.lastFeudDuelDay === 'number' && Number.isFinite(entry.lastFeudDuelDay)
+              ? { lastFeudDuelDay: Math.floor(entry.lastFeudDuelDay) }
+              : {}),
+            ...(typeof entry.feudInstigatorAgentId === 'string' &&
+            aliveAgentIdSet.has(entry.feudInstigatorAgentId)
+              ? { feudInstigatorAgentId: entry.feudInstigatorAgentId }
+              : {}),
+          };
+        }
+        return Object.keys(res).length > 0 ? res : undefined;
+      })()
+    : undefined;
+
   const sanitizedCaravans: InterVillageCaravan[] | undefined = Array.isArray(
     world.interVillageCaravans
   )
@@ -543,8 +700,68 @@ export function sanitizeWorldForSave(
     miracleMemories: rawMiracles,
     pendingPrayers: rawPendingPrayers,
     lastPrayerDay: rawLastPrayerDay,
+    lostGodStatues: rawLostGodStatues,
     ...worldWithoutRules
   } = world;
+
+  const validAspectSet = new Set<string>(LOST_GOD_ASPECTS);
+  const sanitizedLostGodStatues: LostGodStatue[] | undefined = Array.isArray(rawLostGodStatues)
+    ? (() => {
+        const list: LostGodStatue[] = [];
+        const seenAspects = new Set<string>();
+        for (const s of rawLostGodStatues) {
+          if (
+            !s ||
+            typeof s.id !== 'string' ||
+            typeof s.aspect !== 'string' ||
+            !validAspectSet.has(s.aspect) ||
+            seenAspects.has(s.aspect) ||
+            !isFiniteNumber(s.x) ||
+            !isFiniteNumber(s.y)
+          ) {
+            continue;
+          }
+          seenAspects.add(s.aspect);
+          const cleanVillages = Array.isArray(s.discoveredByVillageIds)
+            ? Array.from(new Set(s.discoveredByVillageIds.filter((vid) => villageIdSet.has(vid))))
+            : [];
+          const cleanSilent = s.silentUntilDayByVillage
+            ? Object.fromEntries(
+                Object.entries(s.silentUntilDayByVillage).filter(
+                  ([vid, d]) => villageIdSet.has(vid) && isFiniteNumber(d)
+                ).map(([vid, d]) => [vid, Math.floor(d)])
+              )
+            : undefined;
+          const hasValidDesecrator =
+            typeof s.desecratedByVillageId === 'string' &&
+            villageIdSet.has(s.desecratedByVillageId) &&
+            isFiniteNumber(s.desecratedDay) &&
+            isFiniteNumber(s.desecratedUntilDay);
+          list.push({
+            id: s.id.slice(0, 40),
+            aspect: s.aspect as LostGodAspect,
+            name: (typeof s.name === 'string' && s.name.trim() ? s.name : LOST_GOD_STATUE_CATALOG[s.aspect as LostGodAspect].statueName).slice(0, 48),
+            x: Math.round(s.x),
+            y: Math.round(s.y),
+            discoveredByVillageIds: cleanVillages,
+            ...(typeof s.firstDiscovererName === 'string' && s.firstDiscovererName.trim()
+              ? { firstDiscovererName: s.firstDiscovererName.trim().slice(0, 32) }
+              : {}),
+            ...(cleanSilent && Object.keys(cleanSilent).length > 0
+              ? { silentUntilDayByVillage: cleanSilent }
+              : {}),
+            ...(hasValidDesecrator
+              ? {
+                  desecratedByVillageId: s.desecratedByVillageId,
+                  desecratedDay: Math.floor(s.desecratedDay!),
+                  desecratedUntilDay: Math.floor(s.desecratedUntilDay!),
+                }
+              : {}),
+          });
+        }
+        return list.length > 0 ? list : undefined;
+      })()
+    : undefined;
 
   const sanitizedPets = Array.isArray(rawPets)
     ? rawPets
@@ -672,17 +889,54 @@ export function sanitizeWorldForSave(
       })()
     : undefined;
 
+  const sanitizedVillages = Array.isArray(world.villages)
+    ? world.villages.map((v) => {
+        const cleanHistory = sanitizeHistoryLines(v.history, MAX_VILLAGE_HISTORY);
+        const { history: _discardHistory, ...restVillage } = v;
+        return cleanHistory.length > 0
+          ? { ...restVillage, history: cleanHistory }
+          : restVillage;
+      })
+    : world.villages;
+
+  const sanitizedClans = Array.isArray(world.clans)
+    ? world.clans.map((c) => {
+        const cleanHistory = sanitizeHistoryLines(c.history, MAX_CLAN_HISTORY);
+        const { history: _discardHistory, ...restClan } = c;
+        return cleanHistory.length > 0
+          ? { ...restClan, history: cleanHistory }
+          : restClan;
+      })
+    : world.clans;
+
   return {
     ...worldWithoutRules,
+    villages: sanitizedVillages,
+    clans: sanitizedClans,
     map: compactedMap,
     resources: compactedResources,
     ...(compactedChronicles !== undefined ? { chronicles: compactedChronicles } : {}),
     ...(sanitizedMacroDirector !== undefined ? { macroDirector: sanitizedMacroDirector } : {}),
     agents,
     monsters,
+    ...(world.highestVisitedFloorByTheme
+      ? {
+          highestVisitedFloorByTheme: (() => {
+            const clean = createDefaultDeepestFloorByTheme();
+            for (const theme of ALL_DUNGEON_THEMES) {
+              const v = world.highestVisitedFloorByTheme?.[theme];
+              if (isFiniteNumber(v) && v >= 0) {
+                clean[theme] = Math.floor(v);
+              }
+            }
+            return clean;
+          })(),
+        }
+      : {}),
     ...(compactedDungeonRuns ? { dungeonRuns: compactedDungeonRuns } : {}),
     events: trimmedEvents,
     ...(sanitizedDiplomacy ? { diplomacy: sanitizedDiplomacy } : {}),
+    ...(sanitizedClanRelations ? { clanRelations: sanitizedClanRelations } : {}),
     ...(sanitizedCaravans ? { interVillageCaravans: sanitizedCaravans } : {}),
     ...(Object.keys(cleanRules).length > 0 ? { rules: cleanRules } : {}),
     ...(sanitizedRumors && sanitizedRumors.length > 0 ? { recentRumors: sanitizedRumors } : {}),
@@ -690,6 +944,7 @@ export function sanitizeWorldForSave(
     ...(sanitizedMiracles && sanitizedMiracles.length > 0 ? { miracleMemories: sanitizedMiracles } : {}),
     ...(sanitizedPrayers && sanitizedPrayers.length > 0 ? { pendingPrayers: sanitizedPrayers } : {}),
     ...(isFiniteNumber(rawLastPrayerDay) ? { lastPrayerDay: Math.floor(rawLastPrayerDay) } : {}),
+    ...(sanitizedLostGodStatues ? { lostGodStatues: sanitizedLostGodStatues } : {}),
     dangerZones: undefined,
     corpses: [],
     consumedCorpseIds: [],
@@ -726,7 +981,7 @@ export function serializeWorldSave(
   if (json.length * 2 > MAX_SAFE_SAVE_BYTES) {
     json = JSON.stringify(buildWorldSaveEnvelope(world, camera, savedAt, true));
   }
-  return { json, savedAt, bytes: json.length };
+  return { json, savedAt, bytes: json.length * 2 };
 }
 
 export function buildExportFilename(world: WorldState): string {
@@ -1098,6 +1353,10 @@ function normalizeAgent(
           : undefined
       ),
       spareCraftedItem,
+      potions:
+        isFiniteNumber(raw.bag.potions) && raw.bag.potions >= 0
+          ? Math.min(2, Math.floor(raw.bag.potions))
+          : 0,
     };
   } else {
     migrated = true;
@@ -1166,6 +1425,12 @@ function normalizeAgent(
     militiaRallyBannerId: _rawMilitiaBanner,
     militiaRallyUntilSec: _rawMilitiaUntil,
     relentlessEnduranceUsed: _rawRelentless,
+    potionCooldownSec: _rawPotionCd,
+    diplomaticMission: _rawDiplomaticMission,
+    vendettaMission: _rawVendettaMission,
+    downedByAgentId: _rawDownedByAgentId,
+    pendingReply: _rawPendingReply,
+    goblinDisorderTimer: _rawGoblinDisorderTimer,
     ...cleanBase
   } = base;
 
@@ -1212,7 +1477,40 @@ function normalizeAgent(
       acquiredTraits,
       childrenIds: Array.isArray(raw.childrenIds) ? (raw.childrenIds as string[]) : [],
       relationships: isRecord(raw.relationships)
-        ? (raw.relationships as Agent['relationships'])
+        ? Object.fromEntries(
+            Object.entries(raw.relationships)
+              .filter(([, val]) => isRecord(val))
+              .map(([k, val]) => {
+                const rv = val as Record<string, unknown>;
+                const aff = isFiniteNumber(rv.affinity)
+                  ? Math.max(-100, Math.min(100, rv.affinity))
+                  : 0;
+                const relType =
+                  rv.relation === 'partner' ||
+                  rv.relation === 'friend' ||
+                  rv.relation === 'rival'
+                    ? rv.relation
+                    : 'stranger';
+                const lf = isRecord(rv.lastFriction)
+                  && typeof rv.lastFriction.code === 'string'
+                  && VALID_FRICTION_CODES.has(rv.lastFriction.code as FrictionCode)
+                  && isFiniteNumber(rv.lastFriction.day)
+                  ? {
+                      code: rv.lastFriction.code as FrictionCode,
+                      day: Math.floor(rv.lastFriction.day),
+                    }
+                  : undefined;
+                return [
+                  k,
+                  {
+                    targetId: typeof rv.targetId === 'string' ? rv.targetId : k,
+                    affinity: aff,
+                    relation: relType,
+                    ...(lf ? { lastFriction: lf } : {}),
+                  },
+                ];
+              })
+          ) as Agent['relationships']
         : {},
       diary: Array.isArray(raw.diary)
         ? (raw.diary as Agent['diary'])
@@ -1254,6 +1552,9 @@ function normalizeAgent(
       guildQuestsCompleted: isFiniteNumber(raw.guildQuestsCompleted)
         ? Math.max(0, Math.floor(raw.guildQuestsCompleted))
         : 0,
+      ...(isFiniteNumber(raw.guildQuestsFailed)
+        ? { guildQuestsFailed: Math.max(0, Math.floor(raw.guildQuestsFailed)) }
+        : {}),
       partyId: typeof raw.partyId === 'string' ? raw.partyId : null,
       inDungeonId: typeof raw.inDungeonId === 'string' ? raw.inDungeonId : null,
       ...(isFiniteNumber(raw.dungeonFloor)
@@ -1375,6 +1676,24 @@ function normalizeAgent(
               }));
             return cleaned.length > 0 ? { bondMemories: cleaned } : {};
           })()
+        : {}),
+      ...(isRecord(raw.prophet) &&
+      typeof raw.prophet.aspect === 'string' &&
+      (raw.prophet.aspect === 'light' ||
+        raw.prophet.aspect === 'flame' ||
+        raw.prophet.aspect === 'nature' ||
+        raw.prophet.aspect === 'shadow') &&
+      typeof raw.prophet.statueId === 'string'
+        ? {
+            prophet: {
+              aspect: raw.prophet.aspect as LostGodAspect,
+              statueId: raw.prophet.statueId.slice(0, 40),
+              ordainedDay: isFiniteNumber(raw.prophet.ordainedDay)
+                ? Math.max(0, Math.floor(raw.prophet.ordainedDay))
+                : 1,
+              statsGranted: true,
+            } satisfies AgentProphetState,
+          }
         : {}),
   };
 
@@ -1499,6 +1818,25 @@ function normalizeMerchantCaravan(
         }
       : null;
 
+  const sanitizedRouteVillageIds = Array.isArray(raw.routeVillageIds)
+    ? raw.routeVillageIds
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        .map((id) => id.trim())
+        .slice(0, 16)
+    : undefined;
+  const sanitizedRouteIndex = isFiniteNumber(raw.routeIndex)
+    ? sanitizedRouteVillageIds && sanitizedRouteVillageIds.length > 0
+      ? Math.max(0, Math.min(sanitizedRouteVillageIds.length - 1, Math.floor(raw.routeIndex)))
+      : Math.max(0, Math.floor(raw.routeIndex))
+    : undefined;
+  const sanitizedTargetVillageId =
+    typeof raw.targetVillageId === 'string' && raw.targetVillageId.trim().length > 0
+      ? raw.targetVillageId.trim()
+      : undefined;
+  const sanitizedFogMapsOfferedThisTour = isFiniteNumber(raw.fogMapsOfferedThisTour)
+    ? Math.max(0, Math.min(2, Math.floor(raw.fogMapsOfferedThisTour)))
+    : undefined;
+
   const facing: 1 | -1 = raw.facing === -1 ? -1 : 1;
   return {
     migrated: false,
@@ -1522,12 +1860,23 @@ function normalizeMerchantCaravan(
       ),
       craftedStock,
       medicineOffer: isFiniteNumber(raw.medicineOffer) ? Math.max(0, Math.floor(raw.medicineOffer)) : 0,
+      ...(isFiniteNumber(raw.potionOffer)
+        ? { potionOffer: Math.max(0, Math.min(3, Math.floor(raw.potionOffer))) }
+        : {}),
       fogMapOffer,
       specialItem,
       lastTradeDay: isFiniteNumber(raw.lastTradeDay) ? Math.floor(raw.lastTradeDay) : -999,
-      ...(isFiniteNumber(raw.roadIndex) ? { roadIndex: Math.max(0, Math.floor(raw.roadIndex)) } : {}),
+      ...(isFiniteNumber(raw.roadIndex) ? { roadIndex: Math.max(-1, Math.floor(raw.roadIndex)) } : {}),
       ...(raw.roadDirection === 1 || raw.roadDirection === -1
         ? { roadDirection: raw.roadDirection }
+        : {}),
+      ...(sanitizedTargetVillageId ? { targetVillageId: sanitizedTargetVillageId } : {}),
+      ...(sanitizedRouteVillageIds && sanitizedRouteVillageIds.length > 0
+        ? { routeVillageIds: sanitizedRouteVillageIds }
+        : {}),
+      ...(sanitizedRouteIndex !== undefined ? { routeIndex: sanitizedRouteIndex } : {}),
+      ...(sanitizedFogMapsOfferedThisTour !== undefined
+        ? { fogMapsOfferedThisTour: sanitizedFogMapsOfferedThisTour }
         : {}),
       travelerAlive: raw.travelerAlive !== false,
       travelerHp: isFiniteNumber(raw.travelerHp) ? Math.max(0, Math.round(raw.travelerHp)) : 36,
@@ -2036,6 +2385,29 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             : race !== 'human'
               ? 'racial'
               : 'founding';
+    const rawHistory = sanitizeHistoryLines(rawV.history, MAX_VILLAGE_HISTORY);
+    const parentVillageName = parentVillageId
+      ? (rawWorld.villages as unknown[])
+          .find(
+            (pv): pv is Record<string, unknown> =>
+              isRecord(pv) && pv.id === parentVillageId && typeof pv.name === 'string'
+          )?.name
+      : undefined;
+    const history =
+      rawHistory.length > 0
+        ? rawHistory
+        : [
+            buildLegacyVillageFoundingEntry(
+              {
+                name: v.name,
+                foundedYear,
+                settlementOrigin,
+                race,
+                parentVillageId,
+              },
+              typeof parentVillageName === 'string' ? parentVillageName : null
+            ),
+          ];
     return {
       ...v,
       centerX: shiftedCenterX,
@@ -2050,6 +2422,18 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       influence,
       claimedChunks,
       council,
+      history,
+      ...(Array.isArray(rawV.discoveredStatues)
+        ? (() => {
+            const validAspects = rawV.discoveredStatues.filter(
+              (asp): asp is LostGodAspect =>
+                asp === 'light' || asp === 'flame' || asp === 'nature' || asp === 'shadow'
+            );
+            return validAspects.length > 0
+              ? { discoveredStatues: Array.from(new Set(validAspects)) }
+              : {};
+          })()
+        : {}),
     };
   });
 
@@ -2128,6 +2512,9 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           : 0,
         medicineStock: isFiniteNumber(base.medicineStock)
           ? Math.max(0, Math.min(MAX_HERBALIST_MEDICINE, Math.floor(base.medicineStock)))
+          : 0,
+        potionStock: isFiniteNumber(base.potionStock)
+          ? Math.max(0, Math.min(MAX_HERBALIST_POTIONS, Math.floor(base.potionStock)))
           : 0,
       };
     }
@@ -2579,9 +2966,12 @@ function validateAndMigrateWorld(rawWorld: unknown): {
               ...(villageId ? { villageId } : {}),
               ...(rivalryScore !== undefined ? { rivalryScore } : {}),
               ...(rawRivalId !== undefined ? { rivalClanId } : {}),
-              history: Array.isArray(c.history)
-                ? c.history.filter((h): h is string => typeof h === 'string').slice(0, 8)
-                : [`Fundado no Ano ${c.foundedYear || 1}`],
+              history: (() => {
+                const cleaned = sanitizeHistoryLines(c.history, MAX_CLAN_HISTORY);
+                return cleaned.length > 0
+                  ? cleaned
+                  : [`Fundado no Ano ${c.foundedYear || 1}`];
+              })(),
             };
           });
           // Valida rivalClanId (somente outro clã existente) e chiefClanId nos conselhos das vilas
@@ -2753,6 +3143,9 @@ function validateAndMigrateWorld(rawWorld: unknown): {
               ...(resolvedTheme ? { theme: resolvedTheme } : {}),
               ...(isInfinitePortal ? { isInfinitePortal: true } : { isInfinitePortal: false }),
               activeRunId: typeof d.activeRunId === 'string' ? d.activeRunId : null,
+              ...(isFiniteNumber(d.deepestReachedFloor) && d.deepestReachedFloor >= 0
+                ? { deepestReachedFloor: Math.floor(d.deepestReachedFloor) }
+                : {}),
               chest:
                 d.chest &&
                 isRecord(d.chest) &&
@@ -2781,6 +3174,20 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       }
       for (const theme of ALL_DUNGEON_THEMES) {
         const val = rawWorld.deepestFloorByTheme[theme];
+        if (isFiniteNumber(val) && val >= 0) {
+          defaults[theme] = Math.floor(val);
+        }
+      }
+      return defaults;
+    })(),
+    highestVisitedFloorByTheme: (() => {
+      const defaults = createDefaultDeepestFloorByTheme();
+      if (!isRecord(rawWorld.highestVisitedFloorByTheme)) {
+        migrated = true;
+        return defaults;
+      }
+      for (const theme of ALL_DUNGEON_THEMES) {
+        const val = rawWorld.highestVisitedFloorByTheme[theme];
         if (isFiniteNumber(val) && val >= 0) {
           defaults[theme] = Math.floor(val);
         }
@@ -3042,11 +3449,31 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             }
             return true;
           })
-          .map((p) => ({
-            ...p,
-            targetX: p.targetX + shiftX,
-            targetY: p.targetY + shiftY,
-          }))
+          .map((p) => {
+            const validPartyState: AdventurerParty['state'] =
+              p.state === 'forming' ||
+              p.state === 'departing' ||
+              p.state === 'executing' ||
+              p.state === 'returning'
+                ? p.state
+                : 'executing';
+            if (validPartyState !== p.state) {
+              migrated = true;
+            }
+            const safeMemberIds = Array.isArray(p.memberIds)
+              ? p.memberIds.filter((id): id is string => typeof id === 'string')
+              : [];
+            if (!Array.isArray(p.memberIds) || safeMemberIds.length !== p.memberIds.length) {
+              migrated = true;
+            }
+            return {
+              ...p,
+              state: validPartyState,
+              memberIds: safeMemberIds,
+              targetX: p.targetX + shiftX,
+              targetY: p.targetY + shiftY,
+            };
+          })
       : [],
     guildParties: Array.isArray(rawWorld.guildParties)
       ? (rawWorld.guildParties as GuildParty[])
@@ -3060,6 +3487,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           .map((gp) => {
             const validStatus: GuildPartyStatus =
               gp.status === 'idle' ||
+              gp.status === 'gathering' ||
               gp.status === 'marching' ||
               gp.status === 'fighting' ||
               gp.status === 'retreating' ||
@@ -3092,6 +3520,12 @@ function validateAndMigrateWorld(rawWorld: unknown): {
                 : {}),
               ...(isRecord(gp.deepestFloorByTheme)
                 ? { deepestFloorByTheme: gp.deepestFloorByTheme as Record<string, number> }
+                : {}),
+              ...(isFiniteNumber(gp.questsCompleted)
+                ? { questsCompleted: Math.max(0, Math.floor(gp.questsCompleted)) }
+                : {}),
+              ...(isFiniteNumber(gp.questsFailed)
+                ? { questsFailed: Math.max(0, Math.floor(gp.questsFailed)) }
                 : {}),
               ...(isFiniteNumber(gp.defeatMarks)
                 ? { defeatMarks: Math.max(0, Math.floor(gp.defeatMarks)) }
@@ -3140,7 +3574,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
               title: ch.title.slice(0, 80),
               summary: ch.summary.slice(0, 950),
               highlights: Array.isArray(ch.highlights)
-                ? ch.highlights.filter((h): h is string => typeof h === 'string').slice(0, 14)
+                ? ch.highlights.filter((h): h is string => typeof h === 'string').slice(0, 20)
                 : [],
               vignetteKind: (typeof ch.vignetteKind === 'string'
                 ? ch.vignetteKind
@@ -3195,6 +3629,69 @@ function validateAndMigrateWorld(rawWorld: unknown): {
     ...(isFiniteNumber(rawWorld.lastCaravanAmbushEventDay)
       ? { lastCaravanAmbushEventDay: Math.floor(rawWorld.lastCaravanAmbushEventDay) }
       : {}),
+    ...(Array.isArray(rawWorld.lastCaravanVisitedIds)
+      ? {
+          lastCaravanVisitedIds: rawWorld.lastCaravanVisitedIds
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim())
+            .slice(0, 16),
+        }
+      : {}),
+    ...(isFiniteNumber(rawWorld.lastCaravanCooldownExtraDays) &&
+    rawWorld.lastCaravanCooldownExtraDays > 0
+      ? {
+          lastCaravanCooldownExtraDays: Math.max(
+            0,
+            Math.min(7, Math.floor(rawWorld.lastCaravanCooldownExtraDays))
+          ),
+        }
+      : {}),
+    ...(() => {
+      if (!isRecord(rawWorld.clanRelations)) return {};
+      const validClanReasons = new Set<ClanRelationReason>([
+        'marriage',
+        'brawl',
+        'sabotage',
+        'duel',
+        'exile',
+        'blood_feud',
+        'rebellion',
+        'coup',
+        'rivalry',
+        'peace',
+      ]);
+      const rawClansList = Array.isArray(rawWorld.clans) ? rawWorld.clans : [];
+      const activeClanIds = new Set(
+        rawClansList
+          .filter((c): c is Record<string, unknown> => isRecord(c) && typeof c.id === 'string' && c.extinct !== true)
+          .map((c) => c.id as string)
+      );
+      const parsedClanRels: Record<string, ClanRelationEntry> = {};
+      for (const [key, rawEntry] of Object.entries(rawWorld.clanRelations)) {
+        if (!isRecord(rawEntry)) continue;
+        const parts = key.split('::');
+        if (parts.length !== 2 || parts[0] === parts[1]) continue;
+        if (!activeClanIds.has(parts[0]) || !activeClanIds.has(parts[1])) continue;
+        if (!isFiniteNumber(rawEntry.score)) continue;
+        const score = Math.round(Math.max(-100, Math.min(100, Number(rawEntry.score))) * 10) / 10;
+        if (Math.abs(score) < 0.1) continue;
+        const canonical = parts[0] < parts[1] ? `${parts[0]}::${parts[1]}` : `${parts[1]}::${parts[0]}`;
+        const rawReason = typeof rawEntry.lastReason === 'string' ? (rawEntry.lastReason as ClanRelationReason) : undefined;
+        parsedClanRels[canonical] = {
+          score,
+          ...(rawReason && validClanReasons.has(rawReason) ? { lastReason: rawReason } : {}),
+          ...(isFiniteNumber(rawEntry.lastDay) ? { lastDay: Math.floor(Number(rawEntry.lastDay)) } : {}),
+          ...(isFiniteNumber(rawEntry.lastFeudDuelDay)
+            ? { lastFeudDuelDay: Math.floor(Number(rawEntry.lastFeudDuelDay)) }
+            : {}),
+          ...(typeof rawEntry.feudInstigatorAgentId === 'string' &&
+          rawEntry.feudInstigatorAgentId.trim()
+            ? { feudInstigatorAgentId: rawEntry.feudInstigatorAgentId.trim() }
+            : {}),
+        };
+      }
+      return Object.keys(parsedClanRels).length > 0 ? { clanRelations: parsedClanRels } : {};
+    })(),
     diplomacy: (() => {
       if (!isRecord(rawWorld.diplomacy)) return {};
       const validVillageIds = new Set(normalizedVillages.map((v) => v.id));
@@ -3219,6 +3716,11 @@ function validateAndMigrateWorld(rawWorld: unknown): {
         const lastStateChangeDay = isFiniteNumber(rawRel.lastStateChangeDay) ? Number(rawRel.lastStateChangeDay) : 0;
         const lastSkirmishDay = isFiniteNumber(rawRel.lastSkirmishDay) ? Number(rawRel.lastSkirmishDay) : -999;
         const lastCaravanDay = isFiniteNumber(rawRel.lastCaravanDay) ? Number(rawRel.lastCaravanDay) : -999;
+        const lastCaravanFromVillageId =
+          typeof rawRel.lastCaravanFromVillageId === 'string' &&
+          (rawRel.lastCaravanFromVillageId === first || rawRel.lastCaravanFromVillageId === second)
+            ? rawRel.lastCaravanFromVillageId
+            : undefined;
         res[canonicalKey] = {
           villageAId: first,
           villageBId: second,
@@ -3229,6 +3731,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           lastStateChangeDay,
           lastSkirmishDay,
           lastCaravanDay,
+          ...(lastCaravanFromVillageId ? { lastCaravanFromVillageId } : {}),
         };
       }
       return res;
@@ -3404,6 +3907,79 @@ function validateAndMigrateWorld(rawWorld: unknown): {
     ...(isFiniteNumber(rawWorld.lastPrayerDay)
       ? { lastPrayerDay: Math.floor(Number(rawWorld.lastPrayerDay)) }
       : {}),
+    ...(Array.isArray(rawWorld.lostGodStatues)
+      ? (() => {
+          const validVillageIds = new Set(normalizedVillages.map((v) => v.id));
+          const validAspects = new Set<string>(LOST_GOD_ASPECTS);
+          const seenAspects = new Set<string>();
+          const kept: LostGodStatue[] = [];
+          for (const rawStatue of rawWorld.lostGodStatues) {
+            if (
+              !isRecord(rawStatue) ||
+              typeof rawStatue.aspect !== 'string' ||
+              !validAspects.has(rawStatue.aspect) ||
+              seenAspects.has(rawStatue.aspect) ||
+              !isFiniteNumber(rawStatue.x) ||
+              !isFiniteNumber(rawStatue.y)
+            ) {
+              migrated = true;
+              continue;
+            }
+            const aspect = rawStatue.aspect as LostGodAspect;
+            seenAspects.add(aspect);
+            const cleanVillages = Array.isArray(rawStatue.discoveredByVillageIds)
+              ? Array.from(
+                  new Set(
+                    rawStatue.discoveredByVillageIds.filter(
+                      (vid): vid is string => typeof vid === 'string' && validVillageIds.has(vid)
+                    )
+                  )
+                )
+              : [];
+            const cleanSilent = isRecord(rawStatue.silentUntilDayByVillage)
+              ? Object.fromEntries(
+                  Object.entries(rawStatue.silentUntilDayByVillage)
+                    .filter(([vid, d]) => validVillageIds.has(vid) && isFiniteNumber(d))
+                    .map(([vid, d]) => [vid, Math.floor(Number(d))])
+                )
+              : undefined;
+            const validDesecrator =
+              typeof rawStatue.desecratedByVillageId === 'string' &&
+              validVillageIds.has(rawStatue.desecratedByVillageId) &&
+              isFiniteNumber(rawStatue.desecratedDay) &&
+              isFiniteNumber(rawStatue.desecratedUntilDay);
+            kept.push({
+              id:
+                typeof rawStatue.id === 'string' && rawStatue.id.trim()
+                  ? rawStatue.id.slice(0, 40)
+                  : `statue_lost_god_${aspect}`,
+              aspect,
+              name:
+                typeof rawStatue.name === 'string' && rawStatue.name.trim()
+                  ? rawStatue.name.trim().slice(0, 48)
+                  : LOST_GOD_STATUE_CATALOG[aspect].statueName,
+              x: Math.round(Number(rawStatue.x) + shiftX),
+              y: Math.round(Number(rawStatue.y) + shiftY),
+              discoveredByVillageIds: cleanVillages,
+              ...(typeof rawStatue.firstDiscovererName === 'string' &&
+              rawStatue.firstDiscovererName.trim()
+                ? { firstDiscovererName: rawStatue.firstDiscovererName.trim().slice(0, 32) }
+                : {}),
+              ...(cleanSilent && Object.keys(cleanSilent).length > 0
+                ? { silentUntilDayByVillage: cleanSilent }
+                : {}),
+              ...(validDesecrator
+                ? {
+                    desecratedByVillageId: rawStatue.desecratedByVillageId as string,
+                    desecratedDay: Math.floor(Number(rawStatue.desecratedDay)),
+                    desecratedUntilDay: Math.floor(Number(rawStatue.desecratedUntilDay)),
+                  }
+                : {}),
+            });
+          }
+          return kept.length > 0 ? { lostGodStatues: kept } : {};
+        })()
+      : {}),
     dangerZones: [],
     corpses: [],
     consumedCorpseIds: [],
@@ -3417,8 +3993,22 @@ function validateAndMigrateWorld(rawWorld: unknown): {
   if (hydratePeripheralWorld(world)) {
     migrated = true;
   }
+  if (ensureLostGodStatuesInWorld(world)) {
+    migrated = true;
+  }
   if (rebalanceVillageHousing(world)) {
     migrated = true;
+  }
+
+  // v0.37.0: valida feudInstigatorAgentId contra agentes vivos (sem consumir RNG).
+  if (world.clanRelations) {
+    const aliveIds = new Set(world.agents.filter((a) => a.alive).map((a) => a.id));
+    for (const entry of Object.values(world.clanRelations)) {
+      if (entry.feudInstigatorAgentId && !aliveIds.has(entry.feudInstigatorAgentId)) {
+        delete entry.feudInstigatorAgentId;
+        migrated = true;
+      }
+    }
   }
 
   // Migração defensiva v0.27.0a: limpa `inDungeonId` órfãos em agentes, `activeRunId` órfãos em portais
@@ -3460,6 +4050,57 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       gp.status = 'idle';
       gp.inDungeonId = null;
       gp.activeDungeonRunId = null;
+      migrated = true;
+    }
+  }
+
+  // Migração defensiva v0.37.2: limpa `partyId` órfãos apontando para `AdventurerParty` inexistente
+  if (clearOrphanPartyIds(world) > 0) {
+    migrated = true;
+  }
+
+  // v0.36.13: Migração determinística zero-RNG de `highestVisitedFloorByTheme` e `dungeon.deepestReachedFloor`
+  // usando `deepestFloorByTheme`, expedições ativas e histórico de `guildParties.deepestFloorByTheme`.
+  const visitedByTheme = world.highestVisitedFloorByTheme ?? createDefaultDeepestFloorByTheme();
+  const activeFloorByDungeon = new Map<string, number>();
+  for (const theme of ALL_DUNGEON_THEMES) {
+    let best = Math.max(
+      Math.floor(visitedByTheme[theme] ?? 0),
+      Math.floor(world.deepestFloorByTheme?.[theme] ?? 0)
+    );
+    for (const gp of world.guildParties ?? []) {
+      const gpFloor = gp.deepestFloorByTheme?.[theme];
+      if (isFiniteNumber(gpFloor) && gpFloor > best) {
+        best = Math.floor(gpFloor);
+      }
+    }
+    if (visitedByTheme[theme] !== best) {
+      visitedByTheme[theme] = best;
+      migrated = true;
+    }
+  }
+  for (const run of activeRuns) {
+    const rf = Math.max(0, Math.floor(run.floor));
+    if (rf > (visitedByTheme[run.theme] ?? 0)) {
+      visitedByTheme[run.theme] = rf;
+      migrated = true;
+    }
+    const prevRunFloor = activeFloorByDungeon.get(run.dungeonId) ?? 0;
+    if (rf > prevRunFloor) {
+      activeFloorByDungeon.set(run.dungeonId, rf);
+    }
+  }
+  world.highestVisitedFloorByTheme = visitedByTheme;
+  for (const d of world.dungeons ?? []) {
+    if (!d.isInfinitePortal || !d.theme) continue;
+    const prev = Math.max(0, Math.floor(d.deepestReachedFloor ?? 0));
+    const best = Math.max(
+      prev,
+      visitedByTheme[d.theme] ?? 0,
+      activeFloorByDungeon.get(d.id) ?? 0
+    );
+    if (best > 0 && d.deepestReachedFloor !== best) {
+      d.deepestReachedFloor = best;
       migrated = true;
     }
   }
@@ -3569,7 +4210,7 @@ export function saveWorldToLocalStorage(
   try {
     const { json, savedAt, bytes } = serializeWorldSave(world, camera);
     storage.setItem(AUTOSAVE_STORAGE_KEY, json);
-    return { ok: true, savedAt, bytes };
+    return { ok: true, savedAt, bytes, json };
   } catch (err) {
     const isQuota =
       err instanceof Error &&
@@ -3579,7 +4220,7 @@ export function saveWorldToLocalStorage(
         const savedAt = new Date().toISOString();
         const compact = JSON.stringify(buildWorldSaveEnvelope(world, camera, savedAt, true));
         storage.setItem(AUTOSAVE_STORAGE_KEY, compact);
-        return { ok: true, savedAt, bytes: compact.length * 2 };
+        return { ok: true, savedAt, bytes: compact.length * 2, json: compact };
       } catch {
         return {
           ok: false,

@@ -11,7 +11,7 @@ import type {
 import { createDefaultEquipment } from './economy';
 import { computeAgentMaxHp, getAnimalCombatProfile, pushVisualEffectCue, rollAgentStats } from './combat';
 import { createDefaultBag } from './inventory';
-import { isPointInCentralChunk, isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
+import { isPointInAnyVillageChunk, isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
 import { createAppearance, createNewbornAgent, getAgentVillage } from './villages';
 import { getRaceProfile, rollRaceMaxAge } from './races';
 import { addDiaryEntry } from './traits';
@@ -126,7 +126,10 @@ export function triggerMeteorFallEvent(
   const activeMeteors = world.resources.filter((r) => r.isTemporaryMeteor && r.amount > 0);
   if (activeMeteors.length >= 2) return null;
 
-  const spot = findPeripheralDryPoint(world, rng, 650, 1550);
+  const villages = world.villages ?? [];
+  const anchorVillage =
+    villages.length > 1 ? villages[Math.floor(rng() * villages.length)] : villages[0];
+  const spot = findPeripheralDryPoint(world, rng, 650, 1550, anchorVillage);
   if (!spot) return null;
 
   const node: ResourceNode = {
@@ -330,7 +333,7 @@ export function maybeSpawnStrayPeripheralWomanForCamp(
       Math.min(world.map.height - 180, activeCamp.centerY + Math.sin(angle) * dist * 0.8)
     )
   );
-  if (isPointInWater(x, y, world.map, 40) || isPointInCentralChunk(x, y, 40, world.map)) return null;
+  if (isPointInWater(x, y, world.map, 40) || isPointInAnyVillageChunk(world, x, y, 40)) return null;
 
   const wanderer = createArrivingSurvivor(
     world,
@@ -366,9 +369,12 @@ export function triggerBountifulSeasonEvent(
   };
   world.activeWorldEvent = evt;
 
-  // Migração amigável de cervos/coelhos distribuídos pelas vilas do vale
-  const targetVillages = villages.slice(0, 3);
-  const spawnCount = targetVillages.length > 1 ? Math.min(4, targetVillages.length * 2) : 2 + (rng() > 0.5 ? 1 : 0);
+  // Migração amigável de cervos/coelhos distribuídos por todas as vilas vivas do vale
+  const targetVillages = villages;
+  const spawnCount =
+    targetVillages.length > 1
+      ? Math.min(targetVillages.length * 2, 8)
+      : 2 + (rng() > 0.5 ? 1 : 0);
   for (let i = 0; i < spawnCount; i++) {
     const anchorV = targetVillages[i % targetVillages.length];
     const angle = rng() * Math.PI * 2;
@@ -406,10 +412,12 @@ export function triggerBountifulSeasonEvent(
     });
   }
 
+  const eventAnchor =
+    villages.length > 1 ? villages[Math.floor(rng() * villages.length)] : village;
   emitEvent?.(
     'season',
     'Estação Farta! Rebanhos de cervos migraram para o vale e as lavouras crescem com vigor extra.',
-    { x: village.centerX, y: village.centerY }
+    { x: eventAnchor.centerX, y: eventAnchor.centerY }
   );
   return evt;
 }
@@ -434,19 +442,26 @@ export function triggerCropBlightEvent(
   world.activeWorldEvent = evt;
   markMajorCrisisTriggered(world, rng);
 
+  let firstAffectedPlot: (typeof world.farmPlots)[number] | null = null;
   for (let i = 0; i < world.farmPlots.length; i++) {
     const plot = world.farmPlots[i];
     if (plot.stage === 'empty') continue;
+    if (!firstAffectedPlot) firstAffectedPlot = plot;
     plot.growth = Math.max(8, Math.round(plot.growth * 0.65));
     plot.tended = Math.max(5, Math.round(plot.tended * 0.6));
     if (plot.growth < 45) plot.stage = 'planted';
     else if (plot.growth < 100) plot.stage = 'growing';
   }
+  const blightVillage =
+    (firstAffectedPlot
+      ? world.villages.find((v) => v.id === firstAffectedPlot!.villageId) ??
+        getAgentVillage(world, { x: firstAffectedPlot.x, y: firstAffectedPlot.y })
+      : null) ?? village;
 
   emitEvent?.(
     'season',
     'Praga na Lavoura! Uma ferrugem atingiu os canteiros, reduzindo o crescimento das colheitas por alguns dias.',
-    { x: village.centerX, y: village.centerY }
+    { x: blightVillage.centerX, y: blightVillage.centerY }
   );
   return evt;
 }
@@ -491,8 +506,10 @@ export function triggerWinterFeverOutbreakEvent(
 
   const infectCount = Math.min(2, Math.max(1, Math.floor(healthyAdults.length * 0.2)));
   let infected = 0;
+  let firstVictim: (typeof healthyAdults)[number] | null = null;
   for (let i = 0; i < healthyAdults.length && infected < infectCount; i++) {
     const victim = healthyAdults[i];
+    if (!firstVictim) firstVictim = victim;
     victim.condition = {
       kind: 'winter_fever',
       severity: 52,
@@ -505,11 +522,13 @@ export function triggerWinterFeverOutbreakEvent(
     });
     infected++;
   }
+  const outbreakVillage =
+    (firstVictim ? getAgentVillage(world, firstVictim) : null) ?? village;
 
   emitEvent?.(
     'season',
     'Surto de Febre de Inverno! O frio rigoroso espalhou febre pelo vale — os remédios da Botica serão vitais.',
-    { x: village.centerX, y: village.centerY }
+    { x: outbreakVillage.centerX, y: outbreakVillage.centerY }
   );
   return evt;
 }

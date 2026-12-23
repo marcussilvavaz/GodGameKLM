@@ -115,6 +115,10 @@ function drawHitFlashSilhouette(
   }
   if (!hitFlashScratchCtx) {
     hitFlashScratchCtx = hitFlashScratchCanvas.getContext('2d');
+    if (hitFlashScratchCtx) {
+      hitFlashScratchCtx.imageSmoothingEnabled = true;
+      hitFlashScratchCtx.imageSmoothingQuality = 'high';
+    }
   }
   if (!hitFlashScratchCtx) return;
 

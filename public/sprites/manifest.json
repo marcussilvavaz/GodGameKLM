@@ -278,6 +278,18 @@
     "hat_elf_hood": "/sprites/agents/hat_elf_hood.webp",
     "armor_elven_cloak_rigsheet": "/assets/characters/armor_elven_cloak_rigsheet.webp",
     "armor_chainmail_rigsheet": "/assets/characters/armor_chainmail_rigsheet.webp",
-    "armor_orc_hide_rigsheet": "/assets/characters/armor_orc_hide_rigsheet.webp"
+    "armor_orc_hide_rigsheet": "/assets/characters/armor_orc_hide_rigsheet.webp",
+    "realm_crest_dwarf": "/sprites/realm_crest_dwarf.webp",
+    "realm_crest_elf": "/sprites/realm_crest_elf.webp",
+    "realm_crest_human": "/sprites/realm_crest_human.webp",
+    "realm_crest_orc": "/sprites/realm_crest_orc.webp",
+    "statue_lost_god_light": "/sprites/statue_lost_god_light.webp",
+    "statue_lost_god_flame": "/sprites/statue_lost_god_flame.webp",
+    "statue_lost_god_nature": "/sprites/statue_lost_god_nature.webp",
+    "statue_lost_god_shadow": "/sprites/statue_lost_god_shadow.webp",
+    "robe_priest_light_rigsheet": "/assets/characters/robe_priest_light_rigsheet.webp",
+    "robe_priest_flame_rigsheet": "/assets/characters/robe_priest_flame_rigsheet.webp",
+    "robe_priest_nature_rigsheet": "/assets/characters/robe_priest_nature_rigsheet.webp",
+    "robe_priest_shadow_rigsheet": "/assets/characters/robe_priest_shadow_rigsheet.webp"
   }
 }

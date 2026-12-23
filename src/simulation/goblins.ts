@@ -27,9 +27,10 @@ import {
   createRng,
   getBridgeCrossingAxis,
   getChunkBiomeAt,
+  getNearestVillageDistance,
   getRiverSignedDistance,
   isBridgeActive,
-  isPointInCentralChunk,
+  isPointInAnyVillageChunk,
   isPointInRiver,
   isPointInWater,
   isPointOnBridge,
@@ -57,6 +58,7 @@ import {
   HUNTER_RETREAT_HEALTH_PCT,
   isAgentHoldingSunblade,
   isEquipmentSlotIntact,
+  isWorldCooldownTickManaged,
   LOW_POP_PROTECTION_MAX_ALIVE,
   LOW_POP_SAFE_HP_FLOOR_PCT,
   prepareGuildClassSkillOnAttack,
@@ -72,12 +74,13 @@ import {
   tryCastClericHealingPrayer,
   wearEquipmentDurability,
 } from './combat';
+import { detachAgentFromParty } from './guild';
 import { createDefaultBag, addDungeonLootToBag } from './inventory';
 import { getDefaultProfessionTool } from './professions';
 import { addDiaryEntry } from './traits';
 import { notifyProtagonistEvent } from './protagonists';
 import { handleAgentLoss } from './social';
-import { getAgentVillage } from './villages';
+import { getAgentVillage, pushVillageHistory } from './villages';
 import {
   canStartMajorCrisis,
   getCrisisProbabilityMultiplier,
@@ -276,10 +279,6 @@ export function findDryGoblinCampSite(
   rng: () => number,
   avoidChunk?: { col: number; row: number } | null
 ): { x: number; y: number; col: number; row: number; biomeTheme: ChunkBiomeRegion['theme'] } | null {
-  const village = world.villages[0];
-  const vx = village?.centerX ?? world.map.width * 0.5;
-  const vy = village?.centerY ?? world.map.height * 0.5;
-
   const { cols, rows } = getMapGridDims(world.map);
   const centerChunk = getCenterChunk(world.map);
   const preferredChunks: Array<[number, number]> =
@@ -323,9 +322,9 @@ export function findDryGoblinCampSite(
   const isSiteValid = (x: number, y: number, strictDist: boolean): boolean => {
     if (x < 220 || x > world.map.width - 220) return false;
     if (y < MOUNTAIN_BAND_Y + 160 || y > world.map.height - 220) return false;
-    if (isPointInCentralChunk(x, y, 120, world.map)) return false;
+    if (isPointInAnyVillageChunk(world, x, y, 120)) return false;
     const minDist = strictDist ? GOBLIN_CAMP_MIN_VILLAGE_DIST : 940;
-    if (Math.hypot(x - vx, y - vy) < minDist) return false;
+    if (getNearestVillageDistance(world, x, y) < minDist) return false;
     if (isPointInWater(x, y, world.map, 95)) return false;
     if (isBridgeActive(world.map.bridge) && Math.hypot(x - world.map.bridge.x, y - world.map.bridge.y) < 220) {
       return false;
@@ -402,7 +401,7 @@ export function findGoblinTentSite(
         const y = Math.round(camp.centerY + Math.sin(angle) * radius * 0.78);
         if (x < 160 || x > world.map.width - 160) continue;
         if (y < MOUNTAIN_BAND_Y + 110 || y > world.map.height - 160) continue;
-        if (isPointInCentralChunk(x, y, 70, world.map)) continue;
+        if (isPointInAnyVillageChunk(world, x, y, 70)) continue;
         if (isPointInWater(x, y, world.map, 56)) continue;
         if (overlapsBuiltObjects(x, y, 'goblin_tent', world.structures, world.farmPlots)) {
           continue;
@@ -1016,7 +1015,9 @@ export function selectEligibleGoblinRaidVillage(
 
   for (const village of world.villages) {
     // Proteção a vilas jovens: vilas secundárias recém-fundadas (< 10 dias ou < 8 hab.) não sofrem raids
-    const isInitialVillage = village.id === world.villages[0]?.id;
+    const isInitialVillage =
+      village.id === world.villages[0]?.id ||
+      (typeof village.foundedDay === 'number' && village.foundedDay <= 1);
     const dayOfYear = world.time.seasonIndex * 7 + world.time.dayOfSeason;
     const daysSinceFounded =
       typeof village.foundedDay === 'number'
@@ -1271,6 +1272,10 @@ export function resolveAgentVsAgentAttack(
     isMagic?: boolean;
     isRanged?: boolean;
     isCivilianTool?: boolean;
+    isDuel?: boolean;
+    sameFactionOnly?: boolean;
+    extraAttackBonus?: number;
+    extraDamageBonus?: number;
     onHumanDamaged?: (victim: Agent, attacker: Agent) => void;
     onHumanKilled?: (victim: Agent, attacker: Agent) => void;
   },
@@ -1279,6 +1284,10 @@ export function resolveAgentVsAgentAttack(
   const isMagic = Boolean(options?.isMagic);
   const isRanged = Boolean(options?.isRanged);
   const isCivilianTool = Boolean(options?.isCivilianTool);
+  const isDuel = Boolean(options?.isDuel);
+  const sameFactionOnly = Boolean(options?.sameFactionOnly);
+  const extraAttackBonus = options?.extraAttackBonus ?? 0;
+  const extraDamageBonus = options?.extraDamageBonus ?? 0;
   if (defender.species === 'goblin') {
     goblinDevourChannelMap.delete(defender);
   }
@@ -1350,15 +1359,38 @@ export function resolveAgentVsAgentAttack(
     : (isBowAttack ? getRaceBowDamageBonus(attacker) : 0) +
       getRaceMeleeDamageBonus(attacker, !effectiveRanged && !isMagic);
 
-  const flankingAllies = world.agents.filter(
-    (other) =>
-      other.id !== attacker.id &&
-      other.alive &&
-      !other.unconscious &&
-      other.species === attacker.species &&
-      !other.isInsideHouse &&
-      Math.hypot(other.x - defender.x, other.y - defender.y) <= 95
-  ).length;
+  const flankingAllies = isDuel
+    ? 0
+    : world.agents.filter((other) => {
+        if (
+          other.id === attacker.id ||
+          !other.alive ||
+          other.unconscious ||
+          other.species !== attacker.species ||
+          other.isInsideHouse
+        ) {
+          return false;
+        }
+        if (sameFactionOnly) {
+          const sameVillage =
+            other.villageId === attacker.villageId && Boolean(attacker.villageId);
+          const alliedHuman =
+            attacker.species === 'human' &&
+            defender.species === 'human' &&
+            Boolean(other.villageId && attacker.villageId) &&
+            Boolean(
+              world.diplomacy &&
+                Object.values(world.diplomacy).some(
+                  (rel) =>
+                    rel.state === 'defensive_alliance' &&
+                    ((rel.villageAId === other.villageId && rel.villageBId === attacker.villageId) ||
+                      (rel.villageBId === other.villageId && rel.villageAId === attacker.villageId))
+                )
+            );
+          if (!sameVillage && !alliedHuman) return false;
+        }
+        return Math.hypot(other.x - defender.x, other.y - defender.y) <= 95;
+      }).length;
   const flankingAttackBonus = flankingAllies >= 1 ? 2 : 0;
   const attackBonus =
     (heroMetrics
@@ -1371,7 +1403,8 @@ export function resolveAgentVsAgentAttack(
     hobgoblinAuraBonus +
     banditLeaderBonus +
     (heroMetrics ? 0 : raceDarkAtk + raceBowAtk) +
-    flankingAttackBonus;
+    flankingAttackBonus +
+    extraAttackBonus;
   const baseAdvantage =
     (attacker.disadvantageTimer ?? 0) > 0
       ? ('disadvantage' as const)
@@ -1538,6 +1571,9 @@ export function resolveAgentVsAgentAttack(
   if (attacker.species === 'goblin' && attacker.lifeStage === 'child') {
     totalDamage = Math.max(1, Math.round(totalDamage * 0.6));
   }
+  if (extraDamageBonus !== 0) {
+    totalDamage = Math.max(1, totalDamage + extraDamageBonus);
+  }
 
   const defenderVillageId = defender.villageId || world.villages[0]?.id;
   const aliveHumansInVillage = world.agents.filter(
@@ -1565,7 +1601,7 @@ export function resolveAgentVsAgentAttack(
       return false;
     }
     const isRaidAttack = attacker.action === 'raiding' || attacker.goblinRaidState === 'raiding';
-    const isPeripheral = !isPointInCentralChunk(defender.x, defender.y, 40, world.map);
+    const isPeripheral = !isPointInAnyVillageChunk(world, defender.x, defender.y, 40);
     if (!isRaidAttack && !isPeripheral) return false;
 
     const isChildOrYouth = defender.lifeStage === 'child' || defender.lifeStage === 'youth';
@@ -1587,6 +1623,15 @@ export function resolveAgentVsAgentAttack(
     defender.unconscious = false;
     defender.deathSaves = undefined;
     defender.downedByLabel = undefined;
+    defender.downedByAgentId = null;
+    defender.vendettaMission = undefined;
+    defender.diplomaticMission = undefined;
+    if (defender.partyId) {
+      detachAgentFromParty(world, defender, {
+        notifyLossReason: 'captura em jaula goblin',
+        emitEvent,
+      });
+    }
     defender.hp = Math.max(2, Math.round(defender.maxHp * 0.25));
     defender.needs.health = Math.round((defender.hp / Math.max(1, defender.maxHp)) * 100);
     defender.action = 'captive';
@@ -1670,7 +1715,7 @@ export function resolveAgentVsAgentAttack(
     if (tryCaptureDefenderInGoblinCage()) {
       return { hit: true, damage: totalDamage, died: false };
     }
-    if (lowPopProtected) {
+    if (lowPopProtected || isDuel) {
       return { hit: true, damage: totalDamage, died: false };
     }
     const killedWhileDown = applyHitToUnconsciousAgent(defender, res.outcome === 'crit', world);
@@ -1745,7 +1790,7 @@ export function resolveAgentVsAgentAttack(
 
   let died = !lowPopProtected && defender.hp <= 0;
   if (died && defender.species === 'human') {
-    enterUnconsciousState(defender, world, attacker.name);
+    enterUnconsciousState(defender, world, attacker.name, undefined, attacker.id);
     if (tryCaptureDefenderInGoblinCage()) {
       return { hit: true, damage: totalDamage, died: false };
     }
@@ -2064,6 +2109,10 @@ function stepGoblinRaid(
   ) {
     raid.alertedVillage = true;
     raid.phase = 'skirmishing';
+    pushVillageHistory(
+      village,
+      `Ano ${world.time.year}: Incursão do ${camp.name} avançou sobre ${village.name}.`
+    );
     emitEvent?.(
       'raid',
       `Alerta na aldeia! Invasores do ${camp.name} avançam sobre ${village.name}!`,
@@ -2433,7 +2482,7 @@ export function stepRangedKiting(
   world: WorldState,
   options?: { kiteDist?: number; kiteSpeed?: number; chaseSpeed?: number }
 ): 'kiting' | 'closing' | 'hold' {
-  const kiteDist = options?.kiteDist ?? RANGED_KITE_DISTANCE;
+  const kiteDist = Math.min(options?.kiteDist ?? RANGED_KITE_DISTANCE, attackRange * 0.72);
   const kiteSpeed = options?.kiteSpeed ?? 54;
   const chaseSpeed = options?.chaseSpeed ?? 62;
   const dx = entity.x - targetX;
@@ -2638,7 +2687,9 @@ export function updateHumanDefenseVsGoblins(
         h.isInsideHouse ||
         h.inDungeonId ||
         h.personality !== 'Pacífico' ||
-        h.action === 'resting'
+        h.action === 'resting' ||
+        (h.action === 'eating' && h.needs.hunger >= 60) ||
+        h.needs.hunger >= 85
       ) {
         continue;
       }
@@ -2842,6 +2893,9 @@ export function updateHumanDefenseVsGoblins(
     const isMageDefender = human.guildClass === 'Mago';
     const range = usesRanged || isMageDefender ? 165 : 42;
     const dist = Math.hypot(targetEnemy.x - human.x, targetEnemy.y - human.y);
+    if (!isWorldCooldownTickManaged(world) && (human.combatCooldown ?? 0) > 0) {
+      human.combatCooldown = Math.max(0, (human.combatCooldown ?? 0) - dt);
+    }
 
     if (usesRanged || isMageDefender) {
       const moveState = isDefender
@@ -2940,7 +2994,7 @@ function findGoblinPatrolSpot(
       )
     );
     if (isPointInWater(x, y, world.map, 24)) continue;
-    if (isPointInCentralChunk(x, y, 40, world.map)) continue;
+    if (isPointInAnyVillageChunk(world, x, y, 40)) continue;
     if (tents.some((t) => Math.hypot(x - t.x, y - t.y) < 76)) continue;
     if (totemsAndBanners.some((s) => Math.hypot(x - s.x, y - s.y) < 42)) continue;
     return { x, y };

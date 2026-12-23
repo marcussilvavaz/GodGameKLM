@@ -13,6 +13,7 @@ import type {
 } from '../types/world';
 import { getWorldRules } from '../simulation/worldRules';
 import { getAgentRace, getRaceLabel } from '../simulation/races';
+import { ALL_DUNGEON_THEMES, getDungeonHighestVisitedFloor } from '../simulation/dungeons';
 
 export const CHATTER_MAX_LINE_LENGTH = 64;
 export const CHATTER_MIN_POOL_SIZE = 3;
@@ -218,10 +219,10 @@ export function extractChatterSummary(world: WorldState): ChatterWorldSummary {
     [...aliveHumans].sort((a, b) => (b.level ?? 1) - (a.level ?? 1))[0] ??
     null;
 
-  const deepestMap = world.deepestFloorByTheme;
-  const deepestFloor = deepestMap
-    ? Math.max(0, ...Object.values(deepestMap).map((n) => (Number.isFinite(n) ? Number(n) : 0)))
-    : 0;
+  const deepestFloor = Math.max(
+    0,
+    ...ALL_DUNGEON_THEMES.map((theme) => getDungeonHighestVisitedFloor(world, theme))
+  );
 
   const recentEvents: string[] = [];
   const seen = new Set<string>();

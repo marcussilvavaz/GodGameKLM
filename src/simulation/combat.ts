@@ -28,6 +28,7 @@ import { addAcquiredTrait, addDiaryEntry, hasInnateTrait } from './traits';
 import { notifyProtagonistEvent } from './protagonists';
 import { syncAgentEquipmentSlots } from './equipmentSets';
 import { clearHeirloomBreakFlag, notifyHeirloomBroken } from './lifeMilestones';
+import { isSacredProphet } from './lostGod';
 import {
   canAgentUseShield,
   canAgentUseWeaponKind,
@@ -139,7 +140,7 @@ export function canEquip(
     Partial<
       Pick<
         Agent,
-        'equipment' | 'profession' | 'heldItem' | 'guildClass' | 'guildRank' | 'race' | 'innateTraits'
+        'equipment' | 'profession' | 'heldItem' | 'guildClass' | 'guildRank' | 'race' | 'innateTraits' | 'species' | 'prophet'
       >
     >,
   item:
@@ -163,6 +164,13 @@ export function canEquip(
   const label = formatEquipRequirements(req);
   if (agent.lifeStage === 'child' || agent.lifeStage === 'youth') {
     return { ok: false, label: label || 'Req: Adulto', missing: ['Adulto'] };
+  }
+  if (item.slot === 'armor' && isSacredProphet(agent as Pick<Agent, 'species' | 'lifeStage' | 'prophet'>)) {
+    return {
+      ok: false,
+      label: 'Manto Sagrado',
+      missing: ['Manto Sagrado vinculado'],
+    };
   }
   const strictProficiency = options?.strictClassProficiency !== false;
 
@@ -427,8 +435,8 @@ export function enforceAgentEquipmentProficiency(
     }
   }
 
-  // 3. Sanitiza armadura incompatível com a proficiência de classe
-  if (strictProficiency && eq.armorTier !== 'none') {
+  // 3. Sanitiza armadura incompatível com a proficiência de classe (mantém Manto Sagrado do Profeta intacto)
+  if (strictProficiency && eq.armorTier !== 'none' && !isSacredProphet(agent)) {
     const currentCat = inferArmorCategory({
       armorCategory: eq.armorCategory,
       spriteKey: eq.armorSpriteKey,
@@ -515,12 +523,16 @@ export function getAgentDamageReduction(agent: Partial<Pick<Agent, 'equipment'>>
 }
 
 export function getAgentColdResist(
-  agent: Partial<Pick<Agent, 'equipment' | 'equipmentSlots'>>
+  agent: Partial<Pick<Agent, 'equipment' | 'equipmentSlots' | 'species' | 'lifeStage' | 'prophet'>>
 ): number {
   const eq = agent.equipment;
   const itemCold = eq && isEquipmentSlotIntact(agent, 'armor') ? (eq.armorBonuses?.coldResist ?? 0) : 0;
   const setCold = resolveIntactExplicitSetBonuses(agent).totals.coldResist;
-  return Math.max(0, Math.min(0.65, itemCold + setCold));
+  const baseCold = Math.max(0, Math.min(0.65, itemCold + setCold));
+  if (isSacredProphet(agent as Pick<Agent, 'species' | 'lifeStage' | 'prophet'>)) {
+    return Math.max(0.65, baseCold);
+  }
+  return baseCold;
 }
 
 export function getAgentMagicPowerBonus(
@@ -602,11 +614,11 @@ export function computeAgentMaxHp(
 
 export function getAgentEquipmentDefense(
   agent: Pick<Agent, 'profession' | 'lifeStage'> &
-    Partial<Pick<Agent, 'equipment' | 'heldItem'>>
+    Partial<Pick<Agent, 'equipment' | 'heldItem' | 'species' | 'prophet'>>
 ): { armorBonus: number; shieldBonus: number } {
   const eq = agent.equipment;
   const armorIntact = isEquipmentSlotIntact(agent, 'armor');
-  const armorBonus = !armorIntact
+  const rawArmorBonus = !armorIntact
     ? 0
     : eq?.armorTier === 'iron'
       ? 3
@@ -615,6 +627,9 @@ export function getAgentEquipmentDefense(
         : eq?.armorTier === 'wood'
           ? 1
           : 0;
+  const armorBonus = isSacredProphet(agent as Pick<Agent, 'species' | 'lifeStage' | 'prophet'>)
+    ? Math.max(3, rawArmorBonus)
+    : rawArmorBonus;
 
   const usesTwoHanded =
     isWeaponTwoHanded(eq?.weaponKind, eq?.weaponTwoHanded, eq?.weaponSpriteKey) ||
@@ -641,7 +656,12 @@ export function getAgentEquipmentDefense(
 
 export function computeAgentArmorClass(
   agent: Pick<Agent, 'stats' | 'profession' | 'lifeStage'> &
-    Partial<Pick<Agent, 'equipment' | 'equipmentSlots' | 'heldItem' | 'species' | 'level'>>
+    Partial<
+      Pick<
+        Agent,
+        'equipment' | 'equipmentSlots' | 'heldItem' | 'species' | 'level' | 'prophet' | 'inDungeonId'
+      >
+    >
 ): number {
   const agiMod = getStatModifier(agent.stats?.agi ?? 4);
   const { armorBonus, shieldBonus } = getAgentEquipmentDefense(agent);
@@ -649,7 +669,9 @@ export function computeAgentArmorClass(
 
   const eq = agent.equipment;
   const setBonuses = resolveIntactExplicitSetBonuses(agent).totals;
-  let rarityAcBonus = setBonuses.armorClassBonus + setBonuses.dodgeBonus;
+  const isProphet = isSacredProphet(agent as Pick<Agent, 'species' | 'lifeStage' | 'prophet'>);
+  const shadowProphetAc = isProphet && agent.prophet?.aspect === 'shadow' ? 1 : 0;
+  let rarityAcBonus = setBonuses.armorClassBonus + setBonuses.dodgeBonus + shadowProphetAc;
   if (eq && isEquipmentSlotIntact(agent, 'armor')) {
     rarityAcBonus += (eq.armorBonuses?.armorClassBonus ?? 0) + (eq.armorBonuses?.dodgeBonus ?? 0);
   }
@@ -663,6 +685,9 @@ export function computeAgentArmorClass(
   // Bandidos de nível baixo (Nv. 1–2) em couro nunca inflam para CA 17+
   if (agent.species === 'bandit' && (agent.level ?? 1) <= 2) {
     return Math.min(15, rawAc);
+  }
+  if (isProphet && !agent.inDungeonId) {
+    return Math.min(PRICE_ANCHORS.humanArmorClassSoftCap, rawAc);
   }
   return rawAc;
 }
@@ -700,6 +725,48 @@ export function applyAgentHpDelta(
   return agent.hp - prevHp;
 }
 
+export const POTION_TRIGGER_HP_RATIO = 0.45;
+export const POTION_HEAL_HP_RATIO = 0.35;
+export const POTION_SURFACE_COOLDOWN_SEC = 12;
+export const POTION_ACTION_COOLDOWN_SEC = 1.4;
+
+/**
+ * Tenta consumir automaticamente 1 poção de cura portátil (`bag.potions`) em combate:
+ * - Gatilho: `alive`, consciente e `hp <= maxHp * 0.45`.
+ * - Restaura `~35% maxHp` (clamp em `maxHp`), consome a ação (`combatCooldown = 1.4s`).
+ * - Superfície: respeita cooldown de `12s` (`potionCooldownSec`).
+ * - Masmorra: passa `ignoreSurfaceCooldown: true` e controla `máx. 1/sala` externamente.
+ */
+export function tryConsumeHealingPotion(
+  agent: Agent,
+  options?: { ignoreSurfaceCooldown?: boolean }
+): { used: boolean; healed: number; remaining: number } {
+  const potions = Math.max(0, Math.floor(agent.bag?.potions ?? 0));
+  if (!agent.alive || agent.unconscious || potions <= 0 || !agent.bag) {
+    return { used: false, healed: 0, remaining: potions };
+  }
+  const maxHp = Math.max(1, agent.maxHp);
+  if (agent.hp > maxHp * POTION_TRIGGER_HP_RATIO) {
+    return { used: false, healed: 0, remaining: potions };
+  }
+  if (!options?.ignoreSurfaceCooldown && (agent.potionCooldownSec ?? 0) > 0) {
+    return { used: false, healed: 0, remaining: potions };
+  }
+
+  const healAmt = Math.max(1, Math.round(maxHp * POTION_HEAL_HP_RATIO));
+  const healed = applyAgentHpDelta(agent, healAmt);
+  if (healed <= 0) {
+    return { used: false, healed: 0, remaining: potions };
+  }
+
+  agent.bag.potions = Math.max(0, potions - 1);
+  agent.combatCooldown = POTION_ACTION_COOLDOWN_SEC;
+  if (!options?.ignoreSurfaceCooldown) {
+    agent.potionCooldownSec = POTION_SURFACE_COOLDOWN_SEC;
+  }
+  return { used: true, healed: Math.round(healed), remaining: agent.bag.potions };
+}
+
 /**
  * Aplica cura válida e, se o agente estiver inconsciente e ficar com HP > 0,
  * encerra o estado de inconsciência e limpa os Death Saves de forma unificada.
@@ -722,6 +789,7 @@ export function reviveOrHealAgent(
     agent.unconsciousTimer = 0;
     agent.deathSaves = null;
     agent.downedByLabel = null;
+    agent.downedByAgentId = null;
     if (agent.action === 'unconscious') {
       agent.action = options?.reviveAction ?? 'wandering';
       agent.actionLabel = options?.reviveActionLabel ?? 'Recobrando forças';
@@ -729,6 +797,42 @@ export function reviveOrHealAgent(
     return { healed, wokeFromUnconscious: true };
   }
   return { healed, wokeFromUnconscious: false };
+}
+
+/**
+ * Predicado único (v0.37.2) que identifica se um agente está comprometido com uma máquina
+ * de estado exclusiva (expedição da Guilda, missão diplomática, duelo de vingança, masmorra,
+ * cativeiro, inconsciência ou oração sagrada) e não pode ser recrutado/interceptado por outra.
+ */
+export function isAgentBusyInExclusiveMission(agent: Agent): boolean {
+  return Boolean(
+    agent.partyId ||
+      agent.diplomaticMission ||
+      agent.vendettaMission ||
+      agent.inDungeonId ||
+      agent.captiveInStructureId ||
+      agent.unconscious ||
+      agent.action === 'praying'
+  );
+}
+
+/**
+ * Guarda transitória (0 bytes no save) indicando que `stepWorld` já está decrementando
+ * `combatCooldown` e `potionCooldownSec` centralmente 1× em `updateAgent`, evitando
+ * duplo decremento nos subsistemas enquanto preserva compatibilidade com testes unitários isolados.
+ */
+const cooldownManagedWorlds = new WeakSet<WorldState>();
+
+export function beginWorldCooldownTick(world: WorldState): void {
+  cooldownManagedWorlds.add(world);
+}
+
+export function endWorldCooldownTick(world: WorldState): void {
+  cooldownManagedWorlds.delete(world);
+}
+
+export function isWorldCooldownTickManaged(world: WorldState): boolean {
+  return cooldownManagedWorlds.has(world);
 }
 
 function getTraitStatDeltas(
@@ -1040,7 +1144,8 @@ export function enterUnconsciousState(
   agent: Agent,
   world: WorldState,
   attackerLabel = 'um golpe severo',
-  durationSeconds = UNCONSCIOUS_BASE_SECONDS
+  durationSeconds = UNCONSCIOUS_BASE_SECONDS,
+  attackerAgentId?: string | null
 ): void {
   if (!agent.alive || agent.species !== 'human' || agent.unconscious) return;
   agent.hp = 0;
@@ -1048,6 +1153,7 @@ export function enterUnconsciousState(
   agent.unconscious = true;
   agent.unconsciousTimer = durationSeconds;
   agent.downedByLabel = attackerLabel;
+  agent.downedByAgentId = attackerAgentId ?? null;
   agent.isInsideHouse = false;
   agent.action = 'unconscious';
   agent.actionLabel = 'Inconsciente';
@@ -1055,6 +1161,8 @@ export function enterUnconsciousState(
   agent.vy = 0;
   agent.targetPos = null;
   agent.targetId = null;
+  agent.speech = null;
+  agent.pendingReply = null;
   agent.deathSaves = {
     successes: 0,
     failures: 0,
@@ -1091,6 +1199,7 @@ export function recoverFromUnconscious(
   agent.unconsciousTimer = 0;
   agent.deathSaves = null;
   agent.downedByLabel = null;
+  agent.downedByAgentId = null;
   agent.action = 'wandering';
   agent.actionLabel = rescuerName ? `Socorrido por ${rescuerName}` : 'Recobrando forças';
   const healHp = Math.max(2, Math.round(agent.maxHp * 0.24));
@@ -1504,6 +1613,9 @@ export function resolveHeroAttackMetrics(
     getRaceMeleeDamageBonus(attacker, !isRanged);
   const sunbladeUndeadDamageBonus = sunbladeEquipped && options?.isTargetUndead ? 2 : 0;
 
+  const flameProphetBonus =
+    isSacredProphet(attacker) && attacker.prophet?.aspect === 'flame' ? 1 : 0;
+
   const attackBonus =
     attrMod +
     masteryBonus +
@@ -1511,6 +1623,7 @@ export function resolveHeroAttackMetrics(
     forgedAtkBonus +
     raceDarknessAtk +
     raceWeaponAtk +
+    flameProphetBonus +
     (hasInnateTrait(attacker, 'Vigoroso') && !usesAgi && !usesAst ? 1 : 0);
 
   const armorDmgBonus = isEquipmentSlotIntact(attacker, 'armor')
@@ -1523,6 +1636,7 @@ export function resolveHeroAttackMetrics(
     armorDmgBonus +
     setBonuses.damageBonus +
     raceWeaponDmg +
+    flameProphetBonus +
     (sunbladeEquipped ? 2 : 0) +
     sunbladeUndeadDamageBonus;
 
@@ -1546,6 +1660,93 @@ export function resolveHeroAttackMetrics(
     sunbladeEquipped,
     sunbladeUndeadDamageBonus,
     specialEffect: eq?.specialItem?.effect ?? null,
+  };
+}
+
+export interface AgentCombatBreakdown {
+  ac: number;
+  baseAc: number;
+  armorAcBonus: number;
+  shieldAcBonus: number;
+  agiAcMod: number;
+  setAndRarityAcBonus: number;
+  acSoftCapApplied: boolean;
+  maxHp: number;
+  attackBonus: number;
+  attackAttrCode: 'VIG' | 'AGI' | 'AST';
+  attrMod: number;
+  masteryBonus: number;
+  levelBonus: number;
+  damageDie: number;
+  damageBonus: number;
+  damageFormula: string;
+  magicPowerBonus: number;
+  magicPowerPct: number;
+  critMinRoll: number;
+  armorPiercing: number;
+  isRanged: boolean;
+  isTwoHanded: boolean;
+  weaponKind: WeaponKind;
+  sunbladeEquipped: boolean;
+}
+
+export function getAgentCombatBreakdown(agent: Agent): AgentCombatBreakdown {
+  const metrics = resolveHeroAttackMetrics(agent);
+  const { armorBonus: armorAcBonus, shieldBonus: shieldAcBonus } = getAgentEquipmentDefense(agent);
+  const agiAcMod = getStatModifier(agent.stats?.agi ?? 4);
+  const baseAc = 10 + armorAcBonus + shieldAcBonus + agiAcMod;
+  const eq = agent.equipment;
+  const setBonuses = resolveIntactExplicitSetBonuses(agent).totals;
+  const shadowProphetAc =
+    isSacredProphet(agent) && agent.prophet?.aspect === 'shadow' ? 1 : 0;
+  let rarityAcBonus = setBonuses.armorClassBonus + setBonuses.dodgeBonus + shadowProphetAc;
+  if (eq && isEquipmentSlotIntact(agent, 'armor')) {
+    rarityAcBonus += (eq.armorBonuses?.armorClassBonus ?? 0) + (eq.armorBonuses?.dodgeBonus ?? 0);
+  }
+  if (eq?.hasShield && isEquipmentSlotIntact(agent, 'shield')) {
+    rarityAcBonus += eq.shieldBonuses?.armorClassBonus ?? 0;
+  }
+  const ac = computeAgentArmorClass(agent);
+  const uncappedAc = baseAc + Math.max(0, rarityAcBonus);
+  const acSoftCapApplied = ac < uncappedAc;
+  const maxHp = computeAgentMaxHp(agent);
+  const isTwoHanded =
+    isWeaponTwoHanded(eq?.weaponKind, eq?.weaponTwoHanded, eq?.weaponSpriteKey) ||
+    agent.heldItem === 'bow' ||
+    agent.heldItem === 'crossbow' ||
+    agent.heldItem === 'greataxe';
+  const attackAttrCode: 'VIG' | 'AGI' | 'AST' = metrics.usesAst
+    ? 'AST'
+    : metrics.usesAgi
+      ? 'AGI'
+      : 'VIG';
+  const damageFormula = `1d${metrics.baseDie}${metrics.damageBonus >= 0 ? `+${metrics.damageBonus}` : metrics.damageBonus}`;
+
+  return {
+    ac,
+    baseAc,
+    armorAcBonus,
+    shieldAcBonus,
+    agiAcMod,
+    setAndRarityAcBonus: rarityAcBonus,
+    acSoftCapApplied,
+    maxHp,
+    attackBonus: metrics.attackBonus,
+    attackAttrCode,
+    attrMod: metrics.attrMod,
+    masteryBonus: metrics.masteryBonus,
+    levelBonus: metrics.levelBonus,
+    damageDie: metrics.baseDie,
+    damageBonus: metrics.damageBonus,
+    damageFormula,
+    magicPowerBonus: metrics.magicPowerBonus,
+    magicPowerPct: Math.round(metrics.magicPowerBonus * 100),
+    critMinRoll: metrics.critMinRoll,
+    armorPiercing: metrics.armorPiercing,
+    isRanged: metrics.isRanged,
+    isTwoHanded,
+    weaponKind: metrics.weapon,
+    sunbladeEquipped: metrics.sunbladeEquipped,
   };
 }
 

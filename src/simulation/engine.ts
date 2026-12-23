@@ -22,14 +22,16 @@ import type {
 } from '../types/world';
 import {
   arePointsSameSideOfRiver,
+  CHUNK_HEIGHT,
+  CHUNK_WIDTH,
   createRng,
   generateValley,
   getBridgeCrossingAxis,
   getChunkBiomeAt,
   getRiverSignedDistance,
   isBridgeActive,
-  isPointInCentralChunk,
   isPointInRiver,
+  isPointInAnyVillageChunk,
   isPointInWater,
   isPointOnBridge,
   isRiverHorizontal,
@@ -52,6 +54,7 @@ import {
   HUT_WOOD_COST,
   MAX_VILLAGE_HOUSES,
   pickHouseStyle,
+  pushVillageHistory,
   rollAdultBeardStyle,
   STONE_HOUSE_CAPACITY,
   UPGRADE_WOOD_COST,
@@ -81,12 +84,20 @@ import {
   updateCouncilsAndSplitsDaily,
 } from './council';
 import {
+  areVillagesAtWar,
   maybeSpawnRacialSettlementDaily,
   spawnRacialSettlement,
   stepDiplomaticMissions,
   stepInterVillageCaravans,
   updateDiplomacyDaily,
 } from './diplomacy';
+import {
+  evaluateBloodFeudDuelsDaily,
+  expireDesecratedStatuesDaily,
+  stepStatuePurificationByProphets,
+  stepVendettaMissions,
+  stepWildernessWarEncounters,
+} from './warfareEthics';
 import {
   getRaceForgeSpeedMultiplier,
   getRaceGatherBonus,
@@ -129,6 +140,16 @@ import {
   maybeGeneratePrayerDaily,
   pruneExpiredPrayers,
 } from './prayers';
+import {
+  canSafelyPilgrimageToStatue,
+  ensureLostGodStatuesInWorld,
+  findNearestSafeStatueForAgent,
+  hasVillageDiscoveredLostGod,
+  isSacredProphet,
+  processLostGodSuccessionDaily,
+  tryCompleteSilentSuccessionAtStatue,
+  updateLostGodDiscovery,
+} from './lostGod';
 import { stepAgentDailyLife } from './dailyLife';
 import {
   stepAgentLifeMilestones,
@@ -149,11 +170,14 @@ import {
   HUNTER_RETREAT_HEALTH_PCT,
   SPEAR_HUNTER_RANGE,
   applyAgentHpDelta,
+  beginWorldCooldownTick,
   computeAgentMaxHp,
+  endWorldCooldownTick,
   getAgentColdResist,
   getAnimalCombatProfile,
   getHunterWeapon,
   grantCharacterXp,
+  isWorldCooldownTickManaged,
   pushCombatTextCue,
   recoverFromUnconscious,
   resolveAgentWeaponAttack,
@@ -274,6 +298,7 @@ import {
   HERBALIST_HUT_WOOD_COST,
   MAX_HERBALIST_HERBS,
   MAX_HERBALIST_MEDICINE,
+  MAX_HERBALIST_POTIONS,
   shouldUseHerbalistMedicine,
   startHerbalistHutConstruction,
   stepAgentHealthCondition,
@@ -423,8 +448,8 @@ export function createWorldState(
   const isFourKingdoms = valleyOptions?.startingMode === 'four_kingdoms';
   if (isFourKingdoms) {
     const kingdomRng = createRng((actualSeed ^ 0x4b1d9c37) >>> 0);
-    const startingRaces: Array<{ race: 'elf' | 'dwarf' | 'orc'; focus: 'trade' | 'defense' | 'expansion' }> = [
-      { race: 'elf', focus: 'trade' },
+    const startingRaces: Array<{ race: 'elf' | 'dwarf' | 'orc'; focus: 'balanced' | 'trade' | 'defense' | 'expansion' }> = [
+      { race: 'elf', focus: 'balanced' },
       { race: 'dwarf', focus: 'defense' },
       { race: 'orc', focus: 'expansion' },
     ];
@@ -461,6 +486,7 @@ export function createWorldState(
 
   hydratePeripheralWorld(world);
   ensureWildHerbPatches(world, createRng((actualSeed ^ 0x6a11) >>> 0));
+  ensureLostGodStatuesInWorld(world);
   world.pendingEffects.length = 0;
   world.pendingSounds.length = 0;
 
@@ -487,29 +513,65 @@ export function classifyWorldEventMilestone(
   if (type === 'settlement') {
     return (
       lower.includes('bando fundador') ||
+      lower.includes('quatro reinos') ||
       lower.includes('sobreviventes errantes') ||
-      lower.includes('viajante perdido')
+      lower.includes('viajante perdido') ||
+      lower.includes('cisão orgânica') ||
+      lower.includes('declaração de guerra') ||
+      lower.includes('tratado de paz') ||
+      lower.includes('pacto comercial') ||
+      lower.includes('aliança defensiva') ||
+      lower.includes('aliança') ||
+      lower.includes('fundaram') ||
+      lower.includes('assentamento') ||
+      lower.includes('profan') ||
+      lower.includes('purific') ||
+      lower.includes('duelo de vingança') ||
+      lower.includes('wergild')
     );
   }
   if (type === 'construction') {
+    const isSiteOpening =
+      lower.includes('canteiro') ||
+      lower.includes('iniciou a reforma') ||
+      lower.includes('começou a escavar') ||
+      lower.includes('iniciou a ampliação');
+    if (isSiteOpening) return false;
     return (
       lower.includes('forja') ||
+      lower.includes('forjou') ||
       lower.includes('guilda') ||
-      lower.includes('barraquinha') ||
-      lower.includes('casa de pedra')
+      lower.includes('[raro]') ||
+      lower.includes('[lendário]')
     );
   }
   if (type === 'death') {
     const isProtagonist = Boolean(
       target?.agentId && world.protagonistIds.includes(target.agentId)
     );
+    const targetAgent = target?.agentId
+      ? world.agents.find((a) => a.id === target.agentId)
+      : undefined;
+    const isNotableRole = Boolean(
+      targetAgent &&
+        (targetAgent.prophet ||
+          targetAgent.councilRole ||
+          (targetAgent.clanId &&
+            (world.clans ?? []).some((c) => c.leaderId === targetAgent.id)))
+    );
     return (
       isProtagonist ||
+      isNotableRole ||
       lower.includes('lich') ||
       lower.includes('dragão') ||
       lower.includes('golem') ||
       lower.includes('rei slime') ||
-      lower.includes('líder')
+      lower.includes('líder') ||
+      lower.includes('chefe') ||
+      lower.includes('marechal') ||
+      lower.includes('profeta') ||
+      lower.includes('iluminado') ||
+      lower.includes('no andar ')
     );
   }
   if (type === 'monster') {
@@ -526,26 +588,47 @@ export function classifyWorldEventMilestone(
   if (type === 'raid') {
     return (
       lower.includes('ataque') ||
+      lower.includes('invasores') ||
       lower.includes('dispersado') ||
       lower.includes('recuam') ||
+      lower.includes('dizimado') ||
+      lower.includes('desmantelado') ||
       lower.includes('ritual') ||
       lower.includes('libert')
     );
   }
   if (type === 'dungeon') {
     return (
+      lower.includes('desceu') ||
+      lower.includes('alcançou o andar') ||
+      lower.includes('novo recorde') ||
+      lower.includes('rompeu o recorde') ||
+      lower.includes('extraiu') ||
+      lower.includes('recuou') ||
+      lower.includes('aniquilad') ||
+      lower.includes('dizimad') ||
       lower.includes('lâmina solar') ||
       lower.includes('limpou') ||
       lower.includes('covil') ||
       lower.includes('lendári')
     );
   }
+  if (type === 'divine') {
+    return true;
+  }
   if (type === 'guild') {
+    if (lower.startsWith('mural da guilda:')) {
+      return false;
+    }
     return (
       lower.includes('lâmina solar') ||
       lower.includes('prata') ||
       lower.includes('ouro') ||
-      lower.includes('triunfante')
+      lower.includes('triunfante') ||
+      lower.includes('guilda dos aventureiros') ||
+      lower.includes('salão da guilda') ||
+      lower.includes('contrato do jogador') ||
+      (lower.includes('contrato') && lower.includes('concluído'))
     );
   }
   return false;
@@ -667,10 +750,19 @@ export function pruneWorldHistoryDaily(world: WorldState): {
       for (const id of kinIds) {
         livingKinIds.add(id);
       }
-      for (const [targetId, rel] of Object.entries(agent.relationships)) {
+      const relEntries = Object.entries(agent.relationships);
+      for (const [targetId, rel] of relEntries) {
+        if (rel.lastFriction && world.time.totalDays - rel.lastFriction.day > 30 && rel.affinity > -15) {
+          delete rel.lastFriction;
+        }
         if (kinIds.has(targetId) || protagonistSet.has(targetId)) continue;
         const target = agentById.get(targetId);
-        if (!target || target.alive || target.isProtagonist) continue;
+        if (!target) {
+          delete agent.relationships[targetId];
+          prunedRelationships += 1;
+          continue;
+        }
+        if (target.alive || target.isProtagonist) continue;
         const yearsDead = world.time.year - (target.deathYear ?? 1);
         const isWeakStranger =
           yearsDead > 3 && rel.relation === 'stranger' && Math.abs(rel.affinity) < 25;
@@ -678,6 +770,29 @@ export function pruneWorldHistoryDaily(world: WorldState): {
           yearsDead > 15 && rel.relation !== 'partner';
         if (isWeakStranger || isAncientNonKin) {
           delete agent.relationships[targetId];
+          prunedRelationships += 1;
+        }
+      }
+      const remainingEntries = Object.entries(agent.relationships);
+      const MAX_LIVING_RELS = 28;
+      if (remainingEntries.length > MAX_LIVING_RELS) {
+        remainingEntries.sort((aEntry, bEntry) => {
+          const [idA, rA] = aEntry;
+          const [idB, rB] = bEntry;
+          const scoreA =
+            (kinIds.has(idA) || protagonistSet.has(idA) ? 1000 : 0) +
+            (rA.relation !== 'stranger' ? 200 : 0) +
+            (rA.lastFriction ? 80 : 0) +
+            Math.abs(rA.affinity);
+          const scoreB =
+            (kinIds.has(idB) || protagonistSet.has(idB) ? 1000 : 0) +
+            (rB.relation !== 'stranger' ? 200 : 0) +
+            (rB.lastFriction ? 80 : 0) +
+            Math.abs(rB.affinity);
+          return scoreB - scoreA;
+        });
+        for (let ri = MAX_LIVING_RELS; ri < remainingEntries.length; ri++) {
+          delete agent.relationships[remainingEntries[ri][0]];
           prunedRelationships += 1;
         }
       }
@@ -931,6 +1046,8 @@ export function isPointInWilderness(
   return true;
 }
 
+export { isPointInAnyVillageChunk };
+
 /**
  * Escolhe um slot radial limpo ao redor da elipse externa dos troncos da fogueira
  * (anel interno de 8 slots + 2º anel externo de 12 slots quando o interno fica cheio),
@@ -1161,7 +1278,7 @@ function pickRestDestination(
 
   // 0. Se estiver longe da aldeia, prioriza descansar no Posto Avançado mais próximo (seguro contra emboscadas)
   if (Math.hypot(agent.x - village.centerX, agent.y - village.centerY) > 500) {
-    const outpost = findNearestOutpostShelter(world, agent.x, agent.y);
+    const outpost = findNearestOutpostShelter(world, agent.x, agent.y, undefined, agent.villageId);
     if (outpost) {
       return {
         x: outpost.x + (agent.x < outpost.x ? -24 : 24),
@@ -1394,12 +1511,6 @@ function tryAssignBuilding(
       variant: houseNum % 3,
     };
     world.structures.push(newHouse);
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} abriu um canteiro de obras para erguer ${newHouse.name}.`,
-      { structureId: newHouse.id, x: newHouse.x, y: newHouse.y }
-    );
 
     agent.action = 'building';
     agent.actionLabel = `Construindo ${newHouse.name}`;
@@ -1449,13 +1560,6 @@ function tryAssignBuilding(
         exitHouseIfInside(world, res);
       }
     }
-
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} iniciou a reforma do ${upgradeCandidate.name} para Casa de Madeira.`,
-      { structureId: upgradeCandidate.id, x: upgradeCandidate.x, y: upgradeCandidate.y }
-    );
 
     agent.action = 'building';
     agent.actionLabel = `Reformando ${upgradeCandidate.name}`;
@@ -1511,12 +1615,6 @@ function tryAssignBuilding(
       variant: 0,
     };
     world.structures.push(newWell);
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} começou a escavar o ${newWell.name}.`,
-      { structureId: newWell.id, x: newWell.x, y: newWell.y }
-    );
     agent.action = 'building';
     agent.actionLabel = `Construindo ${newWell.name}`;
     agent.heldItem = 'hammer';
@@ -1579,12 +1677,6 @@ function tryAssignBuilding(
       stallCraftedItems: [],
     };
     world.structures.push(newStall);
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} abriu um canteiro para erguer a ${newStall.name}.`,
-      { structureId: newStall.id, x: newStall.x, y: newStall.y }
-    );
     agent.action = 'building';
     agent.actionLabel = `Construindo ${newStall.name}`;
     agent.heldItem = 'hammer';
@@ -1637,12 +1729,6 @@ function tryAssignBuilding(
       forgeWorkProgress: 0,
     };
     world.structures.push(newForge);
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} abriu um canteiro para erguer a ${newForge.name}!`,
-      { structureId: newForge.id, x: newForge.x, y: newForge.y }
-    );
     agent.action = 'building';
     agent.actionLabel = `Construindo ${newForge.name}`;
     agent.heldItem = 'hammer';
@@ -1671,12 +1757,6 @@ function tryAssignBuilding(
     existingForge.complete = false;
     existingForge.targetLevel = 2;
     existingForge.buildProgress = 6;
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} iniciou a ampliação in-place da ${existingForge.name} para Forja Rúnica (Nv.2)!`,
-      { structureId: existingForge.id, x: existingForge.x, y: existingForge.y }
-    );
     agent.action = 'building';
     agent.actionLabel = `Reformando ${existingForge.name}`;
     agent.heldItem = 'hammer';
@@ -1731,12 +1811,6 @@ function tryAssignBuilding(
       lastQuestRefreshDay: world.time.totalDays,
     };
     world.structures.push(newGuild);
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} abriu um canteiro para erguer a ${newGuild.name}!`,
-      { structureId: newGuild.id, x: newGuild.x, y: newGuild.y }
-    );
     agent.action = 'building';
     agent.actionLabel = `Construindo ${newGuild.name}`;
     agent.heldItem = 'hammer';
@@ -1765,12 +1839,6 @@ function tryAssignBuilding(
     existingGuild.complete = false;
     existingGuild.targetLevel = 2;
     existingGuild.buildProgress = 6;
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} iniciou a ampliação in-place da ${existingGuild.name} para Salão da Guilda (Nv.2)!`,
-      { structureId: existingGuild.id, x: existingGuild.x, y: existingGuild.y }
-    );
     agent.action = 'building';
     agent.actionLabel = `Reformando ${existingGuild.name}`;
     agent.heldItem = 'hammer';
@@ -1810,12 +1878,6 @@ function tryAssignBuilding(
     if (!canBuildHerbalistHut) return false;
     const hut = startHerbalistHutConstruction(world, village, rng);
     if (!hut) return false;
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} abriu um canteiro para erguer a ${hut.name}!`,
-      { structureId: hut.id, x: hut.x, y: hut.y }
-    );
     agent.action = 'building';
     agent.actionLabel = `Construindo ${hut.name}`;
     agent.heldItem = 'hammer';
@@ -1845,12 +1907,6 @@ function tryAssignBuilding(
     if (!canBuildWatchtower) return false;
     const tower = startWatchtowerConstruction(world, village, rng);
     if (!tower) return false;
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} abriu um canteiro para erguer a ${tower.name}!`,
-      { structureId: tower.id, x: tower.x, y: tower.y }
-    );
     agent.action = 'building';
     agent.actionLabel = `Construindo ${tower.name}`;
     agent.heldItem = 'hammer';
@@ -2017,12 +2073,6 @@ function tryAssignBuilding(
         exitHouseIfInside(world, res);
       }
     }
-    pushWorldEvent(
-      world,
-      'construction',
-      `${agent.name} iniciou a reforma da ${stoneUpgradeCandidate.name} para Casa de Pedra.`,
-      { structureId: stoneUpgradeCandidate.id, x: stoneUpgradeCandidate.x, y: stoneUpgradeCandidate.y }
-    );
     agent.action = 'building';
     agent.actionLabel = `Reformando ${stoneUpgradeCandidate.name}`;
     agent.heldItem = 'hammer';
@@ -2218,11 +2268,20 @@ function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): v
         agent.actionTimer = 2.4;
         return;
       }
-      if (agent.needs.hunger < 74) {
+      const distToHomeVillage = Math.hypot(agent.x - village.centerX, agent.y - village.centerY);
+      if (
+        agent.needs.hunger < 88 ||
+        (distToHomeVillage > 600 && (agent.needs.hunger < 92 || village.food <= 0))
+      ) {
         const isSameSideOfRiver = (tx: number, ty: number): boolean =>
           arePointsSameSideOfRiver(agent.x, agent.y, tx, ty, world.map);
-        if (agent.lifeStage === 'adult' && world.discoveries.tools) {
-          const wildPrey = findNearestHuntableAnimal(world, agent.x, agent.y, 320);
+        const searchRadius = distToHomeVillage > 600 ? 520 : 320;
+        if (
+          agent.lifeStage === 'adult' &&
+          world.discoveries.tools &&
+          (agent.needs.hunger < 88 || village.food <= 0)
+        ) {
+          const wildPrey = findNearestHuntableAnimal(world, agent.x, agent.y, searchRadius);
           if (
             wildPrey &&
             isSameSideOfRiver(wildPrey.x, wildPrey.y) &&
@@ -2243,9 +2302,11 @@ function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): v
         if (
           wildForage &&
           isSameSideOfRiver(wildForage.x, wildForage.y) &&
-          Math.hypot(wildForage.x - agent.x, wildForage.y - agent.y) <= 320
+          Math.hypot(wildForage.x - agent.x, wildForage.y - agent.y) <= searchRadius
         ) {
           const isFruitTree = wildForage.kind === 'fruit_tree';
+          const keepingSameForage =
+            agent.action === 'foraging' && agent.targetId === wildForage.id;
           agent.action = 'foraging';
           agent.actionLabel = 'Colhendo frutos em campo';
           agent.heldItem = 'basket';
@@ -2254,12 +2315,26 @@ function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): v
             x: wildForage.x + (agent.x < wildForage.x ? (isFruitTree ? -28 : -20) : isFruitTree ? 28 : 20),
             y: wildForage.y + (isFruitTree ? 12 : 8),
           };
-          agent.actionTimer = 0;
+          if (!keepingSameForage) {
+            agent.actionTimer = 0;
+          }
           return;
         }
       }
     }
 
+    if (agent.needs.hunger >= 90 && (agent.bag?.travelRations ?? 0) > 0) {
+      const bag = ensureAgentBag(agent);
+      bag.travelRations = Math.max(0, (bag.travelRations ?? 0) - 1);
+      agent.needs.hunger = Math.max(0, agent.needs.hunger - 35);
+      agent.action = 'eating';
+      agent.actionLabel = 'Comendo ração de viagem';
+      agent.heldItem = 'food';
+      agent.targetId = null;
+      agent.targetPos = null;
+      agent.actionTimer = 2.4;
+      return;
+    }
     if (agent.carryingFood > 0) {
       agent.action = 'eating';
       agent.actionLabel = 'Comendo provisões';
@@ -2285,12 +2360,29 @@ function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): v
       agent.actionTimer = 0;
       return;
     }
-    if (village.food > 0) {
+    const distToHomeV = Math.hypot(agent.x - village.centerX, agent.y - village.centerY);
+    const effectiveVillage =
+      distToHomeV > 700
+        ? world.villages
+            .filter(
+              (v) =>
+                v.food > 0 &&
+                !areVillagesAtWar(world, village.id, v.id) &&
+                Math.hypot(agent.x - v.centerX, agent.y - v.centerY) <= 850
+            )
+            .sort(
+              (a, b) =>
+                Math.hypot(agent.x - a.centerX, agent.y - a.centerY) -
+                Math.hypot(agent.x - b.centerX, agent.y - b.centerY)
+            )[0] ?? village
+        : village;
+    if (effectiveVillage.food > 0) {
+      const effectiveCampfire = getCampfire(world, effectiveVillage.id);
       agent.action = 'eating';
-      agent.actionLabel = campfire ? 'Indo comer na fogueira' : 'Indo comer no acampamento';
+      agent.actionLabel = effectiveCampfire ? 'Indo comer na fogueira' : 'Indo comer no acampamento';
       agent.heldItem = night && world.discoveries.fire ? 'torch' : 'none';
-      agent.targetId = campfire?.id ?? null;
-      agent.targetPos = pickCampfireSlot(world, village, campfire, agent);
+      agent.targetId = effectiveCampfire?.id ?? null;
+      agent.targetPos = pickCampfireSlot(world, effectiveVillage, effectiveCampfire, agent);
       agent.actionTimer = 0;
       return;
     }
@@ -2531,7 +2623,11 @@ function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): v
 
   if (intent === 'herbalism') {
     const hut = getCompletedHerbalistHut(world, village.id);
-    if (hut && (hut.medicineStock ?? 0) < MAX_HERBALIST_MEDICINE) {
+    if (
+      hut &&
+      ((hut.medicineStock ?? 0) < MAX_HERBALIST_MEDICINE ||
+        (hut.potionStock ?? 0) < MAX_HERBALIST_POTIONS)
+    ) {
       if ((agent.carryingHerbs ?? 0) > 0 || (hut.herbStock ?? 0) >= 2) {
         agent.action = 'herbalism';
         agent.actionLabel = 'Preparando remédios na Botica';
@@ -2569,6 +2665,40 @@ function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): v
       agent.targetId = stone.id;
       agent.targetPos = { x: stone.x + (agent.x < stone.x ? -20 : 20), y: stone.y + 14 };
       agent.actionTimer = 3.5;
+      return;
+    }
+  }
+
+  // Oração e peregrinação segura às Estátuas do Deus Perdido (somente após descoberta pela vila)
+  if (
+    agent.lifeStage !== 'child' &&
+    hasVillageDiscoveredLostGod(village, world) &&
+    ((world.pendingPrayers ?? []).some((p) => p.agentId === agent.id) ||
+      ((isSacredProphet(agent) || agent.acquiredTraits.includes('Devoto')) &&
+        intent === 'socializing' &&
+        rng() < 0.35) ||
+      (intent === 'wandering' && rng() < (isSacredProphet(agent) ? 0.28 : 0.08)))
+  ) {
+    const safeStatue = findNearestSafeStatueForAgent(agent, world, village);
+    if (safeStatue) {
+      agent.action = 'praying';
+      agent.actionLabel = `Peregrinando até ${safeStatue.name}`;
+      agent.heldItem = 'none';
+      agent.targetId = safeStatue.id;
+      agent.targetPos = {
+        x: safeStatue.x + (agent.x < safeStatue.x ? -28 : 28),
+        y: safeStatue.y + 18,
+      };
+      agent.actionTimer = 4.2;
+      return;
+    }
+    if ((world.pendingPrayers ?? []).some((p) => p.agentId === agent.id) || isSacredProphet(agent)) {
+      agent.action = 'praying';
+      agent.actionLabel = campfire ? 'Rezando junto à fogueira' : 'Rezando na aldeia';
+      agent.heldItem = 'none';
+      agent.targetId = campfire?.id ?? null;
+      agent.targetPos = pickCampfireSlot(world, village, campfire, agent);
+      agent.actionTimer = 3.8;
       return;
     }
   }
@@ -3171,6 +3301,8 @@ function updateAgent(
     agent.vy = 0;
     agent.isInsideHouse = false;
     agent.heldItem = 'none';
+    agent.speech = null;
+    agent.pendingReply = null;
     const outcome = stepUnconsciousAgent(agent, simDt, world, rng);
     if (outcome === 'died') {
       agent.alive = false;
@@ -3226,7 +3358,7 @@ function updateAgent(
           a.action !== 'defending' &&
           Math.hypot(a.x - agent.x, a.y - agent.y) <= 34
       );
-      if (nearbyHelper && (nearbyHelper.profession === 'Curandeiro' || isPointInCentralChunk(agent.x, agent.y, 0, world.map))) {
+      if (nearbyHelper && (nearbyHelper.profession === 'Curandeiro' || isPointInAnyVillageChunk(world, agent.x, agent.y))) {
         agent.deathSaves.stable = true;
         agent.actionLabel = 'Estabilizado por aliado';
         if (nearbyHelper.profession === 'Curandeiro') {
@@ -3324,14 +3456,20 @@ function updateAgent(
     : hasInnateTrait(agent, 'Preguiçoso')
       ? 1.15
       : 1.0;
+  const prophetNatureFactor =
+    isSacredProphet(agent) && agent.prophet?.aspect === 'nature' ? 0.85 : 1.0;
   const energyDrain =
     (agent.action === 'resting' || agent.action === 'socializing'
       ? 0
-      : isWorking
-        ? 1.0
-        : agent.action === 'wandering'
-          ? 0.36
-          : 0.6) * staminaFactor;
+      : agent.action === 'praying'
+        ? 0.2
+        : isWorking
+          ? 1.0
+          : agent.action === 'wandering'
+            ? 0.36
+            : 0.6) *
+    staminaFactor *
+    prophetNatureFactor;
 
   if ((agent.healCooldown ?? 0) > 0) {
     agent.healCooldown = Math.max(0, (agent.healCooldown ?? 0) - simDt);
@@ -3351,12 +3489,36 @@ function updateAgent(
   if ((agent.disadvantageTimer ?? 0) > 0) {
     agent.disadvantageTimer = Math.max(0, (agent.disadvantageTimer ?? 0) - simDt);
   }
+  if ((agent.combatCooldown ?? 0) > 0) {
+    agent.combatCooldown = Math.max(0, (agent.combatCooldown ?? 0) - simDt);
+  }
+  if ((agent.potionCooldownSec ?? 0) > 0) {
+    agent.potionCooldownSec = Math.max(0, (agent.potionCooldownSec ?? 0) - simDt);
+  }
 
   agent.needs.hunger = Math.min(100, agent.needs.hunger + hungerRate * simDt);
   agent.needs.energy = Math.max(0, agent.needs.energy - energyDrain * simDt);
 
-  if (agent.needs.hunger >= 95) {
-    agent.needs.health = Math.max(0, agent.needs.health - 3.6 * simDt);
+  if (!agent.unconscious && agent.needs.hunger >= 95) {
+    const targetStruct =
+      agent.action === 'eating' && agent.targetId
+        ? world.structures.find((s) => s.id === agent.targetId)
+        : undefined;
+    const eatingTargetVillage =
+      targetStruct && targetStruct.villageId
+        ? world.villages.find((v) => v.id === targetStruct.villageId)
+        : village;
+    const eatingHasFood =
+      agent.action === 'eating' &&
+      (!agent.targetPos ||
+        agent.carryingFood > 0 ||
+        (targetStruct?.kind === 'market_stall' && (targetStruct.stallFood ?? 0) > 0) ||
+        (Boolean(eatingTargetVillage) &&
+          !areVillagesAtWar(world, village.id, eatingTargetVillage!.id) &&
+          eatingTargetVillage!.food > 0));
+    if (!eatingHasFood) {
+      agent.needs.health = Math.max(0, agent.needs.health - 3.6 * simDt);
+    }
   } else if (
     !agent.condition &&
     !agent.unconscious &&
@@ -3422,7 +3584,7 @@ function updateAgent(
     );
     return;
   }
-  if (agent.needs.health <= 0) {
+  if (!agent.unconscious && agent.needs.health <= 0) {
     const condKind = agent.condition?.kind;
     const isStarvation = agent.needs.hunger >= 95 && !condKind;
     const deathCause =
@@ -3494,7 +3656,7 @@ function updateAgent(
 
   // Blindagem de partyId e missão diplomática (v0.25.3 / v0.28.0c): mantém necessidades vitais passivas, timers e morte/inconsciência,
   // delegando integralmente movimento, descanso, fuga e combate ao stepAdventurerParties / diplomacy.
-  if (agent.partyId || agent.diplomaticMission) {
+  if (agent.partyId || agent.diplomaticMission || agent.vendettaMission) {
     return;
   }
 
@@ -3596,7 +3758,32 @@ function updateAgent(
         );
         if (dist <= 24) {
           agent.targetPos = null;
-          const marketStall = getCompletedMarketStall(world, village.id);
+          const targetStruct = agent.targetId
+            ? world.structures.find((s) => s.id === agent.targetId)
+            : undefined;
+          const targetVillage =
+            (targetStruct?.villageId
+              ? world.villages.find((v) => v.id === targetStruct.villageId)
+              : undefined) ??
+            world.villages
+              .filter(
+                (v) =>
+                  !areVillagesAtWar(world, village.id, v.id) &&
+                  Math.hypot(agent.x - v.centerX, agent.y - v.centerY) <= 320
+              )
+              .sort(
+                (a, b) =>
+                  Math.hypot(agent.x - a.centerX, agent.y - a.centerY) -
+                  Math.hypot(agent.x - b.centerX, agent.y - b.centerY)
+              )[0] ??
+            village;
+          const eatingVillage = areVillagesAtWar(world, village.id, targetVillage.id)
+            ? village
+            : targetVillage;
+          const marketStall =
+            targetStruct?.kind === 'market_stall'
+              ? targetStruct
+              : getCompletedMarketStall(world, eatingVillage.id);
           if (agent.carryingFood > 0) {
             agent.carryingFood -= 1;
             if (agent.carryingFood <= 0) {
@@ -3617,10 +3804,13 @@ function updateAgent(
             agent.needs.energy = Math.min(100, agent.needs.energy + 8);
             agent.needs.health = Math.min(100, agent.needs.health + 5);
             syncAgentHpFromHealthPct(agent);
-          } else if (village.food > 0) {
-            village.food -= 1;
+          } else if (eatingVillage.food > 0) {
+            eatingVillage.food -= 1;
             agent.heldItem = 'food';
-            agent.actionLabel = 'Comendo junto à fogueira';
+            agent.actionLabel =
+              eatingVillage.id === village.id
+                ? 'Comendo junto à fogueira'
+                : `Comendo em ${eatingVillage.name}`;
             agent.actionTimer = 2.6;
           } else {
             chooseNextAction(world, agent, rng);
@@ -3642,6 +3832,17 @@ function updateAgent(
     }
 
     case 'resting': {
+      // Nunca deixar aldeão morrer de fome extrema indo/ficando em abrigo quando há comida na vila ou ração na bolsa
+      if (
+        agent.needs.hunger >= 90 &&
+        !agent.unconscious &&
+        (village.food > 0 || (agent.bag?.travelRations ?? 0) > 0)
+      ) {
+        if (agent.isInsideHouse) exitHouseIfInside(world, agent);
+        if (agent.activeCamp) packAgentCampTent(agent);
+        chooseNextAction(world, agent, rng);
+        break;
+      }
       if (agent.targetPos) {
         const dist = moveTowardWithBridge(
           agent,
@@ -3741,8 +3942,8 @@ function updateAgent(
           break;
         }
 
-        // Emboscada noturna ao dormir ao relento (sem casa e sem barraca) nos chunks periféricos
-        if (night && !agent.isInsideHouse && !isPointInCentralChunk(agent.x, agent.y, 0, world.map)) {
+        // Emboscada noturna ao dormir ao relento (sem casa e sem barraca) fora da zona segura de qualquer vila
+        if (night && !agent.isInsideHouse && !isPointInAnyVillageChunk(world, agent.x, agent.y)) {
           const ambusher = tryTriggerNightAmbush(agent, world, rng, (t, msg, tgt) =>
             pushWorldEvent(world, t, msg, tgt)
           );
@@ -3756,7 +3957,7 @@ function updateAgent(
           isNearCompletedWaterWell(world, agent.villageId, agent.x, agent.y, 120);
         const nearOutpost =
           !agent.isInsideHouse &&
-          isNearCompletedOutpost(world, agent.x, agent.y, 120);
+          isNearCompletedOutpost(world, agent.x, agent.y, 120, agent.villageId);
         const activeHouseId = agent.isInsideHouse
           ? agent.targetId?.startsWith('str_')
             ? agent.targetId
@@ -4003,7 +4204,11 @@ function updateAgent(
             x: node.x,
             y: node.y - (isFruitTree ? 46 : 16),
           });
-          if (agent.carryingFood >= 4 || node.amount === 0) {
+          if (
+            agent.carryingFood >= 4 ||
+            node.amount === 0 ||
+            (agent.needs.hunger >= 78 && agent.carryingFood > 0)
+          ) {
             chooseNextAction(world, agent, rng);
           }
         }
@@ -4407,10 +4612,9 @@ function updateAgent(
         agent.facing = prey.x >= agent.x ? 1 : -1;
       }
 
-      agent.combatCooldown = Math.max(0, (agent.combatCooldown ?? 0) - simDt);
       const distAfterMove = Math.hypot(prey.x - agent.x, prey.y - agent.y);
 
-      if (distAfterMove <= attackRange && agent.combatCooldown <= 0) {
+      if (distAfterMove <= attackRange && (agent.combatCooldown ?? 0) <= 0) {
         agent.facing = prey.x >= agent.x ? 1 : -1;
         agent.actionTimer = Math.max(agent.actionTimer, 5);
         agent.actionProgress += 2.6;
@@ -4551,7 +4755,7 @@ function updateAgent(
 
       if (
         !nearestThreat &&
-        !isPointInCentralChunk(agent.x, agent.y, 0, world.map) &&
+        !isPointInAnyVillageChunk(world, agent.x, agent.y) &&
         agent.needs.health <= 60 &&
         agent.needs.health > HUNTER_RETREAT_HEALTH_PCT &&
         (ensureAgentBag(agent).travelRations ?? 0) >= 1 &&
@@ -4672,9 +4876,8 @@ function updateAgent(
           agent.facing = targetMonster.x >= agent.x ? 1 : -1;
         }
 
-        agent.combatCooldown = Math.max(0, (agent.combatCooldown ?? 0) - simDt);
         const distAfter = Math.hypot(targetMonster.x - agent.x, targetMonster.y - agent.y);
-        if (distAfter <= attackRange && agent.combatCooldown <= 0) {
+        if (distAfter <= attackRange && (agent.combatCooldown ?? 0) <= 0) {
           agent.facing = targetMonster.x >= agent.x ? 1 : -1;
           agent.actionTimer = Math.max(agent.actionTimer, 8);
           agent.actionProgress += 2.6;
@@ -4859,6 +5062,9 @@ function updateAgent(
               assignHouseBackyardKind(structure);
             }
 
+            const structVillage =
+              world.villages.find((v) => v.id === structure.villageId) ??
+              getAgentVillage(world, agent);
             if (wasUpgrade && structure.level >= 3) {
               const numMatch = structure.name.match(/\d+/);
               const num = numMatch ? numMatch[0] : '';
@@ -4869,11 +5075,9 @@ function updateAgent(
                 `Ergueu as paredes de pedra de ${structure.name}, ampliando a moradia.`,
                 'milestone'
               );
-              pushWorldEvent(
-                world,
-                'construction',
-                `${structure.name} foi reformada em pedra por ${agent.name}!`,
-                { structureId: structure.id, x: structure.x, y: structure.y }
+              pushVillageHistory(
+                structVillage,
+                `Ano ${world.time.year}: ${structure.name} reformada em pedra por ${agent.name}.`
               );
             } else if (wasUpgrade && structure.level === 2) {
               const numMatch = structure.name.match(/\d+/);
@@ -4888,11 +5092,9 @@ function updateAgent(
                 `Concluiu a reforma de ${structure.name} para madeira firme.`,
                 'milestone'
               );
-              pushWorldEvent(
-                world,
-                'construction',
-                `${structure.name} foi reformada e concluída por ${agent.name}!`,
-                { structureId: structure.id, x: structure.x, y: structure.y }
+              pushVillageHistory(
+                structVillage,
+                `Ano ${world.time.year}: ${structure.name} reformada em madeira por ${agent.name}.`
               );
             } else {
               if (structure.level === 2 && !world.discoveries.agriculture) {
@@ -4904,29 +5106,31 @@ function updateAgent(
                 `Ergueu ${structure.name} para abrigar os moradores da aldeia.`,
                 'milestone'
               );
-              pushWorldEvent(
-                world,
-                'construction',
-                `${structure.name} foi concluída por ${agent.name}!`,
-                { structureId: structure.id, x: structure.x, y: structure.y }
+              pushVillageHistory(
+                structVillage,
+                `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
               );
             }
 
             assignHomelessToHouse(world, structure);
           } else if (structure.kind === 'water_well') {
+            const structVillage =
+              world.villages.find((v) => v.id === structure.villageId) ??
+              getAgentVillage(world, agent);
             addDiaryEntry(
               agent,
               world.time,
               `Concluiu o ${structure.name}, trazendo água fresca e vigor às hortas.`,
               'milestone'
             );
-            pushWorldEvent(
-              world,
-              'construction',
-              `${structure.name} foi concluído por ${agent.name}, irrigando as hortas próximas!`,
-              { structureId: structure.id, x: structure.x, y: structure.y }
+            pushVillageHistory(
+              structVillage,
+              `Ano ${world.time.year}: ${structure.name} concluído por ${agent.name}.`
             );
           } else if (structure.kind === 'market_stall') {
+            const structVillage =
+              world.villages.find((v) => v.id === structure.villageId) ??
+              getAgentVillage(world, agent);
             initializeMarketStallInventory(structure, world, rng);
             addDiaryEntry(
               agent,
@@ -4934,16 +5138,17 @@ function updateAgent(
               `Inaugurou a ${structure.name}, abrindo o comércio na praça da aldeia.`,
               'milestone'
             );
-            pushWorldEvent(
-              world,
-              'construction',
-              `${structure.name} foi inaugurada por ${agent.name}!`,
-              { structureId: structure.id, x: structure.x, y: structure.y }
+            pushVillageHistory(
+              structVillage,
+              `Ano ${world.time.year}: ${structure.name} inaugurada por ${agent.name}.`
             );
             updateVillageProfessions(world, (type, msg, target) =>
               pushWorldEvent(world, type, msg, target)
             );
           } else if (structure.kind === 'blacksmith_forge') {
+            const structVillage =
+              world.villages.find((v) => v.id === structure.villageId) ??
+              getAgentVillage(world, agent);
             structure.level = structure.targetLevel;
             if (wasUpgrade && structure.level >= 2) {
               structure.name = 'Forja Rúnica';
@@ -4952,6 +5157,10 @@ function updateAgent(
                 world.time,
                 `Ampliou a forja da aldeia em uma ${structure.name} capaz de trabalhar aço e cristal arcano.`,
                 'milestone'
+              );
+              pushVillageHistory(
+                structVillage,
+                `Ano ${world.time.year}: ${structure.name} (Nv.2) concluída por ${agent.name}.`
               );
               pushWorldEvent(
                 world,
@@ -4966,6 +5175,10 @@ function updateAgent(
                 `Ergueu a ${structure.name}, inaugurando o ofício de Ferreiro na aldeia.`,
                 'milestone'
               );
+              pushVillageHistory(
+                structVillage,
+                `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
+              );
               pushWorldEvent(
                 world,
                 'construction',
@@ -4977,6 +5190,9 @@ function updateAgent(
               pushWorldEvent(world, type, msg, target)
             );
           } else if (structure.kind === 'adventurer_guild') {
+            const structVillage =
+              world.villages.find((v) => v.id === structure.villageId) ??
+              getAgentVillage(world, agent);
             structure.level = structure.targetLevel;
             structure.guildVault = structure.guildVault ?? [];
             structure.guildVaultRelics = structure.guildVaultRelics ?? [];
@@ -4987,6 +5203,10 @@ function updateAgent(
                 world.time,
                 `Ampliou a guilda da aldeia para o imponente ${structure.name} (Nv.2)!`,
                 'milestone'
+              );
+              pushVillageHistory(
+                structVillage,
+                `Ano ${world.time.year}: ${structure.name} (Nv.2) concluído por ${agent.name}.`
               );
               pushWorldEvent(
                 world,
@@ -5001,6 +5221,10 @@ function updateAgent(
                 `Fundou a ${structure.name}, abrindo missões e expedições organizadas.`,
                 'milestone'
               );
+              pushVillageHistory(
+                structVillage,
+                `Ano ${world.time.year}: ${structure.name} inaugurada por ${agent.name}.`
+              );
               pushWorldEvent(
                 world,
                 'guild',
@@ -5011,31 +5235,33 @@ function updateAgent(
             syncVillageGuildMembership(world);
             refreshGuildQuestBoard(world, rng, (t, msg, tgt) => pushWorldEvent(world, t, msg, tgt));
           } else if (structure.kind === 'watchtower_wood') {
+            const structVillage =
+              world.villages.find((v) => v.id === structure.villageId) ??
+              getAgentVillage(world, agent);
             addDiaryEntry(
               agent,
               world.time,
               `Concluiu a ${structure.name}, fortalecendo a vigilância do perímetro.`,
               'milestone'
             );
-            pushWorldEvent(
-              world,
-              'construction',
-              `${structure.name} foi concluída por ${agent.name}, ampliando o alcance de alerta da aldeia!`,
-              { structureId: structure.id, x: structure.x, y: structure.y }
+            pushVillageHistory(
+              structVillage,
+              `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
             );
             assignOrRotateWatchtowerGuards(world);
           } else if (structure.kind === 'herbalist_hut') {
+            const structVillage =
+              world.villages.find((v) => v.id === structure.villageId) ??
+              getAgentVillage(world, agent);
             addDiaryEntry(
               agent,
               world.time,
               `Concluiu a ${structure.name}, ampliando os cuidados e ervas medicinais da aldeia.`,
               'milestone'
             );
-            pushWorldEvent(
-              world,
-              'construction',
-              `${structure.name} foi concluída por ${agent.name}! Curandeiros já podem preparar remédios lá.`,
-              { structureId: structure.id, x: structure.x, y: structure.y }
+            pushVillageHistory(
+              structVillage,
+              `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
             );
             updateVillageProfessions(world, (type, msg, target) =>
               pushWorldEvent(world, type, msg, target)
@@ -5543,6 +5769,69 @@ function updateAgent(
         agent.actionProgress += simDt * 1.6;
         if (agent.actionTimer <= 0) {
           completeMemorialVisit(agent, stone, world);
+          chooseNextAction(world, agent, rng);
+        }
+      }
+      break;
+    }
+
+    case 'praying': {
+      const campfire = getCampfire(world, village.id);
+      const campX = campfire?.x ?? village.centerX;
+      const campY = campfire?.y ?? village.centerY;
+      const statue = agent.targetId?.startsWith('statue_lost_god_')
+        ? (world.lostGodStatues ?? []).find((s) => s.id === agent.targetId)
+        : undefined;
+      if (statue) {
+        if (!canSafelyPilgrimageToStatue(agent, statue, world, village)) {
+          // Fallback seguro junto à fogueira se surgir cerco/monstro/exaustão
+          agent.actionLabel = campfire ? 'Rezando junto à fogueira' : 'Rezando na aldeia';
+          agent.targetId = campfire?.id ?? null;
+          agent.targetPos = pickCampfireSlot(world, village, campfire, agent);
+          agent.actionTimer = Math.min(agent.actionTimer, 3.2);
+          break;
+        }
+        const tx = statue.x + (agent.x < statue.x ? -28 : 28);
+        const ty = statue.y + 18;
+        const dist = moveTowardWithBridge(agent, tx, ty, moveSpeed * 0.85, simDt, world);
+        if (dist <= 32) {
+          agent.vx = 0;
+          agent.vy = 0;
+          agent.facing = statue.x >= agent.x ? 1 : -1;
+          agent.actionLabel = `Rezando diante da ${statue.name}`;
+          agent.actionTimer -= simDt;
+          agent.actionProgress += simDt * 1.8;
+          if (agent.actionTimer <= 0) {
+            tryCompleteSilentSuccessionAtStatue(agent, statue, world, (t, msg, tgt) =>
+              pushWorldEvent(world, t, msg, tgt)
+            );
+            addMoodMemory(agent, 'miracle_awe', world.time.totalDays, {
+              label: `Paz junto à ${statue.name}`,
+              delta: 5,
+              durationDays: 2,
+            });
+            chooseNextAction(world, agent, rng);
+          }
+        }
+        break;
+      }
+
+      const fallbackPos = agent.targetPos ?? { x: campX, y: campY + 26 };
+      const dist = moveTowardWithBridge(
+        agent,
+        fallbackPos.x,
+        fallbackPos.y,
+        moveSpeed * 0.8,
+        simDt,
+        world
+      );
+      if (dist <= 28) {
+        agent.vx = 0;
+        agent.vy = 0;
+        agent.facing = fallbackPos.x >= agent.x ? 1 : -1;
+        agent.actionTimer -= simDt;
+        agent.actionProgress += simDt * 1.6;
+        if (agent.actionTimer <= 0) {
           chooseNextAction(world, agent, rng);
         }
       }
@@ -6169,7 +6458,43 @@ function triggerAgentAttackedResponse(
 const animalFogHibernationAccum = new WeakMap<Animal, number>();
 const ANIMAL_FOG_HIBERNATION_INTERVAL_SEC = 1.5;
 
-function updateAnimals(world: WorldState, simDt: number, rng: () => number): void {
+interface UpdateAnimalsOptions {
+  skipDistantPassive?: boolean;
+  onlyDistantPassive?: boolean;
+}
+
+function isAnimalDistantPassive(world: WorldState, animal: Animal): boolean {
+  if (world.divineEyeActive) return false;
+  if (animal.state === 'fighting' || animal.aggroTargetId) return false;
+  const radiusSq = 900 * 900;
+  for (let vi = 0; vi < world.villages.length; vi++) {
+    const v = world.villages[vi];
+    const dxV = v.centerX - animal.x;
+    const dyV = v.centerY - animal.y;
+    if (dxV * dxV + dyV * dyV <= radiusSq) return false;
+  }
+  for (let ai = 0; ai < world.agents.length; ai++) {
+    const ag = world.agents[ai];
+    if (!ag.alive || ag.species !== 'human') continue;
+    const dxA = ag.x - animal.x;
+    const dyA = ag.y - animal.y;
+    if (dxA * dxA + dyA * dyA <= radiusSq) return false;
+  }
+  const activeCaravan = world.merchantCaravan ?? null;
+  if (activeCaravan) {
+    const dxC = activeCaravan.x - animal.x;
+    const dyC = activeCaravan.y - animal.y;
+    if (dxC * dxC + dyC * dyC <= radiusSq) return false;
+  }
+  return true;
+}
+
+function updateAnimals(
+  world: WorldState,
+  simDt: number,
+  rng: () => number,
+  options?: UpdateAnimalsOptions
+): void {
   const hunters = world.agents.filter(
     (a) => a.alive && a.species === 'human' && a.action === 'hunting'
   );
@@ -6177,9 +6502,17 @@ function updateAnimals(world: WorldState, simDt: number, rng: () => number): voi
   const activeCaravan = world.merchantCaravan ?? null;
   const fogBytes =
     isExpandedMap && world.fogOfWar ? getCachedFogBytes(world.fogOfWar) : undefined;
+  const skipDistant = Boolean(options?.skipDistantPassive);
+  const onlyDistant = Boolean(options?.onlyDistantPassive);
 
   for (let i = world.animals.length - 1; i >= 0; i--) {
     const animal = world.animals[i];
+    if (skipDistant || onlyDistant) {
+      const distantPassive = isAnimalDistantPassive(world, animal);
+      if (skipDistant && distantPassive) continue;
+      if (onlyDistant && !distantPassive) continue;
+    }
+
     if (animal.state === 'dead') {
       animal.fadeTimer -= simDt;
       if (animal.fadeTimer <= 0) {
@@ -6194,26 +6527,16 @@ function updateAnimals(world: WorldState, simDt: number, rng: () => number): voi
       animal.hitAnimTimer = Math.max(0, (animal.hitAnimTimer ?? 0) - simDt);
     }
 
-    // Fauna nos chunks periféricos entra em economia de CPU enquanto nenhum habitante/caravana estiver próximo
+    // Fauna nos chunks periféricos: simula continuamente quando Olho Divino estiver ativo,
+    // em área explorada ou com humanos próximos. Em névoa profunda não explorada, roda em cadência
+    // controlada suave (sem congelamento permanente de animais).
+    let animalDt = onlyDistant ? Math.min(0.25, simDt) : simDt;
     if (
-      !isPointInCentralChunk(animal.x, animal.y, 0, world.map) &&
+      !onlyDistant &&
+      !isPointInAnyVillageChunk(world, animal.x, animal.y) &&
       animal.state !== 'fighting' &&
       !animal.aggroTargetId
     ) {
-      if (
-        isExpandedMap &&
-        world.fogOfWar &&
-        !isWorldPointExplored(world.fogOfWar, animal.x, animal.y, fogBytes)
-      ) {
-        const accum = (animalFogHibernationAccum.get(animal) ?? 0) + simDt;
-        if (accum < ANIMAL_FOG_HIBERNATION_INTERVAL_SEC) {
-          animalFogHibernationAccum.set(animal, accum);
-          animal.vx = 0;
-          animal.vy = 0;
-          continue;
-        }
-        animalFogHibernationAccum.set(animal, 0);
-      }
       let hasNearbyCivilized = false;
       for (let ai = 0; ai < world.agents.length; ai++) {
         const a = world.agents[ai];
@@ -6230,10 +6553,21 @@ function updateAnimals(world: WorldState, simDt: number, rng: () => number): voi
         const dyC = activeCaravan.y - animal.y;
         if (dxC * dxC + dyC * dyC <= 720 * 720) hasNearbyCivilized = true;
       }
-      if (!hasNearbyCivilized) {
-        animal.vx = 0;
-        animal.vy = 0;
-        continue;
+
+      if (!hasNearbyCivilized && !world.divineEyeActive) {
+        const isExplored =
+          !world.fogOfWar || isWorldPointExplored(world.fogOfWar, animal.x, animal.y, fogBytes);
+        if (!isExplored) {
+          const accum = (animalFogHibernationAccum.get(animal) ?? 0) + simDt;
+          if (accum < 0.35) {
+            animalFogHibernationAccum.set(animal, accum);
+            animal.vx = 0;
+            animal.vy = 0;
+            continue;
+          }
+          animalFogHibernationAccum.set(animal, 0);
+          animalDt = Math.min(0.2, accum);
+        }
       }
     }
 
@@ -6307,7 +6641,7 @@ function updateAnimals(world: WorldState, simDt: number, rng: () => number): voi
             aggroTarget.x,
             aggroTarget.y,
             stats.fleeSpeed * chargeMult,
-            simDt,
+            animalDt,
             world
           );
         } else {
@@ -6355,14 +6689,14 @@ function updateAnimals(world: WorldState, simDt: number, rng: () => number): voi
       );
       const prevX = animal.x;
       const prevY = animal.y;
-      moveTowardWithBridge(animal, tx, ty, stats.fleeSpeed, simDt, world);
+      moveTowardWithBridge(animal, tx, ty, stats.fleeSpeed, animalDt, world);
       const moved = Math.hypot(animal.x - prevX, animal.y - prevY);
 
       // Cervo ferido e encurralado pode desferir um coice defensivo
       if (
         animal.species === 'deer' &&
         animal.health < animal.maxHealth * 0.7 &&
-        moved < 0.35 * stats.fleeSpeed * simDt &&
+        moved < 0.35 * stats.fleeSpeed * animalDt &&
         threatDist <= 42 &&
         (animal.combatCooldown ?? 0) <= 0
       ) {
@@ -6374,7 +6708,7 @@ function updateAnimals(world: WorldState, simDt: number, rng: () => number): voi
       continue;
     }
 
-    animal.stateTimer -= simDt;
+    animal.stateTimer -= animalDt;
 
     if (animal.state === 'fleeing' || animal.state === 'fighting') {
       if (animal.stateTimer <= 0) {
@@ -6390,7 +6724,7 @@ function updateAnimals(world: WorldState, simDt: number, rng: () => number): voi
           animal.targetPos.x,
           animal.targetPos.y,
           stats.wanderSpeed,
-          simDt,
+          animalDt,
           world
         );
         if (dist <= 16 || animal.stateTimer <= 0) {
@@ -6881,6 +7215,9 @@ function applyGentleSeparation(world: WorldState, simDt: number): void {
 function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
   pruneExpiredRumors(world);
   pruneExpiredPrayers(world);
+  processLostGodSuccessionDaily(world, (type, message, target) =>
+    pushWorldEvent(world, type, message, target)
+  );
   maybeGeneratePrayerDaily(world);
   for (const a of world.agents) {
     if (a.alive) resetRelentlessEndurance(a);
@@ -6989,6 +7326,12 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
   updateDiplomacyDaily(world, (type, message, target) =>
     pushWorldEvent(world, type, message, target)
   );
+  evaluateBloodFeudDuelsDaily(world, (type, message, target) =>
+    pushWorldEvent(world, type, message, target)
+  );
+  expireDesecratedStatuesDaily(world, (type, message, target) =>
+    pushWorldEvent(world, type, message, target)
+  );
   maybeSpawnRacialSettlementDaily(world, (type, message, target) =>
     pushWorldEvent(world, type, message, target)
   );
@@ -7067,6 +7410,12 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
 
 const monsterDefenseRecruitTimer = new WeakMap<WorldState, number>();
 const MONSTER_DEFENSE_RECRUIT_THROTTLE_SEC = 0.5;
+// Detector transitório de impasse para defensores perseguindo monstros (0 bytes no save)
+const defenderChaseStallByRef = new WeakMap<
+  Agent,
+  { targetId: string; timer: number; lastDist: number }
+>();
+const DEFENDER_CHASE_STALL_TIMEOUT_SEC = 3.2;
 
 /**
  * Defesa orgânica de cada aldeia contra monstros hostis no perímetro (<= 540px por vila ou detectados por torre de vigia).
@@ -7145,11 +7494,26 @@ function updateHumanDefenseVsMonsters(
       : undefined;
 
     if (targetMonster) {
+      const dist = Math.hypot(targetMonster.x - h.x, targetMonster.y - h.y);
+      const monsterDistToVillage = Math.hypot(
+        targetMonster.x - hVillage.centerX,
+        targetMonster.y - hVillage.centerY
+      );
+      const monsterDisengagedFar =
+        targetMonster.state === 'patrolling' &&
+        !targetMonster.aggroTargetId &&
+        monsterDistToVillage > 560;
+      const criticallyExhaustedAndSafe =
+        h.needs.energy <= 5 &&
+        (dist > 95 || (targetMonster.state !== 'fighting' && targetMonster.aggroTargetId !== h.id));
+
       if (
         h.needs.health <= HUNTER_RETREAT_HEALTH_PCT ||
         h.personality === 'Pacífico' ||
-        h.lifeStage === 'child'
+        h.lifeStage === 'child' ||
+        criticallyExhaustedAndSafe
       ) {
+        defenderChaseStallByRef.delete(h);
         clearAgentMilitiaRally(h);
         const rest = pickRestDestination(
           world,
@@ -7161,8 +7525,19 @@ function updateHumanDefenseVsMonsters(
         h.action = 'resting';
         h.targetId = rest.targetId;
         h.targetPos = { x: rest.x, y: rest.y };
-        h.actionLabel = 'Recuando de monstro';
-        h.thought = 'Estou ferido, preciso buscar abrigo!';
+        h.actionLabel = criticallyExhaustedAndSafe ? 'Recuando por exaustão' : 'Recuando de monstro';
+        h.thought = criticallyExhaustedAndSafe
+          ? 'Minhas forças acabaram, preciso descansar!'
+          : 'Estou ferido, preciso buscar abrigo!';
+        continue;
+      }
+
+      if (monsterDisengagedFar) {
+        defenderChaseStallByRef.delete(h);
+        clearAgentMilitiaRally(h);
+        h.targetId = null;
+        h.targetPos = null;
+        chooseNextAction(world, h, rng);
         continue;
       }
 
@@ -7189,11 +7564,15 @@ function updateHumanDefenseVsMonsters(
       }
 
       const weapon = getHunterWeapon(h);
+      const isRangedDefender =
+        weapon === 'bow' || weapon === 'crossbow' || h.guildClass === 'Mago';
       h.heldItem = getDefenseHeldItem(h);
       h.actionLabel = 'Defendendo a aldeia';
-      const attackRange =
-        weapon === 'bow' || weapon === 'crossbow' ? BOW_HUNTER_RANGE : SPEAR_HUNTER_RANGE + 12;
-      const dist = Math.hypot(targetMonster.x - h.x, targetMonster.y - h.y);
+      const attackRange = isRangedDefender ? BOW_HUNTER_RANGE : SPEAR_HUNTER_RANGE + 12;
+      if (!isWorldCooldownTickManaged(world)) {
+        h.combatCooldown = Math.max(0, (h.combatCooldown ?? 0) - simDt);
+      }
+
       if (dist > attackRange) {
         moveTowardWithBridge(
           h,
@@ -7203,13 +7582,71 @@ function updateHumanDefenseVsMonsters(
           simDt,
           world
         );
+        const distAfter = Math.hypot(targetMonster.x - h.x, targetMonster.y - h.y);
+        const prevStall = defenderChaseStallByRef.get(h);
+        const madeProgress =
+          prevStall && prevStall.targetId === targetMonster.id
+            ? distAfter < prevStall.lastDist - 0.5
+            : distAfter < dist - 0.5;
+        if (distAfter <= attackRange) {
+          defenderChaseStallByRef.delete(h);
+          h.vx = 0;
+          h.vy = 0;
+          h.facing = targetMonster.x >= h.x ? 1 : -1;
+          if ((h.combatCooldown ?? 0) <= 0) {
+            h.combatCooldown = isRangedDefender ? 1.15 : 0.95;
+            h.actionProgress += 2.6;
+            resolveAgentAttackMonster(h, targetMonster, weapon, world, rng, (type, msg, tgt) =>
+              pushWorldEvent(world, type, msg, tgt)
+            );
+          }
+        } else if (madeProgress) {
+          defenderChaseStallByRef.set(h, {
+            targetId: targetMonster.id,
+            timer: 0,
+            lastDist: distAfter,
+          });
+        } else {
+          const nextTimer =
+            (prevStall && prevStall.targetId === targetMonster.id ? prevStall.timer : 0) + simDt;
+          if (nextTimer >= 1.5 && nextTimer < DEFENDER_CHASE_STALL_TIMEOUT_SEC) {
+            // Desvio perpendicular para contornar obstáculos sólidos/quinas
+            const dx = targetMonster.x - h.x;
+            const dy = targetMonster.y - h.y;
+            const inv = distAfter > 0.01 ? 1 / distAfter : 1;
+            moveTowardWithBridge(
+              h,
+              h.x - dy * inv * 48,
+              h.y + dx * inv * 48,
+              getAgentSpeed(h, world) * 1.05,
+              simDt,
+              world
+            );
+          }
+          if (nextTimer >= DEFENDER_CHASE_STALL_TIMEOUT_SEC) {
+            defenderChaseStallByRef.delete(h);
+            clearAgentMilitiaRally(h);
+            h.targetId = null;
+            h.targetPos = null;
+            chooseNextAction(world, h, rng);
+          } else {
+            defenderChaseStallByRef.set(h, {
+              targetId: targetMonster.id,
+              timer: nextTimer,
+              lastDist: Math.min(
+                prevStall && prevStall.targetId === targetMonster.id ? prevStall.lastDist : dist,
+                distAfter
+              ),
+            });
+          }
+        }
       } else {
+        defenderChaseStallByRef.delete(h);
         h.vx = 0;
         h.vy = 0;
         h.facing = targetMonster.x >= h.x ? 1 : -1;
-        h.combatCooldown = Math.max(0, (h.combatCooldown ?? 0) - simDt);
-        if (h.combatCooldown <= 0) {
-          h.combatCooldown = weapon === 'bow' || weapon === 'crossbow' ? 1.15 : 0.95;
+        if ((h.combatCooldown ?? 0) <= 0) {
+          h.combatCooldown = isRangedDefender ? 1.15 : 0.95;
           h.actionProgress += 2.6;
           resolveAgentAttackMonster(h, targetMonster, weapon, world, rng, (type, msg, tgt) =>
             pushWorldEvent(world, type, msg, tgt)
@@ -7282,8 +7719,10 @@ function updateHumanDefenseVsMonsters(
         h.vx = 0;
         h.vy = 0;
         h.facing = targetAnimal.x >= h.x ? 1 : -1;
-        h.combatCooldown = Math.max(0, (h.combatCooldown ?? 0) - simDt);
-        if (h.combatCooldown <= 0) {
+        if (!isWorldCooldownTickManaged(world)) {
+          h.combatCooldown = Math.max(0, (h.combatCooldown ?? 0) - simDt);
+        }
+        if ((h.combatCooldown ?? 0) <= 0) {
           h.combatCooldown = weapon === 'bow' || weapon === 'crossbow' ? 1.15 : 0.95;
           h.actionProgress += 2.6;
           const atkRes = resolveAgentWeaponAttack(h, targetAnimal, weapon, world, rng);
@@ -7702,63 +8141,108 @@ export function stepWorld(world: WorldState, rawDt: number): void {
     );
   };
 
+  const useSpatialHibernation =
+    world.map.width >= 16800 && world.speed >= 5 && !world.divineEyeActive;
   const aliveHumansByVillage = new Map<string, number>();
-  for (let s = 0; s < substeps; s++) {
-    updateAnimals(world, stepDt, rng);
-    stepMonsters(world, stepDt, rng, onMonsterKilledAgent, onMonsterDamagedAgent);
+  beginWorldCooldownTick(world);
+  try {
+    for (let s = 0; s < substeps; s++) {
+      updateAnimals(
+        world,
+        stepDt,
+        rng,
+        useSpatialHibernation ? { skipDistantPassive: true } : undefined
+      );
+      stepMonsters(
+        world,
+        stepDt,
+        rng,
+        onMonsterKilledAgent,
+        onMonsterDamagedAgent,
+        useSpatialHibernation ? { skipDistantPassive: true } : undefined
+      );
 
-    aliveHumansByVillage.clear();
-    const fallbackVid = world.villages[0]?.id;
-    for (let i = 0; i < world.agents.length; i++) {
-      const ag = world.agents[i];
-      if (!ag.alive || ag.species !== 'human') continue;
-      const vid = ag.villageId || fallbackVid;
-      if (vid) {
-        aliveHumansByVillage.set(vid, (aliveHumansByVillage.get(vid) ?? 0) + 1);
+      aliveHumansByVillage.clear();
+      const fallbackVid = world.villages[0]?.id;
+      for (let i = 0; i < world.agents.length; i++) {
+        const ag = world.agents[i];
+        if (!ag.alive || ag.species !== 'human') continue;
+        const vid = ag.villageId || fallbackVid;
+        if (vid) {
+          aliveHumansByVillage.set(vid, (aliveHumansByVillage.get(vid) ?? 0) + 1);
+        }
+      }
+
+      for (let i = 0; i < world.agents.length; i++) {
+        const ag = world.agents[i];
+        if (ag.species === 'human') {
+          updateAgent(world, ag, stepDt, rng, aliveHumansByVillage);
+        }
+      }
+
+      stepAdventurerParties(world, stepDt, rng, (type, message, target) =>
+        pushWorldEvent(world, type, message, target)
+      );
+
+      stepDungeonRuns(world, stepDt, rng, (type, message, target) =>
+        pushWorldEvent(world, type, message, target)
+      );
+
+      stepGoblinWorld(
+        world,
+        stepDt,
+        rng,
+        (type, message, target) => pushWorldEvent(world, type, message, target),
+        onGoblinDamagedHuman,
+        onHumanKilledByGoblin
+      );
+
+      stepBanditWorld(
+        world,
+        stepDt,
+        rng,
+        (type, message, target) => pushWorldEvent(world, type, message, target)
+      );
+
+      stepDiplomaticMissions(world, stepDt, rng, (type, message, target) =>
+        pushWorldEvent(world, type, message, target)
+      );
+
+      stepVendettaMissions(world, stepDt, rng, (type, message, target) =>
+        pushWorldEvent(world, type, message, target)
+      );
+
+      stepInterVillageCaravans(world, stepDt, (type, message, target) =>
+        pushWorldEvent(world, type, message, target)
+      );
+    }
+
+    // Hibernação espacial em 5× no 7×7: fauna/monstros passivos distantes de vilas/humanos/combate
+    // atualizam fora dos substeps em cadência de 0.8 Hz (intervalo real 1.25s) via WeakMap, sem acoplar à câmera.
+    if (useSpatialHibernation) {
+      const prevHib = spatialHibernationAccumByWorld.get(world) ?? { realDt: 0, simDt: 0 };
+      const nextReal = prevHib.realDt + clampedDt;
+      const nextSim = prevHib.simDt + simDt;
+      if (nextReal >= SPATIAL_HIBERNATION_INTERVAL_SEC) {
+        spatialHibernationAccumByWorld.set(world, { realDt: 0, simDt: 0 });
+        updateAnimals(world, nextSim, rng, { onlyDistantPassive: true });
+        stepMonsters(
+          world,
+          nextSim,
+          rng,
+          onMonsterKilledAgent,
+          onMonsterDamagedAgent,
+          { onlyDistantPassive: true }
+        );
+      } else {
+        spatialHibernationAccumByWorld.set(world, { realDt: nextReal, simDt: nextSim });
       }
     }
 
-    for (let i = 0; i < world.agents.length; i++) {
-      const ag = world.agents[i];
-      if (ag.species === 'human') {
-        updateAgent(world, ag, stepDt, rng, aliveHumansByVillage);
-      }
-    }
-
-    stepAdventurerParties(world, stepDt, rng, (type, message, target) =>
-      pushWorldEvent(world, type, message, target)
-    );
-
-    stepDungeonRuns(world, stepDt, rng, (type, message, target) =>
-      pushWorldEvent(world, type, message, target)
-    );
-
-    stepGoblinWorld(
-      world,
-      stepDt,
-      rng,
-      (type, message, target) => pushWorldEvent(world, type, message, target),
-      onGoblinDamagedHuman,
-      onHumanKilledByGoblin
-    );
-
-    stepBanditWorld(
-      world,
-      stepDt,
-      rng,
-      (type, message, target) => pushWorldEvent(world, type, message, target)
-    );
-
-    stepDiplomaticMissions(world, stepDt, rng, (type, message, target) =>
-      pushWorldEvent(world, type, message, target)
-    );
-
-    stepInterVillageCaravans(world, stepDt, (type, message, target) =>
-      pushWorldEvent(world, type, message, target)
-    );
+    updateHumanDefenseVsMonsters(world, simDt, rng);
+  } finally {
+    endWorldCooldownTick(world);
   }
-
-  updateHumanDefenseVsMonsters(world, simDt, rng);
 
   // Despacho diurno da Guilda dos Aventureiros (Manhã e Meio-Dia/Tarde, a cada ~30s simulados),
   // eliminando o travamento em GRUPOS: 0 quando há contratos abertos durante o dia.
@@ -7840,19 +8324,39 @@ export function stepWorld(world: WorldState, rawDt: number): void {
   updateWorldCorpses(world, simDt);
   applyGentleSeparation(world, simDt);
 
-  if (world.fogOfWar) {
-    const prevAccum = fogUpdateAccumByWorld.get(world);
-    const nextAccum = (prevAccum ?? 0.5) + simDt;
-    if (nextAccum >= 0.5) {
+  const prevWildAccum = wildernessEncounterAccumByWorld.get(world) ?? 0.75;
+  const nextWildAccum = prevWildAccum + simDt;
+  if (nextWildAccum >= 0.75) {
+    stepWildernessWarEncounters(world, nextWildAccum, rng, (type, message, target) =>
+      pushWorldEvent(world, type, message, target)
+    );
+    wildernessEncounterAccumByWorld.set(world, 0);
+  } else {
+    wildernessEncounterAccumByWorld.set(world, nextWildAccum);
+  }
+
+  const prevAccum = fogUpdateAccumByWorld.get(world);
+  const nextAccum = (prevAccum ?? 0.5) + simDt;
+  if (nextAccum >= 0.5) {
+    if (world.fogOfWar) {
       updateFogOfWarAgents(world);
-      fogUpdateAccumByWorld.set(world, 0);
-    } else {
-      fogUpdateAccumByWorld.set(world, nextAccum);
     }
+    updateLostGodDiscovery(world, (type, message, target) =>
+      pushWorldEvent(world, type, message, target)
+    );
+    stepStatuePurificationByProphets(world, (type, message, target) =>
+      pushWorldEvent(world, type, message, target)
+    );
+    fogUpdateAccumByWorld.set(world, 0);
+  } else {
+    fogUpdateAccumByWorld.set(world, nextAccum);
   }
 }
 
 const fogUpdateAccumByWorld = new WeakMap<WorldState, number>();
+const wildernessEncounterAccumByWorld = new WeakMap<WorldState, number>();
 const watchtowerAccumByWorld = new WeakMap<WorldState, number>();
 const guildDispatchAccumByWorld = new WeakMap<WorldState, number>();
 const caravanAmbushAccumByWorld = new WeakMap<WorldState, number>();
+const SPATIAL_HIBERNATION_INTERVAL_SEC = 1.25;
+const spatialHibernationAccumByWorld = new WeakMap<WorldState, { realDt: number; simDt: number }>();

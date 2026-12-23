@@ -52,6 +52,50 @@ export function isPointInCentralChunk(
   return isPointInCenterChunk(map, x, y, margin);
 }
 
+/**
+ * Verdadeiro quando o ponto (com margem opcional em px) está dentro do chunk
+ * (2400×1600) de qualquer vila existente. Mantém simetria em `four_kingdoms` e cisões.
+ */
+export function isPointInAnyVillageChunk(
+  world: Pick<WorldState, 'villages'>,
+  x: number,
+  y: number,
+  margin = 0
+): boolean {
+  const villages = world.villages;
+  if (!villages || villages.length === 0) return false;
+  for (let i = 0; i < villages.length; i++) {
+    const v = villages[i];
+    const col = Math.floor(v.centerX / CHUNK_WIDTH);
+    const row = Math.floor(v.centerY / CHUNK_HEIGHT);
+    const left = col * CHUNK_WIDTH - margin;
+    const right = (col + 1) * CHUNK_WIDTH + margin;
+    const top = row * CHUNK_HEIGHT - margin;
+    const bottom = (row + 1) * CHUNK_HEIGHT + margin;
+    if (x >= left && x <= right && y >= top && y <= bottom) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function getNearestVillageDistance(
+  world: Pick<WorldState, 'villages' | 'map'>,
+  x: number,
+  y: number
+): number {
+  const villages = world.villages;
+  if (!villages || villages.length === 0) {
+    return Math.hypot(x - world.map.width * 0.5, y - world.map.height * 0.5);
+  }
+  let best = Infinity;
+  for (let i = 0; i < villages.length; i++) {
+    const d = Math.hypot(x - villages[i].centerX, y - villages[i].centerY);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
 export function getChunkCoordsAt(
   x: number,
   y: number,
@@ -732,7 +776,7 @@ export function populatePeripheralBiomeDecorForChunk(
     if (needed === 0) continue;
 
     let added = 0;
-    for (let tries = 0; tries < 240 && added < needed; tries++) {
+    for (let tries = 0; tries < 140 && added < needed; tries++) {
       let x = cLeft + 95 + rng() * (CHUNK_WIDTH - 190);
       if (
         (item.kind === 'swamp_reeds' || item.kind === 'swamp_mud') &&
@@ -742,10 +786,11 @@ export function populatePeripheralBiomeDecorForChunk(
       }
       const y = minY + rng() * Math.max(40, maxY - minY);
 
+      if (x < cLeft + 80 || x > cRight - 80 || y < minY || y > maxY) continue;
       if (isPointInCentralChunk(x, y, 18, mapCore)) continue;
       if (isPointInWater(x, y, mapCore, 36)) continue;
       if (isPointInDrySandStrip(x, y, mapCore)) continue;
-      if (mapCore.hills && isPointInsideHill(x, y, mapCore.hills, 4)) continue;
+      if (mapCore.hills && isPointInsideHill(x, y, mapCore.hills, 6)) continue;
       if (
         isBridgeActive(mapCore.bridge) &&
         Math.hypot(x - mapCore.bridge.x, y - mapCore.bridge.y) < 96
@@ -776,13 +821,21 @@ export function populatePeripheralBiomeDecorForChunk(
           d.kind !== 'ruins_pillar' &&
           d.kind !== 'swamp_mud' &&
           d.kind !== 'ruins_flagstone' &&
-          d.kind !== 'alpine_boulder'
+          d.kind !== 'alpine_boulder' &&
+          d.kind !== 'ancient_waystone' &&
+          d.kind !== 'broken_statue' &&
+          d.kind !== 'bone_pile_camp'
         ) {
           continue;
         }
         const dx = d.x - x;
         const dy = d.y - y;
-        const minD = Math.max(54, itemRadius + getSolidCollisionRadiusForDecor(d) + 8);
+        const isRuinPair =
+          (item.kind === 'ruins_flagstone' && d.kind === 'ruins_pillar') ||
+          (item.kind === 'ruins_pillar' && d.kind === 'ruins_flagstone');
+        const minD = isRuinPair
+          ? 26
+          : Math.max(54, itemRadius + getSolidCollisionRadiusForDecor(d) + 8);
         if (dx * dx + dy * dy < minD * minD) {
           blocked = true;
           break;
@@ -2345,23 +2398,23 @@ export function generateValley(
       });
     }
   } else if (lakes.length > 0) {
-    // Juncos ribeirinhos ao redor das margens dos lagos na Bacia de Lagos
+    // Juncos ribeirinhos ao redor das margens dos lagos na Bacia de Lagos (em terra seca, fora do espelho d'água)
     const reedsPerLake = is7x7 ? 4 : is5x5 ? 6 : 8;
     for (const lake of lakes) {
       for (let i = 0; i < reedsPerLake; i++) {
-        const a = (i / reedsPerLake) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+        const a = (i / reedsPerLake) * Math.PI * 2 + (rng() - 0.5) * 0.65;
         const wobble = 1 + Math.sin(a * 3 + 0.5) * 0.08 + Math.cos(a * 5) * 0.04;
         const cosR = Math.cos(lake.rotation);
         const sinR = Math.sin(lake.rotation);
-        const lx = Math.cos(a) * (lake.rx + 4 + rng() * 5) * wobble;
-        const ly = Math.sin(a) * (lake.ry + 3 + rng() * 5) * wobble;
+        const lx = Math.cos(a) * (lake.rx + 18 + rng() * 12) * wobble;
+        const ly = Math.sin(a) * (lake.ry + 15 + rng() * 10) * wobble;
         const rx = lake.x + lx * cosR - ly * sinR;
         const ry = lake.y + lx * sinR + ly * cosR;
         if (rx < 45 || rx > mapWidth - 45 || ry < MOUNTAIN_BAND_Y + 25 || ry > mapHeight - 30) {
           continue;
         }
-        if (isPointInWater(rx, ry, mapCore, 0)) continue;
-        if (isPointInLake(Math.round(rx), Math.round(ry), lakes, 15)) continue;
+        if (isPointInWater(rx, ry, mapCore, 12)) continue;
+        if (isPointInLake(Math.round(rx), Math.round(ry), lakes, 12)) continue;
         if (isPointInsideHill(rx, ry, hills, 4)) continue;
         if (isTooCloseToResources(rx, ry, 28) || isTooCloseToRocks(rx, ry, 30)) continue;
         decor.push({

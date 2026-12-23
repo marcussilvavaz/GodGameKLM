@@ -512,7 +512,7 @@ export function DivineToolbar({
                 aria-pressed={isActive}
                 data-testid={`divine-power-${power.id}`}
                 title={power.title}
-                className={`flex min-h-[36px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                className={`flex min-h-[44px] lg:min-h-[36px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                   isActive
                     ? 'bg-[#C25934] text-[#FFFDF8]'
                     : power.id === 'controlled_storm'
@@ -543,7 +543,7 @@ export function DivineToolbar({
                   setIsMobileMenuOpen(false);
                 }}
                 aria-pressed={divineEyeActive}
-                className={`flex h-10 items-center justify-between gap-2 rounded-xl px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                className={`flex min-h-[44px] items-center justify-between gap-2 rounded-xl px-3 text-xs font-semibold transition-colors cursor-pointer ${
                   divineEyeActive
                     ? 'bg-[#42819E] text-[#FFFDF8]'
                     : 'bg-[#EFE6D4] text-[#4A3B2F] hover:bg-[#E4D5B8]'
@@ -564,7 +564,7 @@ export function DivineToolbar({
                 setIsSummonOpen(!isSummonOpen);
                 setIsMobileMenuOpen(false);
               }}
-              className={`flex h-10 items-center justify-between gap-2 rounded-xl px-3 text-xs font-semibold transition-colors cursor-pointer ${
+              className={`flex min-h-[44px] items-center justify-between gap-2 rounded-xl px-3 text-xs font-semibold transition-colors cursor-pointer ${
                 isSummonOpen || activeSummonCreature
                   ? 'bg-[#8B5CF6] text-[#FFFDF8]'
                   : 'bg-[#EFE6D4] text-[#4A3B2F] hover:bg-[#E4D5B8]'
@@ -584,7 +584,7 @@ export function DivineToolbar({
                 setIsOpen(!isOpen);
                 setIsMobileMenuOpen(false);
               }}
-              className={`flex h-10 items-center justify-between gap-2 rounded-xl px-3 text-xs font-semibold transition-colors cursor-pointer ${
+              className={`flex min-h-[44px] items-center justify-between gap-2 rounded-xl px-3 text-xs font-semibold transition-colors cursor-pointer ${
                 isOpen || activePower
                   ? 'bg-[#C25934] text-[#FFFDF8]'
                   : 'bg-[#EFE6D4] text-[#4A3B2F] hover:bg-[#E4D5B8]'
@@ -666,7 +666,7 @@ export function DivineToolbar({
                 : 'Olho Divino (revelar mapa completo instantaneamente)'
             }
             data-testid="divine-eye-toggle"
-            className={`flex h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border px-2.5 text-xs font-semibold shadow-[0_6px_18px_rgba(45,36,30,0.18)] transition-colors cursor-pointer ${
+            className={`flex h-11 lg:h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border px-2.5 text-xs font-semibold shadow-[0_6px_18px_rgba(45,36,30,0.18)] transition-colors cursor-pointer ${
               divineEyeActive
                 ? 'border-[#3B728C] bg-[#42819E] text-[#FFFDF8]'
                 : 'border-[#C9B390] bg-[#FAF5E8]/95 text-[#4A3B2F] hover:bg-[#EDE3CE] hover:text-[#2D241E]'
@@ -697,7 +697,7 @@ export function DivineToolbar({
           aria-label="Abrir gaveta de invocação divina"
           title="Invocar Criaturas, Chefes & Clima (v0.19.6b)"
           data-testid="divine-summon-toggle"
-          className={`flex h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border px-2.5 text-xs font-semibold shadow-[0_6px_18px_rgba(45,36,30,0.18)] transition-colors cursor-pointer ${
+          className={`flex h-11 lg:h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border px-2.5 text-xs font-semibold shadow-[0_6px_18px_rgba(45,36,30,0.18)] transition-colors cursor-pointer ${
             isSummonOpen || activeSummonCreature
               ? 'border-[#7E22CE] bg-[#8B5CF6] text-[#FFFDF8]'
               : 'border-[#C9B390] bg-[#FAF5E8]/95 text-[#4A3B2F] hover:bg-[#EDE3CE] hover:text-[#2D241E]'
@@ -727,7 +727,7 @@ export function DivineToolbar({
           aria-label="Abrir ferramentas de intervenção"
           title="Poderes do Observador"
           data-testid="divine-toolbar-toggle"
-          className={`flex h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border px-2.5 text-xs font-semibold shadow-[0_6px_18px_rgba(45,36,30,0.18)] transition-colors cursor-pointer ${
+          className={`flex h-11 lg:h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border px-2.5 text-xs font-semibold shadow-[0_6px_18px_rgba(45,36,30,0.18)] transition-colors cursor-pointer ${
             isOpen || activePower
               ? 'border-[#B6522F] bg-[#C25934] text-[#FFFDF8]'
               : 'border-[#C9B390] bg-[#FAF5E8]/95 text-[#4A3B2F] hover:bg-[#EDE3CE] hover:text-[#2D241E]'

@@ -9,6 +9,7 @@ import type {
   Season,
 } from '../types/world';
 import { hasMagicAffinity } from '../simulation/traits';
+import { isSacredProphet } from '../simulation/lostGod';
 import { inferArmorCategory, isWeaponTwoHanded } from '../simulation/economyTable';
 import { resolveAgentEquipmentSlots } from '../simulation/equipmentSets';
 import { getLoadedSprite, type ProcessedSprite } from './spriteAssets';
@@ -50,6 +51,10 @@ export type RigSheetKey =
   | 'armor_elven_cloak_rigsheet'
   | 'armor_chainmail_rigsheet'
   | 'armor_orc_hide_rigsheet'
+  | 'robe_priest_light_rigsheet'
+  | 'robe_priest_flame_rigsheet'
+  | 'robe_priest_nature_rigsheet'
+  | 'robe_priest_shadow_rigsheet'
   | 'monster_zombie_rigsheet'
   | 'monster_skeleton_rigsheet'
   | 'monster_bandit_rigsheet'
@@ -402,7 +407,19 @@ export function getFemaleHeadSpriteKey(race?: CivilizedRace): FemaleHeadSpriteKe
 
 export function resolveHumanoidRigSheets(
   agent?: Pick<Agent, 'race' | 'equipment' | 'lifeStage'> &
-    Partial<Pick<Agent, 'species' | 'gender' | 'goblinRole' | 'profession' | 'traits' | 'acquiredTraits' | 'equipmentSlots'>>,
+    Partial<
+      Pick<
+        Agent,
+        | 'species'
+        | 'gender'
+        | 'goblinRole'
+        | 'profession'
+        | 'traits'
+        | 'acquiredTraits'
+        | 'equipmentSlots'
+        | 'prophet'
+      >
+    >,
   season?: Season
 ): {
   bodySheetKey: RigSheetKey;
@@ -429,6 +446,17 @@ export function resolveHumanoidRigSheets(
   }
   const headSheetKey = getRaceRigSheetKey(agent?.race);
   const femaleHeadKey = agent?.gender === 'female' ? getFemaleHeadSpriteKey(agent?.race) : null;
+
+  if (isSacredProphet(agent)) {
+    const priestSheet = `robe_priest_${agent!.prophet!.aspect}_rigsheet` as RigSheetKey;
+    return {
+      bodySheetKey: priestSheet,
+      headSheetKey,
+      femaleHeadKey,
+      armorSheetKey: null,
+    };
+  }
+
   const canWearArmor = !agent || agent.lifeStage === 'adult' || agent.lifeStage === 'elder';
   const baseArmorKey = canWearArmor ? resolveArmorRigSheetKey(agent?.equipment) : null;
 
@@ -567,6 +595,58 @@ function parseHexColor(hex: string): [number, number, number] {
   return [r, g, b];
 }
 
+let rigTintScratchCanvas: HTMLCanvasElement | null = null;
+let rigTintScratchCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Scratch canvas único e reutilizável para leitura/escrita de pixels na criação de cache.
+ * Mantém `{ willReadFrequently: true }` isolado fora dos canvases cacheados desenhados no rAF,
+ * evitando forçar rasterização em CPU na GPU mobile.
+ */
+function getRigTintScratch(w: number, h: number): {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+} | null {
+  if (typeof document === 'undefined') return null;
+  if (!rigTintScratchCanvas) {
+    rigTintScratchCanvas = document.createElement('canvas');
+  }
+  if (rigTintScratchCanvas.width < w || rigTintScratchCanvas.height < h) {
+    rigTintScratchCanvas.width = Math.max(rigTintScratchCanvas.width, w);
+    rigTintScratchCanvas.height = Math.max(rigTintScratchCanvas.height, h);
+    rigTintScratchCtx = null;
+  }
+  if (!rigTintScratchCtx) {
+    rigTintScratchCtx = rigTintScratchCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!rigTintScratchCtx) return null;
+  rigTintScratchCtx.setTransform(1, 0, 0, 1, 0, 0);
+  rigTintScratchCtx.globalCompositeOperation = 'source-over';
+  rigTintScratchCtx.globalAlpha = 1;
+  rigTintScratchCtx.clearRect(0, 0, w, h);
+  return { canvas: rigTintScratchCanvas, ctx: rigTintScratchCtx };
+}
+
+/**
+ * Copia o resultado final do scratch canvas para um canvas de cache comum (sem `willReadFrequently`)
+ * com `imageSmoothingQuality = 'high'`, preservando aceleração na GPU em todos os `drawImage` do rAF.
+ */
+function finalizeGpuRigPartCanvas(
+  scratch: HTMLCanvasElement,
+  w: number,
+  h: number
+): HTMLCanvasElement | null {
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const octx = out.getContext('2d');
+  if (!octx) return null;
+  octx.imageSmoothingEnabled = true;
+  octx.imageSmoothingQuality = 'high';
+  octx.drawImage(scratch, 0, 0, w, h, 0, 0, w, h);
+  return out;
+}
+
 function getTintedRigPartCanvas(
   sheetKey: RigSheetKey,
   sprite: ProcessedSprite,
@@ -578,13 +658,17 @@ function getTintedRigPartCanvas(
   if (!tintHex || typeof document === 'undefined') return null;
   if (!uniformMonsterTint && !part.tintSlot) return null;
 
-  // Goblin, Bandido, Hobgoblin, Manto Élfico, Peles de Orc e monstros humanoides preservam suas cores originais pintadas à mão
+  // Goblin, Bandido, Hobgoblin, Manto Élfico, Peles de Orc, Vestes Sacerdotais e monstros humanoides preservam suas cores originais pintadas à mão
   if (
     !uniformMonsterTint &&
     (sheetKey === 'villager_goblin_rigsheet' ||
       sheetKey === 'armor_hobgoblin_rigsheet' ||
       sheetKey === 'armor_elven_cloak_rigsheet' ||
       sheetKey === 'armor_orc_hide_rigsheet' ||
+      sheetKey === 'robe_priest_light_rigsheet' ||
+      sheetKey === 'robe_priest_flame_rigsheet' ||
+      sheetKey === 'robe_priest_nature_rigsheet' ||
+      sheetKey === 'robe_priest_shadow_rigsheet' ||
       sheetKey === 'monster_bandit_rigsheet' ||
       sheetKey === 'monster_zombie_rigsheet' ||
       sheetKey === 'monster_skeleton_rigsheet' ||
@@ -618,11 +702,9 @@ function getTintedRigPartCanvas(
     sheetMap.set(part.id, partMap);
   }
 
-  const cv = document.createElement('canvas');
-  cv.width = part.sw;
-  cv.height = part.sh;
-  const cctx = cv.getContext('2d', { willReadFrequently: true });
-  if (!cctx) return null;
+  const scratch = getRigTintScratch(part.sw, part.sh);
+  if (!scratch) return null;
+  const cctx = scratch.ctx;
 
   cctx.drawImage(sprite.source, part.sx, part.sy, part.sw, part.sh, 0, 0, part.sw, part.sh);
 
@@ -712,6 +794,9 @@ function getTintedRigPartCanvas(
     // Se leitura falhar, mantém a peça base sem erro
   }
 
+  const cv = finalizeGpuRigPartCanvas(scratch.canvas, part.sw, part.sh);
+  if (!cv) return null;
+
   if (rigTintCacheCount >= MAX_RIG_TINT_CACHE) {
     let evicted = false;
     for (const sMap of tintedRigPartCache.values()) {
@@ -776,11 +861,9 @@ function getSkinTintedRigPartCanvas(
   const cached = rigSkinPartCache.get(cacheKey);
   if (cached) return cached;
 
-  const cv = document.createElement('canvas');
-  cv.width = part.sw;
-  cv.height = part.sh;
-  const cctx = cv.getContext('2d', { willReadFrequently: true });
-  if (!cctx) return null;
+  const scratch = getRigTintScratch(part.sw, part.sh);
+  if (!scratch) return null;
+  const cctx = scratch.ctx;
 
   cctx.drawImage(sprite.source, part.sx, part.sy, part.sw, part.sh, 0, 0, part.sw, part.sh);
   try {
@@ -790,6 +873,9 @@ function getSkinTintedRigPartCanvas(
   } catch {
     return null;
   }
+
+  const cv = finalizeGpuRigPartCanvas(scratch.canvas, part.sw, part.sh);
+  if (!cv) return null;
 
   if (rigSkinPartCache.size >= MAX_RIG_SKIN_CACHE) {
     const oldestKey = rigSkinPartCache.keys().next().value;
@@ -855,6 +941,8 @@ function getRigFlashScratch(): { canvas: HTMLCanvasElement; ctx: CanvasRendering
   }
   if (!rigFlashCtx) return null;
   rigFlashCtx.setTransform(1, 0, 0, 1, 0, 0);
+  rigFlashCtx.imageSmoothingEnabled = true;
+  rigFlashCtx.imageSmoothingQuality = 'high';
   rigFlashCtx.globalCompositeOperation = 'source-over';
   rigFlashCtx.globalAlpha = 1;
   rigFlashCtx.clearRect(0, 0, RIG_FLASH_SIZE, RIG_FLASH_SIZE);
@@ -1059,14 +1147,16 @@ function drawHeadAccessoriesInSocket(
   const effectiveHairColor = profile.hairTintOverride ?? agent.appearance.hairColor;
   const isAdultLike = agent.lifeStage === 'adult' || agent.lifeStage === 'elder';
   const isWinter = season === 'Inverno';
-  const wearsHealerHood = agent.profession === 'Curandeiro' || agent.action === 'healing';
-  const isMage = isAdultLike && hasMagicAffinity(agent) && !wearsHealerHood;
+  const isProphet = isSacredProphet(agent);
+  const wearsHealerHood =
+    !isProphet && (agent.profession === 'Curandeiro' || agent.action === 'healing');
+  const isMage = !isProphet && isAdultLike && hasMagicAffinity(agent) && !wearsHealerHood;
   const wearsCrown = isAdultLike && isClanLeader;
-  const wearsHelmet = isAdultLike && armorSheetKey === 'armor_steel_rigsheet';
+  const wearsHelmet = !isProphet && isAdultLike && armorSheetKey === 'armor_steel_rigsheet';
   const isMerchant =
-    agent.profession === 'Mercador' && !isWinter && !wearsHealerHood && !armorSheetKey;
+    !isProphet && agent.profession === 'Mercador' && !isWinter && !wearsHealerHood && !armorSheetKey;
   const isFarmer =
-    agent.profession === 'Fazendeiro' && !isWinter && !wearsHealerHood && !armorSheetKey;
+    !isProphet && agent.profession === 'Fazendeiro' && !isWinter && !wearsHealerHood && !armorSheetKey;
 
   // 1. Barba masculina (adultos/idosos e anões masculinos não-crianças, grisalha em idosos)
   const hasDwarfBeard = agent.race === 'dwarf' && agent.gender === 'male' && agent.lifeStage !== 'child';
@@ -1089,13 +1179,18 @@ function drawHeadAccessoriesInSocket(
   const helmetLoaded = wearsHelmet ? getLoadedSprite('hat_helmet') : null;
   const wizardLoaded = isMage ? getLoadedSprite('hat_wizard') : null;
   const wearsElfHood =
-    armorSheetKey === 'armor_elven_cloak_rigsheet' ||
-    (isAdultLike && agent.equipment?.armorSpriteKey === 'armor_elven_cloak') ||
-    (agent.race === 'elf' && !isWinter && (agent.profession === 'Caçador' || Boolean(agent.guildMember)));
+    !isProphet &&
+    (armorSheetKey === 'armor_elven_cloak_rigsheet' ||
+      (isAdultLike && agent.equipment?.armorSpriteKey === 'armor_elven_cloak') ||
+      (agent.race === 'elf' && !isWinter && (agent.profession === 'Caçador' || Boolean(agent.guildMember))));
   const elfHoodLoaded = wearsElfHood ? getLoadedSprite('hat_elf_hood') : null;
   const hidesHighHair =
     !crownLoaded &&
-    (Boolean(helmetLoaded) || Boolean(wizardLoaded) || wearsHealerHood || Boolean(elfHoodLoaded) || isWinter) &&
+    (Boolean(helmetLoaded) ||
+      Boolean(wizardLoaded) ||
+      wearsHealerHood ||
+      Boolean(elfHoodLoaded) ||
+      (isWinter && !isProphet)) &&
     (agent.appearance.hairStyle === 'bun' || agent.appearance.hairStyle === 'curly');
 
   if (!hidesHighHair) {
@@ -1114,7 +1209,7 @@ function drawHeadAccessoriesInSocket(
     }
   }
 
-  // 3. Chapéus, elmos, coroa e capuz calibrados dentro do HEAD_SOCKET
+  // 3. Chapéus, elmos, coroa e capuz calibrados dentro do HEAD_SOCKET (Profeta dispensa gorro de inverno)
   if (crownLoaded) {
     drawCalibratedHeadgearInSocket(ctx, 'hat_crown', crownLoaded, pxScale, centerX, centerY);
   } else if (helmetLoaded) {
@@ -1139,7 +1234,7 @@ function drawHeadAccessoriesInSocket(
     drawCalibratedHeadgearInSocket(ctx, 'hat_wizard', wizardLoaded, pxScale, centerX, centerY);
   } else if (elfHoodLoaded) {
     drawCalibratedHeadgearInSocket(ctx, 'hat_elf_hood', elfHoodLoaded, pxScale, centerX, centerY);
-  } else if (isWinter) {
+  } else if (isWinter && !isProphet) {
     const hatWinter = getLoadedSprite('hat_winter');
     if (hatWinter) {
       drawCalibratedHeadgearInSocket(ctx, 'hat_winter', hatWinter, pxScale, centerX, centerY);
@@ -1969,10 +2064,17 @@ export function drawVillagerRig(
   if (!bodySprite) return false;
 
   // v0.35.0: D&D Mix-and-Match — resolve folha visual por categoria (chest, gloves, boots)
+  // v0.36.10b: Profetas mantêm as 10 peças da veste sacerdotal e não recebem tintagem de clã/conjurador
+  const prophetSheetKey = isSacredProphet(agent)
+    ? (`robe_priest_${agent!.prophet!.aspect}_rigsheet` as RigSheetKey)
+    : null;
   const resolvedSlots = resolveAgentEquipmentSlots(agent, bodySheetKey, season);
-  const chestSheetKey = (resolvedSlots.chest?.sheetKey as RigSheetKey | undefined) ?? bodySheetKey;
-  const glovesSheetKey = (resolvedSlots.gloves?.sheetKey as RigSheetKey | undefined) ?? bodySheetKey;
-  const bootsSheetKey = (resolvedSlots.boots?.sheetKey as RigSheetKey | undefined) ?? bodySheetKey;
+  const chestSheetKey =
+    prophetSheetKey ?? (resolvedSlots.chest?.sheetKey as RigSheetKey | undefined) ?? bodySheetKey;
+  const glovesSheetKey =
+    prophetSheetKey ?? (resolvedSlots.gloves?.sheetKey as RigSheetKey | undefined) ?? bodySheetKey;
+  const bootsSheetKey =
+    prophetSheetKey ?? (resolvedSlots.boots?.sheetKey as RigSheetKey | undefined) ?? bodySheetKey;
   const chestSprite = getLoadedSprite(chestSheetKey) ?? bodySprite;
   const glovesSprite = getLoadedSprite(glovesSheetKey) ?? bodySprite;
   const bootsSprite = getLoadedSprite(bootsSheetKey) ?? bodySprite;
@@ -1999,8 +2101,9 @@ export function drawVillagerRig(
     ? computeIndividualBodyScale(agent.id)
     : { heightScale: 1, widthScale: 1 };
 
-  const hasClanTint = Boolean(clanCrest?.primaryColor);
-  const isCasterBody = activeChestKey === 'robe_caster_rigsheet';
+  const isProphetBody = Boolean(prophetSheetKey);
+  const hasClanTint = !isProphetBody && Boolean(clanCrest?.primaryColor);
+  const isCasterBody = !isProphetBody && activeChestKey === 'robe_caster_rigsheet';
   const casterRobeTint =
     agent?.profession === 'Curandeiro' ? '#2F7A54' : '#4E4694';
   const effectiveTunicColor = isCasterBody

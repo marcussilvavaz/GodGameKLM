@@ -7,19 +7,23 @@ import type {
   FarmPlot,
   InterVillageCaravan,
   LootPouch,
+  LostGodStatue,
   MerchantCaravanState,
   ResourceNode,
   Season,
   Structure,
 } from '../types/world';
+import { LOST_GOD_STATUE_CATALOG } from '../simulation/lostGod';
 import { getForageSpritePhase, getLoadedSprite, type ProcessedSprite, type SpriteKey } from './spriteAssets';
 import {
   drawClanCrestCanvas,
   getClanBannerSprite,
+  getRealmCrestSprite,
   getTintedAgentSprite,
   getTintedBannerSprite,
 } from './spriteTintCache';
 import { drawVillagerRig } from './villagerRig';
+import type { RealmIdentity } from './realmIdentity';
 
 const INK_OUTLINE = '#3b2f24';
 
@@ -726,6 +730,110 @@ function drawSoftGroundShadow(
   ctx.globalAlpha = prevAlpha;
 }
 
+/**
+ * Desenha o escudo heráldico pintado do reino (~17 px de altura, tintado pela cor primária)
+ * na fachada/cumeeira de prédios públicos concluídos — com fallback vetorial compacto
+ * enquanto o sprite lazy carrega, sempre sem haste vertical para não confundir com `clan_banner`.
+ */
+function drawRealmShieldBadge(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  identity: RealmIdentity | null | undefined
+): void {
+  if (!identity) return;
+
+  const crestSprite = getRealmCrestSprite(identity.race, identity.primaryHex);
+  if (crestSprite) {
+    const drawH = 17;
+    const drawW = drawH * (crestSprite.width / Math.max(1, crestSprite.height));
+    ctx.drawImage(crestSprite.source, cx - drawW * 0.5, cy - drawH * 0.5, drawW, drawH);
+    return;
+  }
+
+  const hw = 5.5;
+  const hh = 6.5;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(cx - hw, cy - hh);
+  ctx.lineTo(cx + hw, cy - hh);
+  ctx.lineTo(cx + hw, cy + 0.6);
+  ctx.quadraticCurveTo(cx + hw * 0.72, cy + hh * 0.68, cx, cy + hh);
+  ctx.quadraticCurveTo(cx - hw * 0.72, cy + hh * 0.68, cx - hw, cy + 0.6);
+  ctx.closePath();
+
+  ctx.fillStyle = identity.primaryHex;
+  ctx.fill();
+  ctx.lineWidth = 1.3;
+  ctx.strokeStyle = identity.borderHex;
+  ctx.stroke();
+
+  // Contorno externo sutil de tinta para contraste limpo contra telhados/pedras
+  ctx.lineWidth = 0.85;
+  ctx.strokeStyle = INK_OUTLINE;
+  ctx.stroke();
+
+  // Glifo racial minimalista centralizado
+  ctx.fillStyle = identity.borderHex;
+  ctx.strokeStyle = identity.borderHex;
+  ctx.lineWidth = 1.1;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (identity.glyph === 'crown') {
+    // Coroa / sol de 3 pontas
+    ctx.beginPath();
+    ctx.moveTo(cx - 3.1, cy + 2.0);
+    ctx.lineTo(cx - 3.1, cy - 1.5);
+    ctx.lineTo(cx - 1.3, cy + 0.2);
+    ctx.lineTo(cx, cy - 2.6);
+    ctx.lineTo(cx + 1.3, cy + 0.2);
+    ctx.lineTo(cx + 3.1, cy - 1.5);
+    ctx.lineTo(cx + 3.1, cy + 2.0);
+    ctx.closePath();
+    ctx.fill();
+  } else if (identity.glyph === 'leaf') {
+    // Folha / estrela élfica alongada
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 3.2);
+    ctx.quadraticCurveTo(cx + 3.2, cy - 0.6, cx, cy + 3.0);
+    ctx.quadraticCurveTo(cx - 3.2, cy - 0.6, cx, cy - 3.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = identity.primaryHex;
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 1.6);
+    ctx.lineTo(cx, cy + 1.9);
+    ctx.stroke();
+  } else if (identity.glyph === 'anvil') {
+    // Bigorna / losango anão
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 3.0);
+    ctx.lineTo(cx + 3.0, cy);
+    ctx.lineTo(cx, cy + 3.0);
+    ctx.lineTo(cx - 3.0, cy);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    // Presas / cruzado orc
+    ctx.beginPath();
+    ctx.moveTo(cx - 2.6, cy + 2.2);
+    ctx.quadraticCurveTo(cx - 2.8, cy - 0.8, cx - 1.2, cy - 2.5);
+    ctx.moveTo(cx + 2.6, cy + 2.2);
+    ctx.quadraticCurveTo(cx + 2.8, cy - 0.8, cx + 1.2, cy - 2.5);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 2.4, cy + 1.4);
+    ctx.lineTo(cx + 2.4, cy + 1.4);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+
 export function drawStructure(
   ctx: CanvasRenderingContext2D,
   structure: Structure,
@@ -737,24 +845,25 @@ export function drawStructure(
   clanCrest: ClanCrest | null = null,
   villageRace?: CivilizedRace,
   captiveAgent: Agent | null = null,
-  captiveSelected = false
+  captiveSelected = false,
+  realmIdentity: RealmIdentity | null = null
 ): void {
   if (structure.kind === 'campfire') {
     drawCampfire(ctx, structure, animTime, isSelected, nightStrength);
   } else if (structure.kind === 'water_well') {
     drawWaterWell(ctx, structure, animTime, season, isSelected);
   } else if (structure.kind === 'market_stall') {
-    drawMarketStall(ctx, structure, animTime, season, isSelected, nightStrength);
+    drawMarketStall(ctx, structure, animTime, season, isSelected, nightStrength, realmIdentity);
   } else if (structure.kind === 'blacksmith_forge') {
-    drawBlacksmithForge(ctx, structure, animTime, season, isSelected, nightStrength);
+    drawBlacksmithForge(ctx, structure, animTime, season, isSelected, nightStrength, realmIdentity);
   } else if (structure.kind === 'adventurer_guild') {
-    drawAdventurerGuild(ctx, structure, animTime, season, isSelected, nightStrength);
+    drawAdventurerGuild(ctx, structure, animTime, season, isSelected, nightStrength, realmIdentity);
   } else if (structure.kind === 'herbalist_hut') {
-    drawHerbalistHut(ctx, structure, animTime, season, isSelected, nightStrength);
+    drawHerbalistHut(ctx, structure, animTime, season, isSelected, nightStrength, realmIdentity);
   } else if (structure.kind === 'watchtower_wood') {
-    drawWatchtowerWood(ctx, structure, animTime, season, isSelected, nightStrength);
+    drawWatchtowerWood(ctx, structure, animTime, season, isSelected, nightStrength, realmIdentity);
   } else if (structure.kind === 'outpost_shelter') {
-    drawOutpostShelter(ctx, structure, animTime, season, isSelected, nightStrength);
+    drawOutpostShelter(ctx, structure, animTime, season, isSelected, nightStrength, realmIdentity);
   } else if (structure.kind === 'memorial_gravestone') {
     drawMemorialGravestone(ctx, structure, animTime, season, isSelected);
   } else if (structure.kind === 'memorial_family_tomb') {
@@ -976,7 +1085,8 @@ function drawMarketStall(
   animTime: number,
   season: Season,
   isSelected: boolean,
-  nightStrength: number
+  nightStrength: number,
+  realmIdentity: RealmIdentity | null = null
 ): void {
   const { x, y, buildProgress, complete } = structure;
   const isWinter = season === 'Inverno';
@@ -1016,6 +1126,7 @@ function drawMarketStall(
       const lanY = drawn.top + drawn.drawH * 0.52;
       drawWarmRadialGlow(ctx, lanX, lanY, 28, 28, nightStrength * 0.72);
     }
+    drawRealmShieldBadge(ctx, x, drawn.top + drawn.drawH * 0.34, realmIdentity);
     ctx.restore();
     return;
   }
@@ -1129,7 +1240,8 @@ function drawBlacksmithForge(
   animTime: number,
   season: Season,
   isSelected: boolean,
-  nightStrength: number
+  nightStrength: number,
+  realmIdentity: RealmIdentity | null = null
 ): void {
   const { x, y, buildProgress, complete, level } = structure;
   const isWinter = season === 'Inverno';
@@ -1180,6 +1292,7 @@ function drawBlacksmithForge(
       ctx.arc(x + 12, y - 16, 10 + runePulse * 3, 0, Math.PI * 2);
       ctx.fill();
     }
+    drawRealmShieldBadge(ctx, x + 2, drawn.top + drawn.drawH * 0.38, realmIdentity);
     ctx.restore();
     return;
   }
@@ -1221,6 +1334,7 @@ function drawBlacksmithForge(
   if (normProgress < 1) {
     drawBuildProgressBar(ctx, x, y + 22, normProgress);
   }
+  drawRealmShieldBadge(ctx, x, y - 36, realmIdentity);
   ctx.restore();
 }
 
@@ -1230,7 +1344,8 @@ function drawAdventurerGuild(
   animTime: number,
   season: Season,
   isSelected: boolean,
-  nightStrength: number
+  nightStrength: number,
+  realmIdentity: RealmIdentity | null = null
 ): void {
   const { x, y, buildProgress, complete, level } = structure;
   const isWinter = season === 'Inverno';
@@ -1255,7 +1370,8 @@ function drawAdventurerGuild(
   const spriteKey = level >= 2 ? 'guild_hall' : 'adventurer_guild_lv1';
   const sprite = getLoadedSprite(spriteKey) ?? getLoadedSprite('adventurer_guild_lv1');
   if (sprite) {
-    drawAnchoredSprite(ctx, sprite, x, y + 30, level >= 2 ? 152 : 138);
+    const drawn = drawAnchoredSprite(ctx, sprite, x, y + 30, level >= 2 ? 152 : 138);
+    drawRealmShieldBadge(ctx, x, drawn.top + drawn.drawH * 0.35, realmIdentity);
     ctx.restore();
     return;
   }
@@ -1279,11 +1395,15 @@ function drawAdventurerGuild(
   ctx.stroke();
 
   // Emblema de escudo na fachada
-  ctx.fillStyle = '#E5B53B';
-  ctx.beginPath();
-  ctx.arc(x, y - 16, 8, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
+  if (realmIdentity) {
+    drawRealmShieldBadge(ctx, x, y - 16, realmIdentity);
+  } else {
+    ctx.fillStyle = '#E5B53B';
+    ctx.beginPath();
+    ctx.arc(x, y - 16, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
 
   if (normProgress < 1) {
     drawBuildProgressBar(ctx, x, y + 22, normProgress);
@@ -2029,7 +2149,7 @@ function drawHouse(
   }
 
   // Sombra suave difusa ancorada na base da casa (~2.8x altura do habitante)
-  drawSoftGroundShadow(ctx, x + 4, y + 22, level === 1 && complete ? 58 : 70, 32, 0.24);
+  drawSoftGroundShadow(ctx, x + 4, y + 22, level === 1 && complete ? 58 : level >= 3 ? 74 : 70, 32, 0.24);
 
   // 1. Obra em andamento (0%..99%) — usa sprite pintado `construction_site.png`
   if (!complete) {
@@ -2038,7 +2158,50 @@ function drawHouse(
     return;
   }
 
-  // 2. Abrigo Primitivo (Nível 1) — usa sprite pintado `hut_primitive.png`
+  // 2. Casas não-humanas (Elfo / Anão / Orc) usam sprite racial em TODOS os níveis (Lv.1–3).
+  // Enquanto o lazy load não conclui, caem no fluxo humano abaixo como fallback.
+  if (villageRace && villageRace !== 'human') {
+    const racialHouseKey: SpriteKey =
+      villageRace === 'elf'
+        ? 'house_elf'
+        : villageRace === 'dwarf'
+          ? 'house_dwarf'
+          : 'house_orc';
+    const racialSprite = getLoadedSprite(racialHouseKey);
+    if (racialSprite) {
+      const targetW =
+        level <= 1 ? Math.round(138 * 0.86) : level >= 3 ? Math.round(138 * 1.08) : 138;
+      const anchorY = level <= 1 ? y + 32 : level >= 3 ? y + 38 : y + 36;
+      const drawn = drawAnchoredSprite(ctx, racialSprite, x, anchorY, targetW);
+
+      const houseAnchor = HOUSE_CHIMNEY_ANCHORS[racialHouseKey];
+      const chimX = drawn.left + drawn.drawW * houseAnchor.nx;
+      const chimTopY = drawn.top + drawn.drawH * houseAnchor.ny;
+      drawChimneySmokeOverlay(ctx, chimX, chimTopY, animTime, variant, level >= 3 ? 46 : 42, level >= 3 ? 0.58 : 0.54);
+
+      if (nightStrength > 0.12) {
+        const winX = drawn.left + drawn.drawW * 0.56;
+        const winY = drawn.top + drawn.drawH * 0.64;
+        const glowSize = level >= 3 ? 34 : level <= 1 ? 24 : 28;
+        drawWarmRadialGlow(ctx, winX, winY, glowSize, glowSize, nightStrength * (level >= 3 ? 0.68 : 0.6));
+
+        if (level >= 2) {
+          const lanX = drawn.left + drawn.drawW * 0.19;
+          const lanY = drawn.top + drawn.drawH * 0.56;
+          drawWarmRadialGlow(ctx, lanX, lanY, 24, 24, nightStrength * 0.56);
+        }
+      }
+
+      if (sleepingOccupants > 0) {
+        drawSleepingZzz(ctx, x - 4, drawn.top + 8, animTime);
+      }
+
+      ctx.restore();
+      return;
+    }
+  }
+
+  // 3. Abrigo Primitivo Humano (Nível 1) — usa sprite pintado `hut_primitive.png`
   if (level === 1) {
     const hutSprite = getLoadedSprite('hut_primitive');
     if (hutSprite) {
@@ -2064,7 +2227,7 @@ function drawHouse(
     return;
   }
 
-  // 3. Casa de Pedra (Nível 3) ou Casa de Madeira (Nível 2)
+  // 4. Casa de Pedra Humana (Nível 3) ou Casa de Madeira Humana (Nível 2)
   // v0.35.0: Quintais produtivos (`coop`, `apiary`, `garden`) agora são desenhados no Y-sort principal
   // em `canvasRenderer.ts` fora do `footprintRadius` da casa.
   if (level >= 3) {
@@ -2091,23 +2254,12 @@ function drawHouse(
     }
   }
 
-  const racialHouseKey: SpriteKey | null =
-    villageRace === 'elf' && getLoadedSprite('house_elf')
-      ? 'house_elf'
-      : villageRace === 'dwarf' && getLoadedSprite('house_dwarf')
-        ? 'house_dwarf'
-        : villageRace === 'orc' && getLoadedSprite('house_orc')
-          ? 'house_orc'
-          : null;
-  const houseSprite = (racialHouseKey && getLoadedSprite(racialHouseKey)) || getLoadedSprite('house');
+  const houseSprite = getLoadedSprite('house');
   if (houseSprite) {
     const drawn = drawAnchoredSprite(ctx, houseSprite, x, y + 36, 138);
 
-    // Fumaça animada calibrada pela boca da chaminé de cada sprite racial/humano
-    const houseAnchor =
-      racialHouseKey && racialHouseKey in HOUSE_CHIMNEY_ANCHORS
-        ? HOUSE_CHIMNEY_ANCHORS[racialHouseKey]
-        : HOUSE_CHIMNEY_ANCHORS.house;
+    // Fumaça animada calibrada pela boca da chaminé
+    const houseAnchor = HOUSE_CHIMNEY_ANCHORS.house;
     const chimX = drawn.left + drawn.drawW * houseAnchor.nx;
     const chimTopY = drawn.top + drawn.drawH * houseAnchor.ny;
     drawChimneySmokeOverlay(ctx, chimX, chimTopY, animTime, variant, 42, 0.54);
@@ -2581,7 +2733,8 @@ function drawHerbalistHut(
   animTime: number,
   season: Season,
   isSelected: boolean,
-  nightStrength: number
+  nightStrength: number,
+  realmIdentity: RealmIdentity | null = null
 ): void {
   const { x, y, buildProgress, complete } = structure;
   const isWinter = season === 'Inverno';
@@ -2604,7 +2757,8 @@ function drawHerbalistHut(
 
   const sprite = getLoadedSprite('herbalist_hut');
   if (sprite) {
-    drawAnchoredSprite(ctx, sprite, x, y + 26, 118);
+    const drawn = drawAnchoredSprite(ctx, sprite, x, y + 26, 118);
+    drawRealmShieldBadge(ctx, x, drawn.top + drawn.drawH * 0.42, realmIdentity);
     ctx.restore();
     return;
   }
@@ -2638,6 +2792,7 @@ function drawHerbalistHut(
   ctx.beginPath();
   ctx.arc(x + 15, y - 6, 5, 0, Math.PI * 2);
   ctx.fill();
+  drawRealmShieldBadge(ctx, x, y - 24, realmIdentity);
   ctx.restore();
 }
 
@@ -2647,7 +2802,8 @@ function drawWatchtowerWood(
   animTime: number,
   season: Season,
   isSelected: boolean,
-  nightStrength: number
+  nightStrength: number,
+  realmIdentity: RealmIdentity | null = null
 ): void {
   const { x, y, buildProgress, complete } = structure;
   const isWinter = season === 'Inverno';
@@ -2670,7 +2826,7 @@ function drawWatchtowerWood(
 
   const sprite = getLoadedSprite('watchtower_wood');
   if (sprite) {
-    drawAnchoredSprite(ctx, sprite, x, y + 26, 126);
+    const drawn = drawAnchoredSprite(ctx, sprite, x, y + 26, 126);
     if (structure.assignedWatcherId) {
       // Pequeno sinalizador âmbar discreto indicando vigia ativo no posto
       ctx.fillStyle = '#F6C94E';
@@ -2681,6 +2837,7 @@ function drawWatchtowerWood(
       ctx.fill();
       ctx.stroke();
     }
+    drawRealmShieldBadge(ctx, x, drawn.top + drawn.drawH * 0.44, realmIdentity);
     ctx.restore();
     return;
   }
@@ -2710,6 +2867,7 @@ function drawWatchtowerWood(
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
+  drawRealmShieldBadge(ctx, x, y - 43, realmIdentity);
   ctx.restore();
 }
 
@@ -2719,7 +2877,8 @@ function drawOutpostShelter(
   animTime: number,
   season: Season,
   isSelected: boolean,
-  nightStrength: number
+  nightStrength: number,
+  realmIdentity: RealmIdentity | null = null
 ): void {
   const { x, y, buildProgress, complete } = structure;
   const isWinter = season === 'Inverno';
@@ -2742,7 +2901,8 @@ function drawOutpostShelter(
 
   const sprite = getLoadedSprite('outpost_shelter');
   if (sprite) {
-    drawAnchoredSprite(ctx, sprite, x, y + 24, 112);
+    const drawn = drawAnchoredSprite(ctx, sprite, x, y + 24, 112);
+    drawRealmShieldBadge(ctx, x, drawn.top + drawn.drawH * 0.42, realmIdentity);
     ctx.restore();
     return;
   }
@@ -2764,6 +2924,7 @@ function drawOutpostShelter(
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
+  drawRealmShieldBadge(ctx, x, y - 22, realmIdentity);
   ctx.restore();
 }
 
@@ -4556,6 +4717,117 @@ export function drawVillageProp(
     ctx.translate(x, y);
     if (flipX) ctx.scale(-1, 1);
     drawBottomAnchoredSprite(ctx, sprite, 0, 8, targetWidth, 0.85);
+  }
+  ctx.restore();
+}
+
+export function drawLostGodStatue(
+  ctx: CanvasRenderingContext2D,
+  statue: LostGodStatue,
+  animTime: number,
+  _season: Season,
+  isSelected: boolean
+): void {
+  const { x, y, aspect } = statue;
+  const meta = LOST_GOD_STATUE_CATALOG[aspect];
+  const scale = 1;
+
+  if (isSelected) {
+    drawSelectionGlow(ctx, x, y + 6, 36, 18, animTime);
+  }
+
+  ctx.save();
+  ctx.translate(x, y);
+  drawSoftGroundShadow(ctx, 2 * scale, 6 * scale, 24 * scale, 11 * scale, 0.28);
+
+  const isDesecrated = Boolean(statue.desecratedByVillageId);
+
+  if (isDesecrated) {
+    const pulse = 0.28 + 0.1 * Math.sin(animTime * 2.8 + x * 0.02);
+    ctx.save();
+    ctx.globalAlpha *= pulse;
+    ctx.fillStyle = '#5C2228';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 28, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  } else if (statue.discoveredByVillageIds.length > 0) {
+    const pulse = 0.14 + 0.06 * Math.sin(animTime * 2.2 + x * 0.01);
+    ctx.save();
+    ctx.globalAlpha *= pulse;
+    ctx.fillStyle = meta.accentHex;
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 24, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  const spriteKey = `statue_lost_god_${aspect}` as SpriteKey;
+  const sprite = getLoadedSprite(spriteKey);
+  if (sprite) {
+    drawAnchoredSprite(ctx, sprite, 0, 12 * scale, 92 * scale);
+  } else {
+    // Fallback vetorial discreto enquanto o sprite lazy carrega
+    ctx.fillStyle = '#8C8980';
+    ctx.strokeStyle = INK_OUTLINE;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(-18, -4, 36, 14, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#B7B2A6';
+    ctx.beginPath();
+    ctx.roundRect(-11, -56, 22, 54, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = isDesecrated ? '#5C2228' : meta.accentHex;
+    ctx.beginPath();
+    ctx.arc(0, -64, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  if (isDesecrated) {
+    // Faixa de fuligem no pedestal + 3 rachaduras escuras (sem shadowBlur/ctx.filter)
+    ctx.save();
+    ctx.globalAlpha *= 0.62;
+    ctx.fillStyle = '#2B211A';
+    ctx.beginPath();
+    ctx.ellipse(0, 1, 17, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = '#2B211A';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-7, -2);
+    ctx.lineTo(-2, -16);
+    ctx.lineTo(-5, -28);
+    ctx.moveTo(6, -1);
+    ctx.lineTo(3, -14);
+    ctx.lineTo(8, -24);
+    ctx.moveTo(-1, -4);
+    ctx.lineTo(2, -9);
+    ctx.stroke();
+
+    // 3 fios sutis de fumaça subindo por Math.sin/cos(animTime)
+    ctx.fillStyle = '#4A3F3D';
+    for (let i = 0; i < 3; i++) {
+      const phase = animTime * 1.4 + i * 2.1 + x * 0.01;
+      const lift = (phase * 14) % 34;
+      const wx = Math.sin(phase * 1.7 + i) * 7 + (i - 1) * 8;
+      const wy = -18 - lift;
+      const r = 3.2 + (lift / 34) * 2.6;
+      const alpha = 0.34 * (1 - lift / 34);
+      ctx.save();
+      ctx.globalAlpha *= alpha;
+      ctx.beginPath();
+      ctx.arc(wx, wy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
   }
   ctx.restore();
 }

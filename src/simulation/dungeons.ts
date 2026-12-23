@@ -32,6 +32,7 @@ import {
   rollDie,
   stepUnconsciousAgent,
   tryCastClericHealingPrayer,
+  tryConsumeHealingPotion,
   wearEquipmentDurability,
   type RollAdvantageMode,
 } from './combat';
@@ -55,7 +56,8 @@ import { notifyProtagonistEvent } from './protagonists';
 import { recordDeceasedInMemorial } from './settlement6A';
 import { handleAgentLoss } from './social';
 import { addDiaryEntry } from './traits';
-import { getAgentVillage } from './villages';
+import { getAgentVillage, pushVillageHistory } from './villages';
+import { addClanHistoryMilestone, getClanById } from './clans';
 import { computeGuildRankForAgent, handleGuildPartyMemberLoss } from './guild';
 import {
   applyPoisonOrToxicResistance,
@@ -207,6 +209,61 @@ export function createDefaultDeepestFloorByTheme(): Record<DungeonTheme, number>
     volcanic_cavern: 0,
     toxic_pit: 0,
   };
+}
+
+/**
+ * v0.36.13: Registra o maior andar efetivamente visitado por tema e no portal,
+ * sem alterar `world.deepestFloorByTheme` (que permanece exclusivo dos marcos 5/10/15 para atalhos).
+ */
+export function recordDungeonFloorVisited(
+  world: WorldState,
+  theme: DungeonTheme,
+  floor: number,
+  dungeon?: DungeonSite
+): void {
+  const safeFloor = Math.max(0, Math.floor(Number.isFinite(floor) ? floor : 0));
+  if (safeFloor <= 0) return;
+  if (!world.highestVisitedFloorByTheme) {
+    world.highestVisitedFloorByTheme = createDefaultDeepestFloorByTheme();
+  }
+  const prevTheme = Math.max(0, Math.floor(world.highestVisitedFloorByTheme[theme] ?? 0));
+  if (safeFloor > prevTheme) {
+    world.highestVisitedFloorByTheme[theme] = safeFloor;
+  }
+  if (dungeon) {
+    const prevDungeon = Math.max(0, Math.floor(dungeon.deepestReachedFloor ?? 0));
+    if (safeFloor > prevDungeon) {
+      dungeon.deepestReachedFloor = safeFloor;
+    }
+  }
+}
+
+/**
+ * v0.36.13: Retorna o maior andar visitado conhecido para um tema/portal,
+ * combinando `highestVisitedFloorByTheme`, marco consolidado, `dungeon.deepestReachedFloor` e run ativa.
+ */
+export function getDungeonHighestVisitedFloor(
+  world: WorldState | null | undefined,
+  theme: DungeonTheme | undefined,
+  dungeon?: DungeonSite | null
+): number {
+  let maxFloor = Math.max(0, Math.floor(dungeon?.deepestReachedFloor ?? 0));
+  if (!world) return maxFloor;
+  if (theme) {
+    maxFloor = Math.max(
+      maxFloor,
+      Math.floor(world.highestVisitedFloorByTheme?.[theme] ?? 0),
+      Math.floor(world.deepestFloorByTheme?.[theme] ?? 0)
+    );
+  }
+  const activeRuns = world.dungeonRuns ?? [];
+  for (let i = 0; i < activeRuns.length; i++) {
+    const r = activeRuns[i];
+    if ((dungeon && r.dungeonId === dungeon.id) || (theme && r.theme === theme)) {
+      maxFloor = Math.max(maxFloor, Math.floor(r.floor));
+    }
+  }
+  return Math.max(0, maxFloor);
 }
 
 export function inferDungeonTheme(dungeon: Pick<DungeonSite, 'theme' | 'name' | 'biomeTheme' | 'guardianSpecies'>): DungeonTheme {
@@ -463,6 +520,25 @@ export function getDungeonRoomKindForSlot(
   return resolveDungeonRoomKindWithRng(floor, roomIndex, totalRooms, rng);
 }
 
+const potionUsedInRoomByRun = new WeakMap<ActiveDungeonRun, Set<string>>();
+
+export function clearDungeonRoomPotionUsage(run: ActiveDungeonRun): void {
+  potionUsedInRoomByRun.get(run)?.clear();
+}
+
+export function hasUsedPotionInRoom(run: ActiveDungeonRun, agentId: string): boolean {
+  return Boolean(potionUsedInRoomByRun.get(run)?.has(agentId));
+}
+
+function markPotionUsedInRoom(run: ActiveDungeonRun, agentId: string): void {
+  let set = potionUsedInRoomByRun.get(run);
+  if (!set) {
+    set = new Set<string>();
+    potionUsedInRoomByRun.set(run, set);
+  }
+  set.add(agentId);
+}
+
 /**
  * Gera determinística e sob demanda apenas a sala atual (`roomIndex`) do andar atual (`floor`),
  * descartando completamente qualquer estado de salas anteriores.
@@ -506,6 +582,7 @@ export function generateCurrentDungeonRoom(
   run.roomKind = roomKind;
 
   run.roomEventResolved = false;
+  clearDungeonRoomPotionUsage(run);
 
   if (roomKind === 'rest') {
     run.roomMonsters = [];
@@ -712,6 +789,7 @@ export function startDungeonRun(
   generateCurrentDungeonRoom(run, false, getWorldRules(world).monsterStatMultiplier);
 
   dungeon.activeRunId = run.id;
+  recordDungeonFloorVisited(world, theme, startFloor, dungeon);
   world.dungeonRuns.push(run);
 
   for (const m of aliveMembers) {
@@ -729,10 +807,23 @@ export function startDungeonRun(
     guildParty.status = 'in_dungeon';
     guildParty.inDungeonId = dungeon.id;
     guildParty.activeDungeonRunId = run.id;
-    // Remove o AdventurerParty de deslocamento de superfície para não conflitar em stepAdventurerParties
+    // Remove o AdventurerParty de deslocamento de superfície e libera `partyId` de membros atrasados/inconscientes
     if (Array.isArray(world.adventurerParties)) {
       const idx = world.adventurerParties.findIndex((p) => p.id === guildParty.id);
       if (idx >= 0) {
+        const surfaceParty = world.adventurerParties[idx];
+        const enteredIds = new Set(run.memberIds);
+        for (const memberId of surfaceParty.memberIds) {
+          if (enteredIds.has(memberId)) continue;
+          const leftBehind = world.agents.find((a) => a.id === memberId);
+          if (leftBehind && leftBehind.partyId === surfaceParty.id) {
+            leftBehind.partyId = null;
+            if (leftBehind.alive && !leftBehind.unconscious && !leftBehind.captiveInStructureId) {
+              leftBehind.action = 'wandering';
+              leftBehind.actionLabel = 'Retornando à vila';
+            }
+          }
+        }
         world.adventurerParties.splice(idx, 1);
       }
     }
@@ -850,11 +941,15 @@ function releaseRunMembersToSurface(
 
     if (options.applyEarlyRetreatPenalty) {
       guildParty.defeatMarks = (guildParty.defeatMarks ?? 0) + 1;
+      guildParty.questsFailed = (guildParty.questsFailed ?? 0) + 1;
       guildParty.lastDefeatReason = options.retreatReason ?? 'recuo antes do marco 5/10/15';
       appendGuildHistory(
         guildParty,
         `Dia ${world.time.totalDays}: Recuou no Andar ${run.floor} (${guildParty.lastDefeatReason}).`
       );
+      for (const m of members) {
+        m.guildQuestsFailed = (m.guildQuestsFailed ?? 0) + 1;
+      }
       if (quest && quest.status === 'active') {
         quest.status = 'open';
         quest.assignedPartyId = null;
@@ -863,17 +958,20 @@ function releaseRunMembersToSurface(
       const fameGain = Math.max(2, Math.floor(run.floor / 5) * 2);
       guildParty.fame += fameGain;
       guildParty.deepestFloorReached = Math.max(guildParty.deepestFloorReached ?? 0, run.floor);
-      guildParty.deepestFloorByTheme = guildParty.deepestFloorByTheme ?? {};
-      guildParty.deepestFloorByTheme[run.theme] = Math.max(
-        guildParty.deepestFloorByTheme[run.theme] ?? 0,
-        run.floor
-      );
+      if (run.floor >= 5 && run.floor % 5 === 0) {
+        guildParty.deepestFloorByTheme = guildParty.deepestFloorByTheme ?? {};
+        guildParty.deepestFloorByTheme[run.theme] = Math.max(
+          guildParty.deepestFloorByTheme[run.theme] ?? 0,
+          run.floor
+        );
+      }
       appendGuildHistory(
         guildParty,
         `Dia ${world.time.totalDays}: Extraiu do Andar ${run.floor} ${DUNGEON_THEME_CATALOG[run.theme].prepositionName} (+${fameGain} Fama).`
       );
       if (quest && quest.status === 'active') {
         quest.status = 'completed';
+        guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
         if (members.length > 0) {
           const shareCoins = Math.round(quest.rewardCoins / Math.max(1, members.length));
           for (const m of members) {
@@ -888,6 +986,13 @@ function releaseRunMembersToSurface(
             { x: anchorX, y: anchorY }
           );
         }
+      } else if (run.floor >= 1 && members.length > 0) {
+        // Extração segura sem contrato ativo ainda conta como incursão concluída para progressão orgânica
+        guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
+        for (const m of members) {
+          m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
+          m.guildRank = computeGuildRankForAgent(m);
+        }
       }
     }
 
@@ -897,6 +1002,8 @@ function releaseRunMembersToSurface(
     guildParty.activeQuestId = null;
     guildParty.contractorIds = [];
   }
+
+  recordDungeonFloorVisited(world, run.theme, run.floor, dungeon);
 
   if (dungeon && dungeon.activeRunId === run.id) {
     dungeon.activeRunId = null;
@@ -932,9 +1039,17 @@ export function retreatDungeonRunEarly(
   // Perde todo o loot do bloco atual (preservando apenas securedLoot de marcos anteriores)
   run.blockLoot = { coins: 0, materials: {}, rarityBoost: 0 };
 
+  const guildParty = run.guildPartyId
+    ? (world.guildParties ?? []).find((gp) => gp.id === run.guildPartyId) ?? null
+    : null;
+  const leadAlive = run.memberIds
+    .map((id) => world.agents.find((a) => a.id === id))
+    .find((a) => a && a.alive);
+  const groupLabel = guildParty?.name ?? leadAlive?.name ?? 'Expedição';
+
   emitEvent?.(
     'dungeon',
-    `Expedição recuou às pressas no Andar ${run.floor} ${DUNGEON_THEME_CATALOG[run.theme].prepositionName} (${reason}) e perdeu o saque do bloco!`,
+    `${groupLabel} recuou no Andar ${run.floor} ${DUNGEON_THEME_CATALOG[run.theme].prepositionName} (${reason}) e perdeu o saque do bloco.`,
     { dungeonId: run.dungeonId, x: dungeon?.x ?? world.map.width * 0.5, y: dungeon?.y ?? world.map.height * 0.5 }
   );
 
@@ -992,6 +1107,9 @@ export function consolidateBlockLootAtMilestone(
 
   run.blockLoot = { coins: 0, materials: {}, rarityBoost: 0 };
 
+  const dungeon = (world.dungeons ?? []).find((d) => d.id === run.dungeonId);
+  recordDungeonFloorVisited(world, run.theme, run.floor, dungeon);
+
   if (updateDeepest) {
     if (!world.deepestFloorByTheme) {
       world.deepestFloorByTheme = createDefaultDeepestFloorByTheme();
@@ -1014,12 +1132,58 @@ export function extractDungeonRunSafely(
   emitEvent?: DungeonEventEmitter
 ): void {
   const dungeon = (world.dungeons ?? []).find((d) => d.id === run.dungeonId);
+  const aliveMembers = run.memberIds
+    .map((id) => world.agents.find((a) => a.id === id))
+    .filter((a): a is Agent => Boolean(a && a.alive));
+  const guildParty = run.guildPartyId
+    ? (world.guildParties ?? []).find((gp) => gp.id === run.guildPartyId) ?? null
+    : null;
+  const groupLabel = guildParty?.name ?? aliveMembers[0]?.name ?? 'Expedição';
+  const survivors = aliveMembers.length;
+  const casualties = Math.max(0, run.casualtyCount ?? 0);
+  const relicCount = run.securedLoot.items.length;
+  const themeSpec = DUNGEON_THEME_CATALOG[run.theme];
+
+  const survivalPart =
+    casualties > 0
+      ? `${survivors} sobrevivente${survivors === 1 ? '' : 's'}, ${casualties} baixa${casualties === 1 ? '' : 's'}`
+      : `${survivors} sobrevivente${survivors === 1 ? '' : 's'}`;
+  const lootPart =
+    relicCount > 0
+      ? `${run.securedLoot.coins} moedas e ${relicCount} relíquia${relicCount === 1 ? '' : 's'}`
+      : `${run.securedLoot.coins} moedas`;
 
   emitEvent?.(
     'dungeon',
-    `Expedição extraiu com segurança do Andar ${run.floor} ${DUNGEON_THEME_CATALOG[run.theme].prepositionName} trazendo ${run.securedLoot.coins} moedas!`,
-    { dungeonId: run.dungeonId, x: dungeon?.x ?? world.map.width * 0.5, y: dungeon?.y ?? world.map.height * 0.5 }
+    `${groupLabel} extraiu do Andar ${run.floor} ${themeSpec.prepositionName} (${survivalPart}) com ${lootPart}!`,
+    {
+      ...(aliveMembers[0] ? { agentId: aliveMembers[0].id } : {}),
+      dungeonId: run.dungeonId,
+      x: dungeon?.x ?? world.map.width * 0.5,
+      y: dungeon?.y ?? world.map.height * 0.5,
+    }
   );
+
+  const village =
+    (aliveMembers[0] ? getAgentVillage(world, aliveMembers[0]) : undefined) ??
+    world.villages.find((v) => v.id === run.villageId);
+  if (run.floor >= 5 || relicCount > 0) {
+    pushVillageHistory(
+      village,
+      `Ano ${world.time.year}: ${groupLabel} extraiu do Andar ${run.floor} (${themeSpec.name}) com ${lootPart}.`
+    );
+    const recordedClanIds = new Set<string>();
+    for (const hero of aliveMembers) {
+      if (!hero.clanId || recordedClanIds.has(hero.clanId)) continue;
+      const clan = getClanById(world, hero.clanId);
+      if (!clan) continue;
+      recordedClanIds.add(clan.id);
+      addClanHistoryMilestone(
+        clan,
+        `${hero.name} triunfou no Andar ${run.floor} ${themeSpec.prepositionName} no Ano ${world.time.year}`
+      );
+    }
+  }
 
   releaseRunMembersToSurface(world, run, dungeon, {
     deliverSecuredLoot: true,
@@ -1112,6 +1276,7 @@ export function recordDungeonMemberDeath(
 
   // Remove o membro caído de run.memberIds para não forçar extração automática em descansos futuros
   run.memberIds = run.memberIds.filter((id) => id !== deadAgent.id);
+  run.casualtyCount = (run.casualtyCount ?? 0) + 1;
 
   const deathMsg = `${deadAgent.name} foi ${cause.toLowerCase()} aos ${Math.floor(deadAgent.age)} anos.`;
   addDiaryEntry(deadAgent, world.time, deathMsg, 'loss');
@@ -1270,6 +1435,8 @@ function advanceDungeonRoomOrFloor(
   run.floor += 1;
   run.roomIndex = 0;
   run.totalRooms = getFloorTotalRooms(run.seed, run.floor);
+  const nextFloorDungeon = (world.dungeons ?? []).find((d) => d.id === run.dungeonId);
+  recordDungeonFloorVisited(world, run.theme, run.floor, nextFloorDungeon);
   if (run.divineModifiers) {
     run.divineModifiers.guardianFury = false;
   }
@@ -1280,11 +1447,30 @@ function advanceDungeonRoomOrFloor(
     }
   }
   generateCurrentDungeonRoom(run, false, statMult);
-  emitEvent?.(
-    'dungeon',
-    `Expedição avançou para o Andar ${run.floor} ${DUNGEON_THEME_CATALOG[run.theme].prepositionName}.`,
-    { dungeonId: run.dungeonId, x: (world.dungeons ?? []).find((d) => d.id === run.dungeonId)?.x ?? world.map.width * 0.5, y: (world.dungeons ?? []).find((d) => d.id === run.dungeonId)?.y ?? world.map.height * 0.5 }
-  );
+
+  const prevThemeRecord = world.deepestFloorByTheme?.[run.theme] ?? 0;
+  const isMilestoneFive = run.floor % 5 === 0;
+  const brokeExistingRecord = prevThemeRecord >= 5 && run.floor === prevThemeRecord + 1;
+  if (isMilestoneFive || brokeExistingRecord) {
+    const guildParty = run.guildPartyId
+      ? (world.guildParties ?? []).find((gp) => gp.id === run.guildPartyId) ?? null
+      : null;
+    const leadAlive = members.find((m) => m.alive);
+    const groupLabel = guildParty?.name ?? leadAlive?.name ?? 'Expedição';
+    const dungeon = (world.dungeons ?? []).find((d) => d.id === run.dungeonId);
+    const themeSpec = DUNGEON_THEME_CATALOG[run.theme];
+    const recordSuffix = run.floor > prevThemeRecord ? ' — novo recorde do vale!' : '.';
+    emitEvent?.(
+      'dungeon',
+      `${groupLabel} alcançou o Andar ${run.floor} ${themeSpec.prepositionName}${recordSuffix}`,
+      {
+        ...(leadAlive ? { agentId: leadAlive.id } : {}),
+        dungeonId: run.dungeonId,
+        x: dungeon?.x ?? world.map.width * 0.5,
+        y: dungeon?.y ?? world.map.height * 0.5,
+      }
+    );
+  }
 }
 
 /**
@@ -1310,6 +1496,21 @@ export function stepDungeonRuns(
       .filter((a): a is Agent => Boolean(a && a.alive));
 
     if (members.length === 0) {
+      const guildParty = run.guildPartyId
+        ? (world.guildParties ?? []).find((gp) => gp.id === run.guildPartyId) ?? null
+        : null;
+      const groupLabel = guildParty?.name ?? 'Expedição';
+      const themeSpec = DUNGEON_THEME_CATALOG[run.theme];
+      emitEvent?.(
+        'dungeon',
+        `${groupLabel} foi aniquilado no Andar ${run.floor} ${themeSpec.prepositionName} — nenhum sobrevivente retornou.`,
+        { dungeonId: run.dungeonId, x: dungeon?.x ?? world.map.width * 0.5, y: dungeon?.y ?? world.map.height * 0.5 }
+      );
+      const runVillage = world.villages.find((v) => v.id === run.villageId);
+      pushVillageHistory(
+        runVillage,
+        `Ano ${world.time.year}: ${groupLabel} foi aniquilado no Andar ${run.floor} (${themeSpec.name}).`
+      );
       releaseRunMembersToSurface(world, run, dungeon, {
         deliverSecuredLoot: false,
         applyEarlyRetreatPenalty: true,
@@ -1349,6 +1550,9 @@ export function stepDungeonRuns(
       if ((m.combatCooldown ?? 0) > 0) {
         m.combatCooldown = Math.max(0, (m.combatCooldown ?? 0) - simDt);
       }
+      if ((m.potionCooldownSec ?? 0) > 0) {
+        m.potionCooldownSec = Math.max(0, (m.potionCooldownSec ?? 0) - simDt);
+      }
       if ((m.disadvantageTimer ?? 0) > 0) {
         m.disadvantageTimer = Math.max(0, (m.disadvantageTimer ?? 0) - simDt);
       }
@@ -1379,6 +1583,21 @@ export function stepDungeonRuns(
     const conscious = aliveNow.filter((m) => !m.unconscious);
 
     if (aliveNow.length === 0) {
+      const guildParty = run.guildPartyId
+        ? (world.guildParties ?? []).find((gp) => gp.id === run.guildPartyId) ?? null
+        : null;
+      const groupLabel = guildParty?.name ?? 'Expedição';
+      const themeSpec = DUNGEON_THEME_CATALOG[run.theme];
+      emitEvent?.(
+        'dungeon',
+        `${groupLabel} foi aniquilado no Andar ${run.floor} ${themeSpec.prepositionName} — nenhum sobrevivente retornou.`,
+        { dungeonId: run.dungeonId, x: dungeon?.x ?? world.map.width * 0.5, y: dungeon?.y ?? world.map.height * 0.5 }
+      );
+      const runVillage = world.villages.find((v) => v.id === run.villageId);
+      pushVillageHistory(
+        runVillage,
+        `Ano ${world.time.year}: ${groupLabel} foi aniquilado no Andar ${run.floor} (${themeSpec.name}).`
+      );
       releaseRunMembersToSurface(world, run, dungeon, {
         deliverSecuredLoot: false,
         applyEarlyRetreatPenalty: true,
@@ -1456,6 +1675,7 @@ export function stepDungeonRuns(
           run.floor += 1;
           run.roomIndex = 0;
           run.totalRooms = getFloorTotalRooms(run.seed, run.floor);
+          recordDungeonFloorVisited(world, run.theme, run.floor, dungeon);
           if (run.divineModifiers) {
             run.divineModifiers.guardianFury = false;
           }
@@ -1505,6 +1725,38 @@ export function stepDungeonRuns(
 
     for (const hero of conscious) {
       if ((hero.combatCooldown ?? 0) > 0) continue;
+      // v0.37.1: Poção automática de cura em masmorra (HP <= 45%, máx. 1/sala, consome a ação)
+      if (!hasUsedPotionInRoom(run, hero.id)) {
+        const pot = tryConsumeHealingPotion(hero, { ignoreSurfaceCooldown: true });
+        if (pot.used) {
+          markPotionUsedInRoom(run, hero.id);
+          if (isDungeonRunWatched(run.id)) {
+            emitDungeonCombatEvent(run, {
+              category: 'heal',
+              text: `${shortHeroName(hero)} bebeu Poção de Cura (+${pot.healed} HP, restam ${pot.remaining}).`,
+              vfxKind: 'holy_heal',
+              sourceId: hero.id,
+              targetId: hero.id,
+              floatText: `+${pot.healed} 🧪`,
+              floatColor: '#4ADE80',
+              selfHealAmount: pot.healed,
+            });
+          } else {
+            emitDungeonRoomMilestone(
+              run,
+              `${shortHeroName(hero)} usou Poção de Cura (+${pot.healed} HP).`,
+              'heal',
+              {
+                vfxKind: 'holy_heal',
+                floatText: `+${pot.healed} 🧪`,
+                floatColor: '#4ADE80',
+                targetId: hero.id,
+              }
+            );
+          }
+          continue;
+        }
+      }
       const target = activeMonsters.find((m) => m.hp > 0);
       if (!target) break;
 

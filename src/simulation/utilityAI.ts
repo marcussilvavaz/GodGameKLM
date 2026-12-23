@@ -42,6 +42,7 @@ import {
   HERBALIST_HUT_MIN_POP,
   HERBALIST_HUT_WOOD_COST,
   MAX_HERBALIST_MEDICINE,
+  MAX_HERBALIST_POTIONS,
 } from './medicine';
 import {
   findMemorialToVisit,
@@ -733,7 +734,11 @@ export function scoreProductiveActivities(agent: Agent, world: WorldState): Util
 
   // 5a. Herbalismo & Botica (desvinculado de Afinidade Mágica: qualquer adulto apto abastece ervas e remédios naturais)
   const skipDangerResources = isNonCombatantForDangerFilter(agent);
-  if (completedHerbalist && (completedHerbalist.medicineStock ?? 0) < MAX_HERBALIST_MEDICINE) {
+  if (
+    completedHerbalist &&
+    ((completedHerbalist.medicineStock ?? 0) < MAX_HERBALIST_MEDICINE ||
+      (completedHerbalist.potionStock ?? 0) < MAX_HERBALIST_POTIONS)
+  ) {
     const herbsNeeded = (completedHerbalist.herbStock ?? 0) < 8;
     const hasReadyHerbs = (agent.carryingHerbs ?? 0) > 0 || (completedHerbalist.herbStock ?? 0) >= 2;
     const hasWildHerbs =

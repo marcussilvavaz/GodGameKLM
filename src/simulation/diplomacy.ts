@@ -19,13 +19,26 @@ import {
   getChunkCoordsAt,
   getChunkBiomeAt,
   isBridgeActive,
+  isPointInWater,
   moveEntityTowardWithBridge,
+  MOUNTAIN_BAND_Y,
 } from './mapGenerator';
 import { findNewVillageSite } from './council';
-import { createAppearance } from './villages';
-import { computeAgentMaxHp, rollAgentStats } from './combat';
+import {
+  buildLegacyVillageFoundingEntry,
+  createAppearance,
+  findNextHouseSite,
+  pushVillageHistory,
+} from './villages';
+import {
+  computeAgentMaxHp,
+  isAgentBusyInExclusiveMission,
+  isWorldCooldownTickManaged,
+  rollAgentStats,
+} from './combat';
+import { isSacredProphet } from './lostGod';
 import { buildVisibleTraits, rollFounderPersonality } from './traits';
-import { clearNaturalObstaclesInFootprint } from './placement';
+import { clearNaturalObstaclesInFootprint, overlapsBuiltObjects } from './placement';
 import { resolveAgentVsAgentAttack } from './goblins';
 import {
   RACE_PROFILES,
@@ -34,8 +47,13 @@ import {
   rollRaceMaxAge,
   type RaceProfile,
 } from './races';
-import { evaluateSquadRuntime, getDoctrineForRace } from './squads';
+import { clearSquadRuntime, evaluateSquadRuntime, getDoctrineForRace } from './squads';
 import { getWorldRules } from './worldRules';
+import {
+  isStatueEligibleForDesecration,
+  pickRivalStatueForRaid,
+  tryDesecrateNearbyRivalStatue,
+} from './warfareEthics';
 
 export { RACE_PROFILES, type RaceProfile };
 
@@ -287,6 +305,8 @@ export function updateDiplomacyDaily(
             `Tratado de Paz assinado entre ${vA.name} e ${vB.name}! Exaustão de guerra encerra o conflito com trégua de ${rel.truceUntilDay - world.time.totalDays} dias.`,
             { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
           );
+          pushVillageHistory(vA, `Ano ${world.time.year}: Tratado de Paz selado com ${vB.name}.`);
+          pushVillageHistory(vB, `Ano ${world.time.year}: Tratado de Paz selado com ${vA.name}.`);
         }
       } else if (rel.state === 'neutral') {
         if (rel.trust >= 25) {
@@ -297,6 +317,8 @@ export function updateDiplomacyDaily(
             `Pacto Comercial firmado entre ${vA.name} e ${vB.name}! Rotas de troca e caravanas liberadas.`,
             { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
           );
+          pushVillageHistory(vA, `Ano ${world.time.year}: Pacto Comercial firmado com ${vB.name}.`);
+          pushVillageHistory(vB, `Ano ${world.time.year}: Pacto Comercial firmado com ${vA.name}.`);
         } else if (
           !inGracePeriod &&
           rel.trust <= -45 &&
@@ -316,6 +338,8 @@ export function updateDiplomacyDaily(
             `Declaração de Guerra! Tensões fronteiriças inflamaram combate entre ${vA.name} e ${vB.name}.`,
             { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
           );
+          pushVillageHistory(vA, `Ano ${world.time.year}: Guerra declarada contra ${vB.name}.`);
+          pushVillageHistory(vB, `Ano ${world.time.year}: Guerra declarada contra ${vA.name}.`);
         }
       } else if (rel.state === 'trade_pact') {
         if (rel.trust >= 60) {
@@ -326,6 +350,8 @@ export function updateDiplomacyDaily(
             `Aliança Defensiva selada entre ${vA.name} e ${vB.name}! Reforços militares e socorro mútuo garantidos.`,
             { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
           );
+          pushVillageHistory(vA, `Ano ${world.time.year}: Aliança Defensiva selada com ${vB.name}.`);
+          pushVillageHistory(vB, `Ano ${world.time.year}: Aliança Defensiva selada com ${vA.name}.`);
         } else if (rel.trust < 15) {
           rel.state = 'neutral';
           rel.lastStateChangeDay = world.time.totalDays;
@@ -377,7 +403,7 @@ export function spawnRacialSettlement(
   const namePool = villageNames[raceToSpawn];
   const name = namePool[Math.floor(rng() * namePool.length)];
   const defaultFocus: CouncilRulingFocus =
-    raceToSpawn === 'orc' ? 'defense' : raceToSpawn === 'elf' ? 'trade' : 'balanced';
+    raceToSpawn === 'orc' ? 'defense' : 'balanced';
 
   const village: Village = {
     id: villageId,
@@ -395,6 +421,15 @@ export function spawnRacialSettlement(
     foundedDay: world.time.totalDays,
     influence: 15,
     claimedChunks: [site.chunkKey],
+    history: [
+      buildLegacyVillageFoundingEntry({
+        name,
+        foundedYear: world.time.year,
+        settlementOrigin: 'racial',
+        race: raceToSpawn,
+        parentVillageId: null,
+      }),
+    ],
     council: {
       chiefAgentId: null,
       marshalAgentId: null,
@@ -428,15 +463,40 @@ export function spawnRacialSettlement(
   };
   world.structures.push(campfire);
 
-  // 2. Duas casas completas no estilo da raça
-  const houseOffsets: Array<[number, number]> = [
-    [-68, -48],
-    [68, -48],
-  ];
+  // 2. Duas casas completas no estilo da raça em anel residencial seguro
   const houseIds: string[] = [];
-  for (const [hx, hy] of houseOffsets) {
-    const houseX = site.x + hx;
-    const houseY = site.y + hy;
+  for (let hIdx = 0; hIdx < 2; hIdx++) {
+    let housePos = findNextHouseSite(
+      village,
+      world.structures,
+      world.resources,
+      world.map,
+      rng,
+      world.farmPlots
+    );
+    if (!housePos) {
+      const fallbackAngles =
+        hIdx === 0
+          ? [Math.PI * 0.75, Math.PI * 0.25, -Math.PI * 0.75]
+          : [-Math.PI * 0.25, -Math.PI * 0.75, Math.PI * 0.25];
+      for (const ang of fallbackAngles) {
+        const fx = Math.round(site.x + Math.cos(ang) * 215);
+        const fy = Math.round(site.y + Math.sin(ang) * 215 * 0.78);
+        if (
+          fx >= 135 &&
+          fx <= world.map.width - 135 &&
+          fy >= MOUNTAIN_BAND_Y + 105 &&
+          fy <= world.map.height - 135 &&
+          !isPointInWater(fx, fy, world.map, 48) &&
+          !overlapsBuiltObjects(fx, fy, 'house', world.structures, world.farmPlots)
+        ) {
+          housePos = { x: fx, y: fy };
+          break;
+        }
+      }
+    }
+    const houseX = housePos ? housePos.x : site.x + (hIdx === 0 ? -185 : 185);
+    const houseY = housePos ? housePos.y : site.y - 70;
     clearNaturalObstaclesInFootprint(world, houseX, houseY, 'house', village);
     const houseNum = village.nextHouseNumber;
     village.nextHouseNumber += 1;
@@ -695,6 +755,7 @@ export function stepDiplomaticMissions(
       homeVillageId: string;
       targetVillageId: string;
       members: Agent[];
+      initialCount: number;
     }
   >();
 
@@ -722,10 +783,12 @@ export function stepDiplomaticMissions(
         homeVillageId: ag.villageId,
         targetVillageId: mission.targetVillageId,
         members: [],
+        initialCount: 0,
       };
       activeGroups.set(groupKey, group);
     }
     group.members.push(ag);
+    group.initialCount = Math.max(group.initialCount, mission.initialCount ?? 0);
   }
 
   // 2. Executa cada esquadrão com doutrina racial, formação, rally e moral coletivo
@@ -739,7 +802,7 @@ export function stepDiplomaticMissions(
       squadId: `dip_${groupKey}`,
       doctrineId,
       members: group.members,
-      initialCount: group.members.length,
+      initialCount: Math.max(group.initialCount, group.members.length),
       targetX: targetVillage.centerX,
       targetY: targetVillage.centerY,
       minSize: 2,
@@ -766,9 +829,13 @@ export function stepDiplomaticMissions(
     const groupAlreadyResolved =
       group.kind === 'war_raid' && group.members.some((m) => m.diplomaticMission?.resolved);
 
+    const cooldownManaged = isWorldCooldownTickManaged(world);
     for (const ag of group.members) {
       const mission = ag.diplomaticMission;
       if (!mission) continue;
+      if (!cooldownManaged && (ag.combatCooldown ?? 0) > 0) {
+        ag.combatCooldown = Math.max(0, (ag.combatCooldown ?? 0) - simDt);
+      }
 
       if (squadView?.phase === 'rallying') {
         squadView.getSlotWorldPos(
@@ -791,7 +858,31 @@ export function stepDiplomaticMissions(
       }
 
       if (mission.kind === 'war_raid') {
+        if (tryDesecrateNearbyRivalStatue(world, ag, emitEvent)) {
+          mission.targetStatueId = undefined;
+        }
+        if (mission.targetStatueId) {
+          const targetStatue = (world.lostGodStatues ?? []).find(
+            (s) => s.id === mission.targetStatueId
+          );
+          if (
+            targetStatue &&
+            ag.villageId &&
+            isStatueEligibleForDesecration(world, targetStatue, ag.villageId, targetVillage.id)
+          ) {
+            moveEntityTowardWithBridge(ag, targetStatue.x, targetStatue.y, 38, simDt, world);
+            ag.action = 'defending';
+            ag.actionLabel = `Rumo a ${targetStatue.name}`;
+            continue;
+          }
+          mission.targetStatueId = undefined;
+        }
+
         const distToTarget = Math.hypot(ag.x - targetVillage.centerX, ag.y - targetVillage.centerY);
+        if (distToTarget <= 320 && !mission.arrived) {
+          mission.arrived = true;
+          mission.expiresSec = Math.max(mission.expiresSec, 25);
+        }
 
         if (distToTarget > 160) {
           let destX = targetVillage.centerX;
@@ -886,7 +977,14 @@ export function stepDiplomaticMissions(
                   world
                 );
               } else {
-                resolveAgentVsAgentAttack(ag, nearestDefender, world, rng, undefined, emitEvent);
+                resolveAgentVsAgentAttack(
+                  ag,
+                  nearestDefender,
+                  world,
+                  rng,
+                  { sameFactionOnly: true },
+                  emitEvent
+                );
                 ag.combatCooldown = 1.6;
               }
             }
@@ -894,6 +992,10 @@ export function stepDiplomaticMissions(
         }
       } else if (mission.kind === 'ally_reinforce') {
         const distToTarget = Math.hypot(ag.x - targetVillage.centerX, ag.y - targetVillage.centerY);
+        if (distToTarget <= 320 && !mission.arrived) {
+          mission.arrived = true;
+          mission.expiresSec = Math.max(mission.expiresSec, 35);
+        }
         if (distToTarget > 120) {
           let destX = targetVillage.centerX;
           let destY = targetVillage.centerY;
@@ -943,7 +1045,14 @@ export function stepDiplomaticMissions(
               if (bestDist > (isRanged ? 130 : 34)) {
                 moveEntityTowardWithBridge(ag, threat.x, threat.y, 40, simDt, world);
               } else {
-                resolveAgentVsAgentAttack(ag, threat, world, rng, undefined, emitEvent);
+                resolveAgentVsAgentAttack(
+                  ag,
+                  threat,
+                  world,
+                  rng,
+                  { sameFactionOnly: true },
+                  emitEvent
+                );
                 ag.combatCooldown = 1.5;
               }
             }
@@ -958,14 +1067,11 @@ export function stepDiplomaticMissions(
     const isFreeWarrior = (a: Agent, villageId: string): boolean =>
       a.alive &&
       a.species === 'human' &&
-      !a.unconscious &&
       a.lifeStage === 'adult' &&
       a.villageId === villageId &&
-      !a.diplomaticMission &&
-      !a.partyId &&
-      !a.inDungeonId &&
       !a.isInsideHouse &&
-      !a.captiveInStructureId &&
+      !isAgentBusyInExclusiveMission(a) &&
+      !isSacredProphet(a) &&
       (a.guildMember ||
         a.profession === 'Caçador' ||
         a.profession === 'Construtor' ||
@@ -990,15 +1096,20 @@ export function stepDiplomaticMissions(
               attackerV && defenderV
                 ? Math.hypot(attackerV.centerX - defenderV.centerX, attackerV.centerY - defenderV.centerY)
                 : 600;
-            const missionSec = Math.max(28, Math.min(110, Math.ceil(dist / 36) + 18));
+            const missionSec = Math.max(28, Math.min(420, Math.ceil(dist / 32) + 45));
             const squadSize = pickDiplomaticSquadSize(warriors.length, 'war_raid');
             const raidSquad = warriors.slice(0, squadSize);
+            const rivalStatue = pickRivalStatueForRaid(world, attackerVillageId, defenderVillageId);
+            clearSquadRuntime(world, `dip_war_raid::${attackerVillageId}::${defenderVillageId}`);
             for (const soldier of raidSquad) {
               soldier.diplomaticMission = {
                 kind: 'war_raid',
                 targetVillageId: defenderVillageId,
                 expiresSec: missionSec,
                 resolved: false,
+                initialCount: squadSize,
+                arrived: false,
+                ...(rivalStatue ? { targetStatueId: rivalStatue.id } : {}),
               };
             }
             launchedAny = true;
@@ -1042,15 +1153,18 @@ export function stepDiplomaticMissions(
               allyV && targetV
                 ? Math.hypot(allyV.centerX - targetV.centerX, allyV.centerY - targetV.centerY)
                 : 600;
-            const missionSec = Math.max(28, Math.min(110, Math.ceil(dist / 36) + 18));
+            const missionSec = Math.max(28, Math.min(420, Math.ceil(dist / 32) + 45));
             const squadSize = pickDiplomaticSquadSize(defenders.length, 'ally_reinforce');
             const squad = defenders.slice(0, squadSize);
+            clearSquadRuntime(world, `dip_ally_reinforce::${allyId}::${targetId}`);
             for (const soldier of squad) {
               soldier.diplomaticMission = {
                 kind: 'ally_reinforce',
                 targetVillageId: targetId,
                 expiresSec: missionSec,
                 resolved: false,
+                initialCount: squadSize,
+                arrived: false,
               };
             }
             if (allyV && targetV) {
@@ -1204,16 +1318,22 @@ export function stepInterVillageCaravans(
       const vB = villageMap.get(rel.villageBId);
       if (!vA || !vB) continue;
 
-      const raceA = vA.race ?? 'human';
-      const specialty = RACE_PROFILES[raceA]?.tradeSpecialty ?? 'wood';
+      const sendFromB =
+        rel.lastCaravanFromVillageId === vA.id ||
+        (!rel.lastCaravanFromVillageId && lastDay >= 0);
+      const fromV = sendFromB ? vB : vA;
+      const toV = sendFromB ? vA : vB;
+      const fromRace = fromV.race ?? 'human';
+      const specialty = RACE_PROFILES[fromRace]?.tradeSpecialty ?? 'wood';
 
       rel.lastCaravanDay = world.time.totalDays;
+      rel.lastCaravanFromVillageId = fromV.id;
       world.interVillageCaravans.push({
         id: `ivc_${world.nextId++}`,
-        fromVillageId: vA.id,
-        toVillageId: vB.id,
-        x: vA.centerX,
-        y: vA.centerY,
+        fromVillageId: fromV.id,
+        toVillageId: toV.id,
+        x: fromV.centerX,
+        y: fromV.centerY,
         progress: 0,
         cargoKind: specialty,
         returning: false,

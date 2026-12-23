@@ -10,6 +10,7 @@ import type {
   WorldState,
 } from '../types/world';
 import { addDiaryEntry } from './traits';
+import { isSacredProphet } from './lostGod';
 
 export const MAX_MOOD_MEMORIES = 6;
 export const MENTAL_BREAK_MOOD_THRESHOLD = 22;
@@ -46,6 +47,9 @@ export const MOOD_MEMORY_PRESETS: Record<MoodMemoryKind, MemoryPreset> = {
   social_friction: { label: 'Atrito recente', delta: -5, durationDays: 1 },
   visitor_cheer: { label: 'Histórias de viajante', delta: 6, durationDays: 2 },
   miracle_awe: { label: 'Paz após prece', delta: 7, durationDays: 2 },
+  statue_desecrated: { label: 'Santuário profanado', delta: -10, durationDays: 4 },
+  war_mercy: { label: 'Clemência na guerra', delta: 6, durationDays: 2 },
+  vengeance_settled: { label: 'Honra reparada', delta: 8, durationDays: 3 },
 };
 
 export function getMoodLabel(score: number): string {
@@ -91,10 +95,11 @@ export function computeMoodScore(agent: Agent, currentDay = 1): number {
     base -= agent.condition.kind === 'wound_severe' ? 12 : 10;
   }
 
-  // Traços adquiridos
+  // Traços adquiridos & bênção do Deus Perdido (Luz)
   if (agent.acquiredTraits.includes('Traumatizado')) base -= 6;
   if (agent.acquiredTraits.includes('Luto')) base -= 6;
   if (agent.acquiredTraits.includes('Devoto')) base += 4;
+  if (isSacredProphet(agent) && agent.prophet?.aspect === 'light') base += 6;
 
   // Memórias temporárias válidas
   const memories = agent.moodMemories ?? [];

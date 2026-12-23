@@ -1,6 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { ActiveDungeonRun, Agent, CraftedItem, GuildParty, GuildQuest, Structure, WorldState } from '../types/world';
-import { postPlayerGuildContract, MAX_PLAYER_GUILD_CONTRACTS } from '../simulation/guild';
+import type {
+  ActiveDungeonRun,
+  Agent,
+  CraftedItem,
+  GuildParty,
+  GuildPartyRank,
+  GuildQuest,
+  GuildRank,
+  Structure,
+  WorldState,
+} from '../types/world';
+import {
+  computeGuildRankForAgent,
+  getGuildPartyRank,
+  MAX_PLAYER_GUILD_CONTRACTS,
+  postPlayerGuildContract,
+} from '../simulation/guild';
 import { getRaceLabel } from '../simulation/races';
 import { isPointInWater } from '../simulation/mapGenerator';
 
@@ -16,6 +31,8 @@ export interface GuildBoardSectionProps {
 type ContractKind = 'hunt' | 'clear_camp' | 'clear_dungeon' | 'mining' | 'escort';
 type FundingType = 'coins' | 'faith' | 'free';
 
+type GuildTab = 'contracts' | 'groups' | 'members';
+
 export const QUEST_STATUS_LABELS_PT: Record<string, string> = {
   open: 'Aberta',
   active: 'Em curso',
@@ -23,6 +40,36 @@ export const QUEST_STATUS_LABELS_PT: Record<string, string> = {
   expired: 'Expirada',
   failed: 'Falhou',
 };
+
+const PARTY_STATUS_LABELS_PT: Record<GuildParty['status'], { label: string; className: string }> = {
+  idle: { label: 'Ocioso', className: 'border-[#D5C7AD] bg-[#EFE6D4] text-[#5C4B3C]' },
+  gathering: { label: 'Reunindo', className: 'border-[#C89B3C] bg-[#FCF2D4] text-[#7A5311]' },
+  marching: { label: 'Em marcha', className: 'border-[#5D89B3] bg-[#E5F0FA] text-[#214B73]' },
+  fighting: { label: 'Em combate', className: 'border-[#C96B59] bg-[#FDE8E4] text-[#8E2A1A]' },
+  retreating: { label: 'Recuando', className: 'border-[#B8894B] bg-[#F8ECDC] text-[#704A1A]' },
+  in_dungeon: { label: 'Na Dungeon', className: 'border-[#9E6A20] bg-[#FBF2DC] text-[#7A4B11]' },
+};
+
+const RANK_ORDER: Record<GuildPartyRank, number> = {
+  Lendário: 4,
+  Ouro: 3,
+  Prata: 2,
+  Bronze: 1,
+};
+
+function getRankBadgeClass(rank: GuildPartyRank | GuildRank): string {
+  switch (rank) {
+    case 'Lendário':
+      return 'border-[#9E6A20] bg-[#FDF1D0] text-[#7A4B0E]';
+    case 'Ouro':
+      return 'border-[#B88B2E] bg-[#FBF4DF] text-[#7C5B12]';
+    case 'Prata':
+      return 'border-[#8C9AA8] bg-[#EEF2F6] text-[#3E4C59]';
+    case 'Bronze':
+    default:
+      return 'border-[#A67B5B] bg-[#F4E8DC] text-[#6B462B]';
+  }
+}
 
 export function translateQuestStatus(status: string): string {
   return QUEST_STATUS_LABELS_PT[status] ?? status;
@@ -49,6 +96,8 @@ export function GuildBoardSection({
   onInspectItem,
   onWatchDungeonRun,
 }: GuildBoardSectionProps) {
+  const [activeTab, setActiveTab] = useState<GuildTab>('groups');
+  const [expandedPartyId, setExpandedPartyId] = useState<string | null>(null);
   const [selectedQuestId, setSelectedQuestId] = useState<string | null>(null);
   const [postingStep, setPostingStep] = useState<1 | 2 | null>(null);
   const [selectedKind, setSelectedKind] = useState<ContractKind>('hunt');
@@ -100,6 +149,33 @@ export function GuildBoardSection({
   const activePlayerContracts = allGuildQuests.filter(
     (q) => q.source === 'player' && (q.status === 'open' || q.status === 'active')
   ).length;
+
+  const sortedMembers = useMemo(() => {
+    return [...residents].sort((a, b) => {
+      const rankA = RANK_ORDER[a.guildRank ?? computeGuildRankForAgent(a)];
+      const rankB = RANK_ORDER[b.guildRank ?? computeGuildRankForAgent(b)];
+      if (rankB !== rankA) return rankB - rankA;
+      const doneDiff = (b.guildQuestsCompleted ?? 0) - (a.guildQuestsCompleted ?? 0);
+      if (doneDiff !== 0) return doneDiff;
+      return b.level - a.level;
+    });
+  }, [residents]);
+
+  const sortedGuildParties = useMemo(() => {
+    return [...guildParties].sort((a, b) => {
+      const rankDiff = RANK_ORDER[getGuildPartyRank(b)] - RANK_ORDER[getGuildPartyRank(a)];
+      if (rankDiff !== 0) return rankDiff;
+      return (b.fame ?? 0) - (a.fame ?? 0);
+    });
+  }, [guildParties]);
+
+  const questById = useMemo(() => {
+    const map = new Map<string, GuildQuest>();
+    for (let i = 0; i < allGuildQuests.length; i++) {
+      map.set(allGuildQuests[i].id, allGuildQuests[i]);
+    }
+    return map;
+  }, [allGuildQuests]);
 
   const agentById = useMemo(() => {
     const map = new Map<string, Agent>();
@@ -238,20 +314,57 @@ export function GuildBoardSection({
       className="border-y border-[#E4D7BE] py-2.5 text-xs text-[#5C4B3C] space-y-2.5"
       data-testid="inspector-guild"
     >
-      {/* Estatísticas no Topo */}
-      <div className="grid grid-cols-3 gap-1.5 tabular-nums">
-        <div className="rounded-md border border-[#E4D7BE] bg-[#F7EFE0] px-2 py-1">
+      {/* Mini-abas clicáveis (Membros | Contratos | Grupos) */}
+      <div
+        className="grid grid-cols-3 gap-1.5 tabular-nums"
+        role="tablist"
+        aria-label="Seções da Guilda"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'members'}
+          data-testid="guild-tab-members"
+          onClick={() => setActiveTab('members')}
+          className={`min-h-[44px] rounded-md border px-2 py-1 text-left transition-colors cursor-pointer ${
+            activeTab === 'members'
+              ? 'border-[#8C6D3B] bg-[#EFE3CA] shadow-inner'
+              : 'border-[#E4D7BE] bg-[#F7EFE0] hover:bg-[#EFE5D2]'
+          }`}
+        >
           <div className="text-[10px] font-medium uppercase text-[#786655]">Membros</div>
           <div className="text-xs font-bold text-[#2D241E]">{residents.length}</div>
-        </div>
-        <div className="rounded-md border border-[#E4D7BE] bg-[#F7EFE0] px-2 py-1">
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'contracts'}
+          data-testid="guild-tab-contracts"
+          onClick={() => setActiveTab('contracts')}
+          className={`min-h-[44px] rounded-md border px-2 py-1 text-left transition-colors cursor-pointer ${
+            activeTab === 'contracts'
+              ? 'border-[#8C6D3B] bg-[#EFE3CA] shadow-inner'
+              : 'border-[#E4D7BE] bg-[#F7EFE0] hover:bg-[#EFE5D2]'
+          }`}
+        >
           <div className="text-[10px] font-medium uppercase text-[#786655]">Contratos</div>
           <div className="text-xs font-bold text-[#2D241E]">{guildQuests.length}</div>
-        </div>
-        <div className="rounded-md border border-[#E4D7BE] bg-[#F7EFE0] px-2 py-1">
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'groups'}
+          data-testid="guild-tab-groups"
+          onClick={() => setActiveTab('groups')}
+          className={`min-h-[44px] rounded-md border px-2 py-1 text-left transition-colors cursor-pointer ${
+            activeTab === 'groups'
+              ? 'border-[#8C6D3B] bg-[#EFE3CA] shadow-inner'
+              : 'border-[#E4D7BE] bg-[#F7EFE0] hover:bg-[#EFE5D2]'
+          }`}
+        >
           <div className="text-[10px] font-medium uppercase text-[#786655]">Grupos</div>
           <div className="text-xs font-bold text-[#2D241E]">{guildParties.length}</div>
-        </div>
+        </button>
       </div>
 
       {/* Botão para Postar Contrato (Fluxo de 2 Toques) */}
@@ -432,162 +545,300 @@ export function GuildBoardSection({
         </div>
       )}
 
-      {/* Grupos Híbridos */}
-      <div className="space-y-1">
-        <div className="text-[11px] font-semibold text-[#3C2F26]">
-          Grupos Híbridos de Aventureiros ({guildParties.length})
-        </div>
-        {guildParties.length === 0 ? (
-          <div className="text-[11px] text-[#8C7A6B] italic py-0.5">Nenhum grupo ativo no momento.</div>
-        ) : (
-          <div className="space-y-1.5">
-            {guildParties.map((p) => {
-              const leader = agentById.get(p.leaderId);
-              const vice = p.viceLeaderId ? agentById.get(p.viceLeaderId) ?? null : null;
-              const contractors = p.contractorIds
-                .map((id) => agentById.get(id))
-                .filter((a): a is NonNullable<typeof a> => Boolean(a));
-              const activeRun =
-                p.status === 'in_dungeon'
-                  ? (p.activeDungeonRunId ? activeRunById.get(p.activeDungeonRunId) : undefined) ??
-                    activeRunByPartyId.get(p.id) ??
-                    null
-                  : null;
-              return (
-                <div
-                  key={p.id}
-                  data-testid={`guild-party-card-${p.id}`}
-                  className="rounded-lg border border-[#DFD2B8] bg-[#FDFBF7] p-2 space-y-1 text-xs"
-                >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span className="truncate font-bold text-[#2D2218]">{p.name}</span>
-                    <span className="shrink-0 text-[10.5px] font-semibold text-[#9A6214]">
-                      Fama: {p.fame}★
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-[#5C4B3C]">
-                    <span>
-                      👑 {leader ? `${leader.name} · ${getRaceLabel(leader.race)}` : 'Líder'}
-                    </span>
-                    {vice && (
-                      <span>
-                        ⭐ {vice.name} · {getRaceLabel(vice.race)}
-                      </span>
-                    )}
-                    <span className="text-[#786655]">
-                      {contractors.length > 0
-                        ? `Contratados: ${contractors.map((c) => `${c.name} (${getRaceLabel(c.race)})`).join(', ')}`
-                        : `(${p.contractorIds.length} Contratados)`}
-                    </span>
-                  </div>
-                  {activeRun && (
-                    <div className="flex items-center justify-between gap-2 rounded-md border border-[#D8A852]/70 bg-[#FBF2DC] px-2 py-1 text-[10.5px]">
-                      <span className="truncate font-semibold text-[#7A4B11] tabular-nums">
-                        Na Dungeon · Andar {activeRun.floor} ({activeRun.roomIndex + 1}/
-                        {activeRun.totalRooms})
-                      </span>
-                      {onWatchDungeonRun && (
-                        <button
-                          type="button"
-                          data-testid={`guild-party-watch-${p.id}`}
-                          onClick={() => onWatchDungeonRun(activeRun.id)}
-                          className="shrink-0 rounded-md border border-[#9E6A20] bg-[#B87B22] px-2 py-1 text-[10.5px] font-bold text-[#FFF9EE] transition-colors hover:bg-[#9E681A] cursor-pointer"
+      {/* Conteúdo das mini-abas em container único rolável mobile-safe */}
+      <div className="max-h-72 overflow-y-auto pr-0.5 space-y-2">
+        {/* Aba: Grupos */}
+        {activeTab === 'groups' && (
+          <div className="space-y-1.5" data-testid="guild-panel-groups">
+            {sortedGuildParties.length === 0 ? (
+              <div className="text-[11px] text-[#8C7A6B] italic py-1">Nenhum grupo ativo no momento.</div>
+            ) : (
+              sortedGuildParties.map((p) => {
+                const isExpanded = expandedPartyId === p.id;
+                const leader = agentById.get(p.leaderId);
+                const vice = p.viceLeaderId ? agentById.get(p.viceLeaderId) ?? null : null;
+                const contractors = p.contractorIds
+                  .map((id) => agentById.get(id))
+                  .filter((a): a is NonNullable<typeof a> => Boolean(a));
+                const partyRank = getGuildPartyRank(p);
+                const statusMeta = PARTY_STATUS_LABELS_PT[p.status] ?? PARTY_STATUS_LABELS_PT.idle;
+                const activeQuest = p.activeQuestId ? questById.get(p.activeQuestId) ?? null : null;
+                const completedCount = p.questsCompleted ?? 0;
+                const failedCount = p.questsFailed ?? p.defeatMarks ?? 0;
+                const latestHistory = p.history && p.history.length > 0 ? p.history[0] : null;
+                const activeRun =
+                  p.status === 'in_dungeon'
+                    ? (p.activeDungeonRunId ? activeRunById.get(p.activeDungeonRunId) : undefined) ??
+                      activeRunByPartyId.get(p.id) ??
+                      null
+                    : null;
+
+                return (
+                  <div
+                    key={p.id}
+                    data-testid={`guild-party-card-${p.id}`}
+                    className="rounded-lg border border-[#DFD2B8] bg-[#FDFBF7] overflow-hidden text-xs"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setExpandedPartyId(isExpanded ? null : p.id)}
+                      aria-expanded={isExpanded}
+                      className="w-full min-h-[44px] flex flex-col justify-center gap-1 px-2.5 py-1.5 text-left hover:bg-[#F5EEDC] transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="truncate font-bold text-[#2D2218]">{p.name}</span>
+                        <span className="shrink-0 text-[10.5px] font-semibold text-[#9A6214] tabular-nums">
+                          {p.fame}★
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-semibold ${getRankBadgeClass(partyRank)}`}
                         >
-                          Assistir Expedição
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {p.history && p.history.length > 0 && (
-                    <div className="text-[9.5px] text-[#8C7A6B] italic truncate">
-                      {p.history[p.history.length - 1]}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                          {partyRank}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-medium ${statusMeta.className}`}
+                        >
+                          {statusMeta.label}
+                        </span>
+                        <span className="ml-auto text-[#786655] tabular-nums">
+                          {isExpanded ? '▴' : '▾'}
+                        </span>
+                      </div>
+                    </button>
+
+                    {isExpanded && (
+                      <div className="border-t border-[#E8DEC8] bg-[#F8F1E4] px-2.5 py-2 space-y-2 text-[10.5px]">
+                        <div className="flex items-center justify-between gap-2 tabular-nums">
+                          <span className="text-[#2C6B37] font-semibold">
+                            Concluídas: {completedCount}
+                          </span>
+                          <span className="text-[#8C2D1B] font-semibold">
+                            Falhas: {failedCount}
+                          </span>
+                        </div>
+
+                        {activeQuest && (
+                          <div className="text-[#4A3B2F]">
+                            <span className="font-semibold text-[#2D2218]">Missão:</span>{' '}
+                            {activeQuest.title}
+                          </div>
+                        )}
+
+                        {activeRun && (
+                          <div className="flex items-center justify-between gap-2 rounded-md border border-[#D8A852]/70 bg-[#FBF2DC] px-2 py-1">
+                            <span className="truncate font-semibold text-[#7A4B11] tabular-nums">
+                              Andar {activeRun.floor} ({activeRun.roomIndex + 1}/{activeRun.totalRooms})
+                            </span>
+                            {onWatchDungeonRun && (
+                              <button
+                                type="button"
+                                data-testid={`guild-party-watch-${p.id}`}
+                                onClick={() => onWatchDungeonRun(activeRun.id)}
+                                className="min-h-[36px] shrink-0 rounded-md border border-[#9E6A20] bg-[#B87B22] px-2.5 py-1 text-[10.5px] font-bold text-[#FFF9EE] transition-colors hover:bg-[#9E681A] cursor-pointer"
+                              >
+                                Assistir Expedição
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-1">
+                          {leader && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectAgent?.(leader.id)}
+                              className="min-h-[36px] rounded-md border border-[#D5C3A2] bg-[#FDFBF7] hover:bg-[#EFE4CF] px-2 py-1 text-[10.5px] font-semibold text-[#2D2218] cursor-pointer"
+                            >
+                              👑 {leader.name} ({getRaceLabel(leader.race)})
+                            </button>
+                          )}
+                          {vice && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectAgent?.(vice.id)}
+                              className="min-h-[36px] rounded-md border border-[#D5C3A2] bg-[#FDFBF7] hover:bg-[#EFE4CF] px-2 py-1 text-[10.5px] font-medium text-[#3C2F26] cursor-pointer"
+                            >
+                              ⭐ {vice.name} ({getRaceLabel(vice.race)})
+                            </button>
+                          )}
+                          {contractors.map((c) => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => onSelectAgent?.(c.id)}
+                              className="min-h-[36px] rounded-md border border-[#DFD2B8] bg-[#FDFBF7] hover:bg-[#EFE4CF] px-2 py-1 text-[10.5px] text-[#5C4B3C] cursor-pointer"
+                            >
+                              {c.name} ({getRaceLabel(c.race)})
+                            </button>
+                          ))}
+                        </div>
+
+                        {latestHistory && (
+                          <div className="text-[10px] text-[#6E5E4F] italic leading-snug">
+                            Último: {latestHistory}
+                          </div>
+                        )}
+
+                        {onCenterPos && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onCenterPos(leader?.x ?? structure.x, leader?.y ?? structure.y)
+                              }
+                              className="min-h-[36px] rounded-md border border-[#C5B396] bg-[#EFE4D0] hover:bg-[#E4D5BF] px-2.5 py-1 text-[10.5px] font-semibold text-[#2D2218] transition-colors cursor-pointer"
+                            >
+                              Localizar no mapa 📍
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
           </div>
         )}
-      </div>
 
-      {/* Mural de Missões / Contratos */}
-      {guildQuests.length > 0 && (
-        <div className="space-y-1">
-          <div className="text-[11px] font-semibold text-[#3C2F26]">
-            Mural de Missões ({guildQuests.length})
-          </div>
-          <div className="space-y-1 max-h-48 overflow-y-auto">
-            {guildQuests.map((q) => {
-              const isExpanded = selectedQuestId === q.id;
-              return (
-                <div
-                  key={q.id}
-                  className="rounded-md border border-[#DFD2B8] bg-[#F6EFE0] p-1.5 text-[10.5px] space-y-1"
-                >
+        {/* Aba: Membros */}
+        {activeTab === 'members' && (
+          <div className="space-y-1" data-testid="guild-panel-members">
+            {sortedMembers.length === 0 ? (
+              <div className="text-[11px] text-[#8C7A6B] italic py-1">
+                Nenhum membro vinculado à Guilda.
+              </div>
+            ) : (
+              sortedMembers.map((m) => {
+                const rank = m.guildRank ?? computeGuildRankForAgent(m);
+                const done = m.guildQuestsCompleted ?? 0;
+                const failed = m.guildQuestsFailed ?? 0;
+                return (
                   <button
+                    key={m.id}
                     type="button"
-                    onClick={() => setSelectedQuestId(isExpanded ? null : q.id)}
-                    className="w-full flex items-center justify-between gap-1 text-left"
+                    data-testid={`guild-member-row-${m.id}`}
+                    onClick={() => onSelectAgent?.(m.id)}
+                    className="w-full min-h-[44px] flex items-center justify-between gap-2 rounded-md border border-[#DFD2B8] bg-[#FDFBF7] hover:bg-[#F3EBD9] px-2.5 py-1.5 text-left transition-colors cursor-pointer"
                   >
-                    <span className="truncate font-semibold text-[#2D241E]">{q.title}</span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <span className="text-[9.5px] font-medium text-[#786655]">Tier {q.dangerTier}</span>
-                      <span className="font-semibold text-[#3A5A8C]">
-                        {q.status === 'active' ? 'Em curso' : `${q.rewardCoins}🪙`}
+                    <div className="min-w-0">
+                      <div className="truncate font-semibold text-[#2D2218] text-[11px]">
+                        {m.name}
+                      </div>
+                      <div className="truncate text-[10px] text-[#786655]">
+                        {getRaceLabel(m.race)} · {m.guildClass ?? 'Aventureiro'} · Nv.{m.level}
+                      </div>
+                    </div>
+                    <div className="shrink-0 flex flex-col items-end gap-0.5 tabular-nums">
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${getRankBadgeClass(rank)}`}
+                      >
+                        {rank}
+                      </span>
+                      <span className="text-[9.5px] text-[#5C4B3C]">
+                        {done} {done === 1 ? 'missão' : 'missões'}
+                        {failed > 0 ? ` · ${failed}F` : ''}
                       </span>
                     </div>
                   </button>
+                );
+              })
+            )}
+          </div>
+        )}
 
-                  {isExpanded && (
-                    <div className="pt-1 border-t border-[#E8DEC8] space-y-1 text-[#4A3B2F]">
-                      <div className="flex items-center justify-between text-[10px]">
-                        <span>Status: <strong>{translateQuestStatus(q.status)}</strong></span>
-                        <span>Recompensa: <strong>{q.rewardCoins}🪙 + {q.rewardXp} XP</strong></span>
-                      </div>
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          onClick={() => onCenterPos?.(q.targetX, q.targetY)}
-                          className="rounded bg-[#EFE4D0] border border-[#C5B396] hover:bg-[#E4D5BF] px-2 py-0.5 text-[10px] font-semibold text-[#2D2218] transition-colors"
-                        >
-                          Ver alvo no mapa 📍
-                        </button>
-                      </div>
+        {/* Aba: Contratos + Cofre */}
+        {activeTab === 'contracts' && (
+          <div className="space-y-2" data-testid="guild-panel-contracts">
+            {guildQuests.length === 0 ? (
+              <div className="text-[11px] text-[#8C7A6B] italic py-1">
+                Nenhum contrato disponível no mural.
+              </div>
+            ) : (
+              <div className="space-y-1">
+                {guildQuests.map((q) => {
+                  const isExpanded = selectedQuestId === q.id;
+                  return (
+                    <div
+                      key={q.id}
+                      className="rounded-md border border-[#DFD2B8] bg-[#F6EFE0] p-1.5 text-[10.5px] space-y-1"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedQuestId(isExpanded ? null : q.id)}
+                        className="w-full min-h-[36px] flex items-center justify-between gap-1 text-left cursor-pointer"
+                      >
+                        <span className="truncate font-semibold text-[#2D241E]">{q.title}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-[9.5px] font-medium text-[#786655]">
+                            Tier {q.dangerTier}
+                          </span>
+                          <span className="font-semibold text-[#3A5A8C]">
+                            {q.status === 'active' ? 'Em curso' : `${q.rewardCoins}🪙`}
+                          </span>
+                        </div>
+                      </button>
+
+                      {isExpanded && (
+                        <div className="pt-1 border-t border-[#E8DEC8] space-y-1 text-[#4A3B2F]">
+                          <div className="flex items-center justify-between text-[10px]">
+                            <span>
+                              Status: <strong>{translateQuestStatus(q.status)}</strong>
+                            </span>
+                            <span>
+                              Recompensa:{' '}
+                              <strong>
+                                {q.rewardCoins}🪙 + {q.rewardXp} XP
+                              </strong>
+                            </span>
+                          </div>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => onCenterPos?.(q.targetX, q.targetY)}
+                              className="min-h-[36px] rounded bg-[#EFE4D0] border border-[#C5B396] hover:bg-[#E4D5BF] px-2.5 py-1 text-[10px] font-semibold text-[#2D2218] transition-colors cursor-pointer"
+                            >
+                              Ver alvo no mapa 📍
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
+                  );
+                })}
+              </div>
+            )}
 
-      {/* Cofre da Guilda */}
-      {(structure.guildVault?.length ?? 0) > 0 && (
-        <div className="space-y-1">
-          <div className="text-[11px] font-semibold text-[#3C2F26]">
-            Cofre da Guilda ({structure.guildVault!.length})
+            {(structure.guildVault?.length ?? 0) > 0 && (
+              <div className="space-y-1 pt-1 border-t border-[#E8DEC8]">
+                <div className="text-[11px] font-semibold text-[#3C2F26]">
+                  Cofre da Guilda ({structure.guildVault!.length})
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {structure.guildVault!.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => onInspectItem?.(item)}
+                      className={`min-h-[36px] rounded-md border border-[#DFD2B8] bg-[#F6EFE0] hover:bg-[#EFE4D0] px-2 py-1 text-[10px] font-semibold transition-colors cursor-pointer ${
+                        item.rarity === 'Único'
+                          ? 'text-[#B86A0B]'
+                          : item.rarity === 'Lendário'
+                            ? 'text-[#B26A0E]'
+                            : 'text-[#3A6A9B]'
+                      }`}
+                    >
+                      {item.name} [{item.rarity}]
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
-          <div className="flex flex-wrap gap-1">
-            {structure.guildVault!.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onInspectItem?.(item)}
-                className={`rounded-md border border-[#DFD2B8] bg-[#F6EFE0] hover:bg-[#EFE4D0] px-1.5 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
-                  item.rarity === 'Único'
-                    ? 'text-[#B86A0B]'
-                    : item.rarity === 'Lendário'
-                      ? 'text-[#B26A0E]'
-                      : 'text-[#3A6A9B]'
-                }`}
-              >
-                {item.name} [{item.rarity}]
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

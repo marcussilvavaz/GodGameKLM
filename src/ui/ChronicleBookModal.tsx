@@ -105,7 +105,7 @@ export function ChronicleBookModal({
 
   const currentYearMilestones = liveMilestones
     .filter((e) => e.year === currentYear && e.isMilestone)
-    .slice(0, 8);
+    .slice(0, 20);
 
   const vignette = activeChapter
     ? VIGNETTE_SPRITE_SRC[activeChapter.vignetteKind] ?? VIGNETTE_SPRITE_SRC.season
@@ -125,7 +125,7 @@ export function ChronicleBookModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Lombada / Cabeçalho do Códice */}
-        <header className="flex items-start justify-between gap-2 border-b-2 border-[#3b2f24]/25 bg-[#ede0c4] px-3.5 py-3">
+        <header className="shrink-0 flex items-start justify-between gap-2 border-b-2 border-[#3b2f24]/25 bg-[#ede0c4] px-3.5 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#3b2f24]/45 bg-[#f5ebd6] text-[#6F3B24]">
               <BookOpen className="h-4.5 w-4.5" aria-hidden="true" />
@@ -155,7 +155,7 @@ export function ChronicleBookModal({
         </header>
 
         {/* Corpo em Pergaminho */}
-        <div className="warm-scroll flex-1 overflow-y-auto px-3.5 py-3.5 sm:px-4">
+        <div className="warm-scroll min-h-0 flex-1 overflow-y-auto px-3.5 py-3.5 sm:px-4">
           {activeChapter ? (
             <article className="space-y-3" data-testid="chronicle-chapter-view">
               {/* Cartão de Vinheta + Título */}
@@ -293,7 +293,7 @@ export function ChronicleBookModal({
         </div>
 
         {/* Rodapé de Paginação do Livro */}
-        <footer className="flex items-center justify-between gap-2 border-t-2 border-[#3b2f24]/25 bg-[#ede0c4] px-3.5 py-2.5 text-xs">
+        <footer className="shrink-0 flex items-center justify-between gap-2 border-t-2 border-[#3b2f24]/25 bg-[#ede0c4] px-3.5 py-2.5 text-xs">
           <button
             type="button"
             disabled={pageIndex <= 0}

@@ -50,7 +50,8 @@ export type AcquiredTrait =
   | 'Traumatizado'
   | 'Luto'
   | 'Devoto'
-  | 'Cético';
+  | 'Cético'
+  | 'Iluminado';
 
 export type Profession =
   | 'Sobrevivente'
@@ -112,7 +113,8 @@ export type AgentAction =
   | 'herbalism'
   | 'watching'
   | 'visiting_memorial'
-  | 'celebrating';
+  | 'celebrating'
+  | 'praying';
 
 export type HeldItem =
   | 'none'
@@ -324,11 +326,24 @@ export interface AgentNeeds {
   health: number;
 }
 
+export type FrictionCode =
+  | 'argument'
+  | 'brawl'
+  | 'sabotage'
+  | 'duel'
+  | 'exile'
+  | 'theft'
+  | 'rivalry'
+  | 'trait_clash'
+  | 'culture_clash'
+  | 'ambition_clash';
+
 export interface RelationshipEntry {
   targetId: string;
   /** -100 (rivalidade intensa) a +100 (laço profundo) */
   affinity: number;
   relation: 'stranger' | 'friend' | 'partner' | 'rival';
+  lastFriction?: { code: FrictionCode; day: number };
 }
 
 export type BondMemoryCode =
@@ -421,6 +436,26 @@ export interface Clan {
   /** Fase 5B: rivalidade dinástica (0–100) e clã rival dentro da mesma vila */
   rivalryScore?: number;
   rivalClanId?: string | null;
+}
+
+export type ClanRelationReason =
+  | 'marriage'
+  | 'brawl'
+  | 'sabotage'
+  | 'duel'
+  | 'exile'
+  | 'blood_feud'
+  | 'rebellion'
+  | 'coup'
+  | 'rivalry'
+  | 'peace';
+
+export interface ClanRelationEntry {
+  score: number;
+  lastReason?: ClanRelationReason;
+  lastDay?: number;
+  lastFeudDuelDay?: number;
+  feudInstigatorAgentId?: string;
 }
 
 export interface DiaryEntry {
@@ -553,6 +588,8 @@ export interface AgentBag {
   materials?: Partial<Record<BiomeMaterialId, number>>;
   /** Item forjado/loot sobressalente que o agente não pôde equipar (levado à Barraca para venda) */
   spareCraftedItem?: CraftedItem | null;
+  /** v0.37.1: Poções de cura portáteis (teto rígido 2; não ocupa slot extra) */
+  potions?: number;
 }
 
 /** Acampamento temporário montado pelo agente fora da aldeia (nunca entra em world.structures) */
@@ -583,7 +620,10 @@ export type MoodMemoryKind =
   | 'mentored'
   | 'social_friction'
   | 'visitor_cheer'
-  | 'miracle_awe';
+  | 'miracle_awe'
+  | 'statue_desecrated'
+  | 'war_mercy'
+  | 'vengeance_settled';
 
 export interface MoodMemory {
   kind: MoodMemoryKind;
@@ -651,6 +691,21 @@ export interface Agent {
     targetVillageId: string;
     expiresSec: number;
     resolved?: boolean;
+    initialCount?: number;
+    arrived?: boolean;
+    /** v0.37.0 (transitório): estátua rival alvo durante incursão em guerra */
+    targetStatueId?: string;
+  };
+  /** v0.37.0 (transitório — nunca salvo): missão solo de duelo de vingança 1×1 */
+  vendettaMission?: {
+    kind: 'duel_challenge';
+    targetAgentId: string;
+    targetVillageId: string;
+    clanRelationKey?: string;
+    expiresSec: number;
+    phase: 'traveling' | 'dueling';
+    blessedByAspect?: LostGodAspect;
+    prophetInterceded?: boolean;
   };
   isProtagonist: boolean;
   lastDangerAlertDay?: number;
@@ -744,16 +799,22 @@ export interface Agent {
   unconsciousTimer?: number;
   deathSaves?: DeathSavesState | null;
   downedByLabel?: string | null;
+  /** v0.37.0 (transitório — nunca salvo): id do agente responsável pela queda para atribuir rixa de sangue */
+  downedByAgentId?: string | null;
   toughnessXp?: number;
   guildMember?: boolean;
   guildClass?: GuildClass;
   guildRank?: GuildRank;
   guildQuestsCompleted?: number;
+  /** v0.37.1: Missões da Guilda fracassadas/abortadas */
+  guildQuestsFailed?: number;
   partyId?: string | null;
   captiveInStructureId?: string | null;
   /** v0.25.3: Cooldown de habilidade ativa da Guilda e desvantagem temporária (0 bytes no save) */
   classSkillCooldown?: number;
   disadvantageTimer?: number;
+  /** v0.37.1 (transitório — nunca salvo): cooldown de poção de cura em combate de superfície (12s) */
+  potionCooldownSec?: number;
   /** v0.25.3 / v0.27.0a: Ganchos leves para Passo 6C (Dungeons Instanciadas) */
   inDungeonId?: string | null;
   dungeonFloor?: number;
@@ -774,6 +835,8 @@ export interface Agent {
   lifeGoal?: LifeGoalState;
   bondMemories?: BondMemory[];
   thoughtCooldown: number;
+  /** v0.36.10b: Vínculo sagrado do Primeiro Iluminado (Profeta do Deus Perdido) */
+  prophet?: AgentProphetState;
 
   appearance: AgentAppearance;
 }
@@ -822,10 +885,13 @@ export interface GuildQuest {
 
 export type GuildPartyStatus =
   | 'idle'
+  | 'gathering'
   | 'marching'
   | 'fighting'
   | 'retreating'
   | 'in_dungeon';
+
+export type GuildPartyRank = 'Bronze' | 'Prata' | 'Ouro' | 'Lendário';
 
 export interface GuildParty {
   id: string;
@@ -842,6 +908,8 @@ export interface GuildParty {
   activeDungeonRunId?: string | null;
   deepestFloorReached?: number;
   deepestFloorByTheme?: Record<string, number>;
+  questsCompleted?: number;
+  questsFailed?: number;
   defeatMarks?: number;
   lastDefeatReason?: string;
 }
@@ -1130,6 +1198,8 @@ export interface ActiveDungeonRun {
   roomKind?: DungeonRoomKind;
   roomEventResolved?: boolean;
   roomPositions?: Record<string, Vec2>;
+  /** v0.36.11: contagem leve de baixas acumuladas na run para resumo de extração/wipe */
+  casualtyCount?: number;
 }
 
 export interface DungeonSite {
@@ -1153,6 +1223,8 @@ export interface DungeonSite {
   theme?: DungeonTheme;
   isInfinitePortal?: boolean;
   activeRunId?: string | null;
+  /** v0.36.13: Maior andar visitado nesta masmorra (independente do marco de atalho 5/10/15) */
+  deepestReachedFloor?: number;
 }
 
 export type ResourceKind =
@@ -1300,9 +1372,10 @@ export interface Structure {
   /** Cativeiro Goblin (`goblin_cage`) */
   captiveAgentId?: string | null;
   captiveSinceDay?: number | null;
-  /** Botica (`herbalist_hut`): estoque de ervas e unguentos/antídotos */
+  /** Botica (`herbalist_hut`): estoque de ervas, unguentos/antídotos e poções portáteis */
   herbStock?: number;
   medicineStock?: number;
+  potionStock?: number;
   /** Passo 6A.2: Torre de Vigia (`watchtower_wood`) e Memorial (`memorial_gravestone` / `memorial_family_tomb`) */
   assignedWatcherId?: string | null;
   memorialNames?: string[];
@@ -1372,6 +1445,10 @@ export interface Village {
   /** v0.31.4: Cooldowns por vila (retrocompatível) */
   lastRebellionDay?: number;
   lastSalvationImmigrationDay?: number;
+  /** v0.36.10b: Vertentes do Deus Perdido já descobertas por esta vila */
+  discoveredStatues?: LostGodAspect[];
+  /** v0.36.11: Diário do Reino (teto 16 marcos, preservando [0] de fundação, <= 120 chars/linha) */
+  history?: string[];
 }
 
 export type DiplomaticState = 'neutral' | 'trade_pact' | 'defensive_alliance' | 'war';
@@ -1386,6 +1463,7 @@ export interface DiplomaticRelation {
   lastStateChangeDay: number;
   lastSkirmishDay: number;
   lastCaravanDay?: number;
+  lastCaravanFromVillageId?: string;
 }
 
 export interface InterVillageCaravan {
@@ -1793,6 +1871,8 @@ export interface MerchantCaravanState {
   craftedStock: CraftedItem[];
   materialsOffer: Partial<Record<BiomeMaterialId, number>>;
   medicineOffer: number;
+  /** v0.37.1: Poções de cura portáteis ofertadas pela Caravana (2–3 por parada, preço acima da Botica) */
+  potionOffer?: number;
   /** Quantidade de Mapas da Névoa disponíveis (25 moedas base; revelam 1 setor periférico) */
   fogMapOffer: number;
   specialItem?: SpecialItem | null;
@@ -1808,6 +1888,11 @@ export interface MerchantCaravanState {
   ambushedDay?: number;
   ambushActive?: boolean;
   escortPartyId?: string | null;
+  /** v0.36.9: circuito multi-vila (<= 4 vilas por tour) */
+  targetVillageId?: string;
+  routeVillageIds?: string[];
+  routeIndex?: number;
+  fogMapsOfferedThisTour?: number;
 }
 
 export interface ChunkBiomeRegion {
@@ -2108,6 +2193,8 @@ export interface WorldState {
   monsters?: Monster[];
   dungeons?: DungeonSite[];
   deepestFloorByTheme?: Record<DungeonTheme, number>;
+  /** v0.36.13: Maior andar visitado por tema (inclui andares 1–4 e recuos antes do marco 5/10/15) */
+  highestVisitedFloorByTheme?: Record<DungeonTheme, number>;
   dungeonRuns?: ActiveDungeonRun[];
   lootPouches?: LootPouch[];
   goblinCamps?: GoblinCamp[];
@@ -2119,6 +2206,8 @@ export interface WorldState {
   protagonistIds: string[];
   protagonistAlerts: ProtagonistAlert[];
   clans: Clan[];
+  /** Fase 7C: Matriz esparsa e simétrica de relações Clã × Clã (chave canônica idA::idB, score -100..+100) */
+  clanRelations?: Record<string, ClanRelationEntry>;
   lastRebellionDay: number;
   divineWeather: DivineWeatherState | null;
   naturalWeather?: NaturalWeatherState | null;
@@ -2167,6 +2256,9 @@ export interface WorldState {
   merchantCaravan?: MerchantCaravanState | null;
   lastCaravanDay?: number;
   lastCaravanAmbushEventDay?: number;
+  /** v0.36.9: rotação justa e cooldown estendido de circuito multi-vila */
+  lastCaravanVisitedIds?: string[];
+  lastCaravanCooldownExtraDays?: number;
   /** v0.25.4: Configurações visuais do usuário */
   showActionBubbles?: boolean;
   showOrganicTrails?: boolean;
@@ -2190,6 +2282,32 @@ export interface WorldState {
   pendingPrayers?: PrayerRequest[];
   /** v0.32.0: Último dia em que uma oração orgânica foi gerada */
   lastPrayerDay?: number;
+  /** v0.36.10b: As 4 Estátuas antigas do Deus Perdido no mapa (fora de world.structures) */
+  lostGodStatues?: LostGodStatue[];
+}
+
+export type LostGodAspect = 'light' | 'flame' | 'nature' | 'shadow';
+
+export interface LostGodStatue {
+  id: string;
+  aspect: LostGodAspect;
+  name: string;
+  x: number;
+  y: number;
+  discoveredByVillageIds: string[];
+  firstDiscovererName?: string;
+  silentUntilDayByVillage?: Record<string, number>;
+  /** v0.37.0: estado transitório/reversível de profanação em guerra */
+  desecratedByVillageId?: string;
+  desecratedDay?: number;
+  desecratedUntilDay?: number;
+}
+
+export interface AgentProphetState {
+  aspect: LostGodAspect;
+  statueId: string;
+  ordainedDay: number;
+  statsGranted: true;
 }
 
 export type PrayerContextKind =
@@ -2247,4 +2365,5 @@ export type SelectionTarget =
   | { type: 'monster'; id: string }
   | { type: 'dungeon'; id: string }
   | { type: 'caravan'; id: string }
+  | { type: 'lost_god_statue'; id: string }
   | null;

@@ -90,16 +90,45 @@
   }
 
   .dungeon-watch-card {
-    max-width: min(760px, calc(100dvw - 16px));
+    max-width: min(860px, calc(100dvw - 16px));
     max-height: calc(100dvh - 12px);
   }
 
   .dungeon-watch-body {
     display: grid;
-    grid-template-columns: minmax(260px, 1.05fr) minmax(240px, 1fr);
+    grid-template-columns: minmax(280px, 1.45fr) minmax(240px, 1fr);
     min-height: 0;
     flex: 1 1 auto;
     overflow: hidden;
+  }
+
+  .dungeon-watch-arena {
+    min-height: 0;
+    overflow: hidden;
+    padding: 6px 8px;
+  }
+
+  .dungeon-watch-canvas {
+    max-height: calc(100dvh - 64px);
+    width: auto;
+    max-width: 100%;
+    height: auto;
+  }
+
+  .dungeon-watch-tabs {
+    display: none !important;
+  }
+
+  .dungeon-watch-panel {
+    display: flex !important;
+  }
+
+  .dungeon-watch-drawer-toggle {
+    display: flex !important;
+  }
+
+  .dungeon-watch-mobile-only-header {
+    display: none !important;
   }
 
   .dungeon-watch-side {
@@ -111,6 +140,100 @@
   }
 
   .dungeon-watch-log {
-    height: 92px;
+    height: 112px;
   }
 }
+
+/* Desktop (md+ fora de paisagem baixa): 2 colunas amplas dando protagonismo à arena */
+@media (min-width: 768px) and (min-height: 501px) {
+  .dungeon-watch-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1.9fr) minmax(264px, 1fr);
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .dungeon-watch-arena {
+    min-height: 0;
+    padding: 12px;
+  }
+
+  .dungeon-watch-tabs {
+    display: none !important;
+  }
+
+  .dungeon-watch-panel {
+    display: flex !important;
+  }
+
+  .dungeon-watch-drawer-toggle {
+    display: flex !important;
+  }
+
+  .dungeon-watch-side {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+    border-left: 1px solid #e4d7be;
+  }
+
+  .dungeon-watch-log {
+    flex: 1 1 auto;
+    min-height: 132px;
+    max-height: 240px;
+  }
+}
+
+/* Mobile retrato: arena fixa no topo e 3 abas compactas com scroll contido abaixo */
+@media (max-width: 767px) and (min-height: 501px) {
+  .dungeon-watch-card {
+    overflow: hidden;
+  }
+
+  .dungeon-watch-body {
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .dungeon-watch-side {
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .dungeon-watch-log {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
+  }
+
+  .dungeon-watch-drawer-toggle {
+    display: none !important;
+  }
+}
+
+@keyframes prayer-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(212, 166, 74, 0.08);
+    filter: brightness(1);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(212, 166, 74, 0.42);
+    filter: brightness(1.04);
+  }
+}
+
+.prayer-btn-pulse {
+  animation: prayer-glow 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prayer-btn-pulse {
+    animation: none;
+  }
+}
+

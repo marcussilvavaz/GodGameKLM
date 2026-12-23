@@ -12104,7 +12104,7 @@ test('105. v0.25.4: Cemitério por Família — jazigo por clã, lápide comum, 
   assert.equal(migratedCommon.memorialEntries?.[0].cause, 'Causas naturais');
 });
 
-test('106. v0.25.4: Clan.history — marcos de fundação, estandarte, sucessão, extinção, teto de 8 preservando fundação e persistência no save', async () => {
+test('106. v0.25.4 / v0.36.11: Clan.history — marcos de fundação, estandarte, sucessão, extinção, teto de 12 preservando fundação e persistência no save', async () => {
   const { foundClan, handleClanSuccession, addClanHistoryMilestone } = await import('./clans');
   const { parseWorldSaveJson, serializeWorldSave } = await import('../storage/saveManager');
 
@@ -12128,13 +12128,13 @@ test('106. v0.25.4: Clan.history — marcos de fundação, estandarte, sucessão
     'Sucessão deve registrar novo líder no histórico do clã'
   );
 
-  // Teto de 8 marcos preserva o primeiro marco de fundação
-  for (let i = 1; i <= 10; i++) {
+  // Teto de 12 marcos preserva o primeiro marco de fundação
+  for (let i = 1; i <= 14; i++) {
     addClanHistoryMilestone(clan, `Marco Extra ${i} no Ano ${i}`);
   }
-  assert.equal(clan.history!.length, 8);
+  assert.equal(clan.history!.length, 12);
   assert.equal(clan.history![0], foundingEntry, 'Primeiro marco de fundação deve ser preservado');
-  assert.equal(clan.history![7], 'Marco Extra 10 no Ano 10');
+  assert.equal(clan.history![11], 'Marco Extra 14 no Ano 14');
 
   // Extinção do clã
   heir.alive = false;
@@ -12151,7 +12151,7 @@ test('106. v0.25.4: Clan.history — marcos de fundação, estandarte, sucessão
   assert.equal(parsed.ok, true);
   if (!parsed.ok) return;
   const loadedClan = parsed.envelope.world.clans.find((c) => c.id === clan.id)!;
-  assert.equal(loadedClan.history?.length, 8);
+  assert.equal(loadedClan.history?.length, 12);
   assert.equal(loadedClan.history?.[0], foundingEntry);
 
   const legacyRaw = JSON.parse(saved.json);

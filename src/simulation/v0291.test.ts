@@ -56,7 +56,7 @@ test('v0.29.1 (1/5): sub-RNG isolado e determinístico sem poluir o localStorage
   const savedAgent = savedAfter.world.agents.find((a: { id: string }) => a.id === agent.id);
   assert.equal(savedAgent.activeHobby, undefined);
   assert.equal(savedAgent.activeFarewell, undefined);
-  assert.ok(serializeWorldSave(world).bytes - beforeBytes < 300);
+  assert.ok(serializeWorldSave(world).bytes - beforeBytes < 600); // bytes = UTF-16 (json.length * 2)
 
   clearAgentHobby(agent);
   resetAgentDailyLifeState(agent);

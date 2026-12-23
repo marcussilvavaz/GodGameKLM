@@ -8,6 +8,7 @@ import type {
   Season,
 } from '../types/world';
 import { hasAcquiredTrait, hasMagicAffinity } from '../simulation/traits';
+import { isSacredProphet, LOST_GOD_STATUE_CATALOG } from '../simulation/lostGod';
 import { getDefaultProfessionTool } from '../simulation/professions';
 import { getGoblinHeldItem } from '../simulation/goblins';
 import { inferArmorCategory, isWeaponTwoHanded } from '../simulation/economyTable';
@@ -2061,8 +2062,9 @@ export function drawPaperDollLayers(
 
   const isAdultLike = agent.lifeStage === 'adult' || agent.lifeStage === 'elder';
   const isCaravanTraveler = Boolean(options?.isCaravanTraveler);
-  const armorTier = isAdultLike ? (agent.equipment?.armorTier ?? 'none') : 'none';
-  const armorSpriteKey = isAdultLike ? agent.equipment?.armorSpriteKey : undefined;
+  const isProphet = !isCaravanTraveler && isSacredProphet(agent);
+  const armorTier = isAdultLike && !isProphet ? (agent.equipment?.armorTier ?? 'none') : 'none';
+  const armorSpriteKey = isAdultLike && !isProphet ? agent.equipment?.armorSpriteKey : undefined;
   const armorCategory =
     armorTier === 'none'
       ? 'none'
@@ -2072,12 +2074,13 @@ export function drawPaperDollLayers(
           tier: armorTier,
           name: agent.equipment?.armorName,
         });
-  const wearsHealerHood = !isCaravanTraveler && (agent.profession === 'Curandeiro' || agent.action === 'healing');
-  const isMage = !isCaravanTraveler && isAdultLike && hasMagicAffinity(agent) && !wearsHealerHood;
+  const wearsHealerHood =
+    !isCaravanTraveler && !isProphet && (agent.profession === 'Curandeiro' || agent.action === 'healing');
+  const isMage = !isCaravanTraveler && !isProphet && isAdultLike && hasMagicAffinity(agent) && !wearsHealerHood;
   const isMerchant = isCaravanTraveler;
-  const wearsHelmet = !isCaravanTraveler && armorTier === 'iron' && armorCategory === 'heavy';
+  const wearsHelmet = !isCaravanTraveler && !isProphet && armorTier === 'iron' && armorCategory === 'heavy';
   const wearsCrown = !isCaravanTraveler && isAdultLike && isClanLeader;
-  const isFarmer = !isCaravanTraveler && agent.profession === 'Fazendeiro' && !isWinter && !wearsHealerHood;
+  const isFarmer = !isCaravanTraveler && !isProphet && agent.profession === 'Fazendeiro' && !isWinter && !wearsHealerHood;
   const headScale =
     agent.lifeStage === 'child' ? 1.07 : agent.lifeStage === 'youth' ? 1.03 : 1.0;
 
@@ -2150,6 +2153,11 @@ export function drawPaperDollLayers(
   if (isBandit) {
     specialBodySprite = getLoadedSprite('outfit_bandit');
     specialBodyAnchor = PAPER_DOLL_ANCHORS.outfit_bandit;
+  } else if (isProphet && agent.prophet) {
+    const aspectHex = LOST_GOD_STATUE_CATALOG[agent.prophet.aspect].accentHex;
+    specialBodySprite =
+      getTintedAgentSprite('robe_cleric', 'outfit_clan', aspectHex) ?? getLoadedSprite('robe_cleric');
+    specialBodyAnchor = PAPER_DOLL_ANCHORS.robe_cleric;
   } else if (armorSpriteKey === 'armor_elven_cloak' && armorTier !== 'none') {
     specialBodySprite = getLoadedSprite('armor_elven_cloak') ?? getLoadedSprite('armor_leather');
     specialBodyAnchor = getLoadedSprite('armor_elven_cloak')
@@ -2245,6 +2253,7 @@ export function drawPaperDollLayers(
   const merchantHatLoaded = isMerchant ? getLoadedSprite('hat_merchant') : null;
   const wearsElfHood =
     !isCaravanTraveler &&
+    !isProphet &&
     (armorSpriteKey === 'armor_elven_cloak' ||
       (agent.race === 'elf' && !isWinter && (agent.profession === 'Caçador' || Boolean(agent.guildMember))));
   const elfHoodLoaded = wearsElfHood ? getLoadedSprite('hat_elf_hood') : null;
@@ -2255,7 +2264,7 @@ export function drawPaperDollLayers(
       Boolean(merchantHatLoaded) ||
       wearsHealerHood ||
       Boolean(elfHoodLoaded) ||
-      isWinter) &&
+      (isWinter && !isProphet)) &&
     (agent.appearance.hairStyle === 'bun' || agent.appearance.hairStyle === 'curly');
 
   if (!hidesHighHair) {
@@ -2285,7 +2294,7 @@ export function drawPaperDollLayers(
     drawAnchoredSprite(ctx, elfHoodLoaded, PAPER_DOLL_ANCHORS.hat_elf_hood, bodyH, headScale);
   } else if (merchantHatLoaded) {
     drawAnchoredSprite(ctx, merchantHatLoaded, PAPER_DOLL_ANCHORS.hat_merchant, bodyH, headScale);
-  } else if (isWinter) {
+  } else if (isWinter && !isProphet) {
     const hatWinter = getLoadedSprite('hat_winter');
     if (hatWinter) {
       drawAnchoredSprite(ctx, hatWinter, PAPER_DOLL_ANCHORS.hat_winter, bodyH, headScale);

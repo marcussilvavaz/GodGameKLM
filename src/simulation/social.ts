@@ -1,14 +1,24 @@
 import type {
   Agent,
+  BanditCamp,
   BasePersonality,
+  FrictionCode,
   RelationshipEntry,
   WorldEventTarget,
   WorldEventType,
   WorldState,
 } from '../types/world';
-import { pushVisualEffectCue } from './combat';
 import {
+  applyAgentHpDelta,
+  getStatModifier,
+  pushCombatTextCue,
+  pushVisualEffectCue,
+} from './combat';
+import {
+  addClanHistoryMilestone,
+  adjustClanRelation,
   applyIntraClanAmbitionFriction,
+  getClanById,
   handleClanSuccession,
   inheritChildClan,
   resolveCoupleClanMerge,
@@ -19,16 +29,113 @@ import { addAcquiredTrait, addDiaryEntry, hasInnateTrait } from './traits';
 import { addMoodMemory } from './mood';
 import { notifyProtagonistEvent } from './protagonists';
 import { createNewbornAgent, getAgentVillage, getHouseDoorPosition } from './villages';
-import { resolveEquipmentInheritance } from './guild';
+import {
+  detachAgentFromParty,
+  handleGuildPartyMemberLoss,
+  resolveEquipmentInheritance,
+} from './guild';
 import { recordDeceasedInMemorial } from './settlement6A';
 import { areVillagesAllied, areVillagesAtWar, getOrCreateDiplomaticRelation } from './diplomacy';
 import { getAgentRace } from './races';
 import { addWorldRumor } from './dialogue';
-import { recordBondMemory, triggerVillageRite } from './lifeMilestones';
+import { createDailyLifeRng, recordBondMemory, triggerVillageRite } from './lifeMilestones';
+import {
+  BANDIT_MAX_PER_CAMP,
+  MAX_BANDIT_CAMPS,
+  foundBanditCamp,
+  getActiveBanditCamps,
+  getBanditsOfCamp,
+} from './bandits';
+import { handleProphetLoss, isSacredProphet } from './lostGod';
 
 export const FRIEND_AFFINITY_THRESHOLD = 28;
 export const PARTNER_AFFINITY_THRESHOLD = 44;
 export const RIVAL_AFFINITY_THRESHOLD = -24;
+
+export const CONFLICT_MIN_DAY = 10;
+export const CONFLICT_ARGUMENT_THRESHOLD = -20;
+export const CONFLICT_BRAWL_THRESHOLD = -45;
+export const CONFLICT_SABOTAGE_THRESHOLD = -68;
+export const CONFLICT_EXILE_THRESHOLD = -85;
+export const CONFLICT_MIN_VILLAGE_ADULTS_FOR_EXILE = 8;
+export const CONFLICT_PAIR_COOLDOWN_DAYS = 2;
+
+export const FRICTION_LABELS: Record<FrictionCode, string> = {
+  argument: 'Discussão acalorada',
+  brawl: 'Briga física',
+  sabotage: 'Sabotagem / traição',
+  duel: 'Duelo na vila',
+  exile: 'Exílio para os bandidos',
+  theft: 'Furto / desconfiança',
+  rivalry: 'Rivalidade aberta',
+  trait_clash: 'Choque de valores',
+  culture_clash: 'Atrito cultural',
+  ambition_clash: 'Disputa de ambição',
+};
+
+export function getFrictionLabel(code: FrictionCode): string {
+  return FRICTION_LABELS[code] ?? 'Desentendimento';
+}
+
+export type ConflictEscalationStep = 'none' | 'argument' | 'brawl' | 'sabotage' | 'duel' | 'exile';
+
+const conflictCooldownByWorld = new WeakMap<WorldState, Map<string, number>>();
+
+function getCanonicalPairKey(idA: string, idB: string): string {
+  return idA < idB ? `${idA}|${idB}` : `${idB}|${idA}`;
+}
+
+function getConflictCooldownUntilDay(world: WorldState, idA: string, idB: string): number {
+  const map = conflictCooldownByWorld.get(world);
+  if (!map) return -1;
+  return map.get(getCanonicalPairKey(idA, idB)) ?? -1;
+}
+
+function setConflictCooldownUntilDay(
+  world: WorldState,
+  idA: string,
+  idB: string,
+  untilDay: number
+): void {
+  let map = conflictCooldownByWorld.get(world);
+  if (!map) {
+    map = new Map<string, number>();
+    conflictCooldownByWorld.set(world, map);
+  }
+  map.set(getCanonicalPairKey(idA, idB), untilDay);
+}
+
+function recordLastFriction(
+  entry: RelationshipEntry,
+  code: FrictionCode,
+  day: number,
+  force = false
+): void {
+  if (!force && entry.lastFriction) {
+    if (entry.lastFriction.code === code && day - entry.lastFriction.day < 2) {
+      return;
+    }
+    const severity: Record<FrictionCode, number> = {
+      trait_clash: 1,
+      culture_clash: 1,
+      ambition_clash: 1,
+      rivalry: 2,
+      theft: 2,
+      argument: 3,
+      brawl: 4,
+      sabotage: 5,
+      duel: 6,
+      exile: 7,
+    };
+    if (
+      day - entry.lastFriction.day < 3 &&
+      (severity[code] ?? 0) < (severity[entry.lastFriction.code] ?? 0)
+    ) {
+      return;
+    }
+  }
+  entry.lastFriction = { code, day };
+}
 
 // Referência em segundos simulados por dia (espelha SECONDS_PER_DAY = 150 em engine.ts)
 const SECONDS_PER_DAY_SOCIAL = 150;
@@ -157,6 +264,23 @@ export function adjustAffinity(
   relA.affinity = Math.max(-100, Math.min(100, relA.affinity + effectiveDelta));
   relB.affinity = Math.max(-100, Math.min(100, relB.affinity + effectiveDelta));
 
+  if (effectiveDelta < -0.15) {
+    const generousVsGreedy =
+      (hasInnateTrait(a, 'Generoso') && hasInnateTrait(b, 'Ganancioso')) ||
+      (hasInnateTrait(a, 'Ganancioso') && hasInnateTrait(b, 'Generoso'));
+    const workClash =
+      (hasInnateTrait(a, 'Trabalhador') && hasInnateTrait(b, 'Preguiçoso')) ||
+      (hasInnateTrait(a, 'Preguiçoso') && hasInnateTrait(b, 'Trabalhador'));
+    const frictionCode: FrictionCode =
+      generousVsGreedy || workClash
+        ? 'trait_clash'
+        : getAgentRace(a) !== getAgentRace(b)
+          ? 'culture_clash'
+          : 'rivalry';
+    recordLastFriction(relA, frictionCode, world.time.totalDays);
+    recordLastFriction(relB, frictionCode, world.time.totalDays);
+  }
+
   const updateLabel = (entry: RelationshipEntry, owner: Agent, other: Agent, prev: RelationshipEntry['relation']) => {
     if (owner.partnerId === other.id) {
       entry.relation = 'partner';
@@ -183,6 +307,7 @@ export function adjustAffinity(
           'social'
         );
         recordBondMemory(owner, other.id, 'rivalry', world.time.totalDays);
+        recordLastFriction(entry, entry.lastFriction?.code ?? 'rivalry', world.time.totalDays);
       }
     } else if (entry.relation !== 'partner') {
       // Histerese leve para evitar oscilação friend/rival ↔ stranger perto da fronteira
@@ -203,6 +328,516 @@ export function adjustAffinity(
 }
 
 /**
+ * Trava anti-extinção para exílio social virando bandido:
+ * - Nunca exila crianças, jovens ou idosos.
+ * - Nunca exila protagonistas.
+ * - Exige >= 8 adultos vivos na vila de origem.
+ */
+export function canExileAgentToBandit(agent: Agent, world: WorldState): boolean {
+  if (!agent.alive || agent.species !== 'human') return false;
+  if (agent.lifeStage !== 'adult') return false;
+  if (agent.isProtagonist || (world.protagonistIds ?? []).includes(agent.id)) return false;
+  if (isSacredProphet(agent)) return false;
+  if (agent.captiveInStructureId || agent.inDungeonId) return false;
+
+  const villageId = agent.villageId || world.villages[0]?.id;
+  if (!villageId) return false;
+  let adultCount = 0;
+  for (let i = 0; i < world.agents.length; i++) {
+    const other = world.agents[i];
+    if (
+      other.alive &&
+      other.species === 'human' &&
+      other.lifeStage === 'adult' &&
+      (other.villageId || world.villages[0]?.id) === villageId
+    ) {
+      adultCount++;
+      if (adultCount >= CONFLICT_MIN_VILLAGE_ADULTS_FOR_EXILE) return true;
+    }
+  }
+  return false;
+}
+
+function findOrCreateExileBanditCamp(
+  world: WorldState,
+  subRng: () => number
+): BanditCamp | null {
+  const activeCamps = getActiveBanditCamps(world);
+  for (const camp of activeCamps) {
+    if (getBanditsOfCamp(world, camp.id, true).length < BANDIT_MAX_PER_CAMP) {
+      return camp;
+    }
+  }
+  if (activeCamps.length >= MAX_BANDIT_CAMPS) {
+    return null;
+  }
+  return foundBanditCamp(world, subRng);
+}
+
+/**
+ * Converte um humano adulto elegível em bandido exilado, limpando vínculos civis,
+ * liderança de clã, conselho, guilda e torres. Respeita `canExileAgentToBandit`.
+ */
+export function exileAgentToBanditCamp(
+  loser: Agent,
+  world: WorldState,
+  subRng: () => number,
+  emitEvent?: (type: WorldEventType, message: string, target?: WorldEventTarget) => void,
+  options?: {
+    rivalClanId?: string | null;
+    reasonText?: string;
+    thoughtText?: string;
+  }
+): BanditCamp | null {
+  if (!canExileAgentToBandit(loser, world)) return null;
+  const camp = findOrCreateExileBanditCamp(world, subRng);
+  if (!camp) return null;
+
+  const village = getAgentVillage(world, loser);
+  const prevVillageName = village?.name ?? 'a aldeia';
+  const exileAngle = subRng() * Math.PI * 2;
+  const exileX = Math.round(camp.centerX + Math.cos(exileAngle) * 52);
+  const exileY = Math.round(camp.centerY + Math.sin(exileAngle) * 38);
+
+  const prevLoserClan = loser.clanId;
+  if (loser.partnerId) {
+    const exPartner = world.agents.find((p) => p.id === loser.partnerId);
+    if (exPartner && exPartner.partnerId === loser.id) {
+      exPartner.partnerId = null;
+    }
+    loser.partnerId = null;
+  }
+  handleClanSuccession(loser, world, emitEvent);
+  handleCouncilMemberDeath(loser, world, emitEvent);
+
+  if (Array.isArray(world.adventurerParties)) {
+    for (const party of world.adventurerParties) {
+      if (party.memberIds.includes(loser.id)) {
+        party.memberIds = party.memberIds.filter((id) => id !== loser.id);
+      }
+    }
+  }
+  handleGuildPartyMemberLoss(world, loser.id, 'exílio', emitEvent);
+  if (Array.isArray(world.structures)) {
+    for (const st of world.structures) {
+      if (st.kind === 'watchtower_wood' && st.assignedWatcherId === loser.id) {
+        st.assignedWatcherId = null;
+      }
+    }
+  }
+
+  loser.species = 'bandit';
+  loser.banditCampId = camp.id;
+  loser.banditRole = 'raider';
+  loser.banditState = 'patrolling';
+  loser.villageId = camp.id;
+  loser.homeId = camp.tentIds[0] ?? null;
+  loser.clanId = null;
+  loser.partyId = null;
+  loser.councilRole = null;
+  loser.vendettaMission = undefined;
+  loser.diplomaticMission = undefined;
+  loser.isInsideHouse = false;
+  loser.activeCamp = null;
+  loser.x = exileX;
+  loser.y = exileY;
+  loser.vx = 0;
+  loser.vy = 0;
+  loser.targetId = null;
+  loser.targetPos = null;
+  loser.action = 'wandering';
+  loser.actionLabel = options?.reasonText ?? 'Exilado — bando de salteadores';
+  loser.thought = options?.thoughtText ?? `Nunca mais volto para ${prevVillageName}...`;
+
+  if (options?.rivalClanId && prevLoserClan && options.rivalClanId !== prevLoserClan) {
+    adjustClanRelation(world, options.rivalClanId, prevLoserClan, -24, 'exile');
+  }
+  return camp;
+}
+
+/**
+ * Escada orgânica de conflito social em 4 degraus pós-Dia 10, usando sub-RNG isolado e cooldown em WeakMap:
+ * 1. <= -20: Discussão (`argument`)
+ * 2. <= -45: Briga física não-letal (`brawl`, piso >= 25% HP)
+ * 3. <= -68: Traição / sabotagem (`sabotage`)
+ * 4. <= -85: Duelo (`duel`) e exílio virando Bandido (`exile`) com travas anti-extinção e limite MAX_BANDIT_CAMPS.
+ */
+export function evaluateConflictEscalation(
+  a: Agent,
+  b: Agent,
+  world: WorldState,
+  emitEvent?: (type: WorldEventType, message: string, target?: WorldEventTarget) => void,
+  options?: { bypassCooldown?: boolean }
+): ConflictEscalationStep {
+  if (world.time.totalDays < CONFLICT_MIN_DAY) return 'none';
+  if (a.id === b.id || !a.alive || !b.alive) return 'none';
+  if (a.species !== 'human' || b.species !== 'human') return 'none';
+  if (a.partnerId === b.id || areCloseKin(a, b)) return 'none';
+  if (a.lifeStage === 'child' || b.lifeStage === 'child') return 'none';
+  if (a.unconscious || b.unconscious || a.captiveInStructureId || b.captiveInStructureId) {
+    return 'none';
+  }
+  if (a.inDungeonId || b.inDungeonId || a.diplomaticMission || b.diplomaticMission) {
+    return 'none';
+  }
+
+  const today = world.time.totalDays;
+  if (!options?.bypassCooldown && getConflictCooldownUntilDay(world, a.id, b.id) > today) {
+    return 'none';
+  }
+
+  const relA = a.relationships[b.id];
+  const relB = b.relationships[a.id];
+  if (!relA && !relB) return 'none';
+
+  const affinity = Math.min(relA?.affinity ?? 0, relB?.affinity ?? 0);
+  if (affinity > CONFLICT_ARGUMENT_THRESHOLD) return 'none';
+
+  const pairKey = getCanonicalPairKey(a.id, b.id);
+  const subRng = createDailyLifeRng(world, pairKey, Math.round(Math.abs(affinity)) + 701);
+  const village = getAgentVillage(world, a) ?? getAgentVillage(world, b);
+  const entryA = getOrCreateRelation(a, b.id);
+  const entryB = getOrCreateRelation(b, a.id);
+
+  setConflictCooldownUntilDay(world, a.id, b.id, today + CONFLICT_PAIR_COOLDOWN_DAYS);
+
+  // Degrau 4: Duelo / Exílio (<= -85, apenas adultos)
+  if (
+    affinity <= CONFLICT_EXILE_THRESHOLD &&
+    a.lifeStage === 'adult' &&
+    b.lifeStage === 'adult'
+  ) {
+    const scoreA =
+      a.hp + getStatModifier(a.stats.vig) * 6 + Math.floor(subRng() * 8);
+    const scoreB =
+      b.hp + getStatModifier(b.stats.vig) * 6 + Math.floor(subRng() * 8);
+    const winner = scoreA >= scoreB ? a : b;
+    const loser = winner === a ? b : a;
+    const winnerEntry = winner === a ? entryA : entryB;
+    const loserEntry = winner === a ? entryB : entryA;
+
+    const duelFloor = Math.max(2, Math.round(loser.maxHp * 0.2));
+    const dmg = Math.max(3, Math.round(loser.maxHp * 0.28));
+    applyAgentHpDelta(loser, -dmg, duelFloor);
+    applyAgentHpDelta(winner, -Math.max(1, Math.round(winner.maxHp * 0.1)), Math.max(2, Math.round(winner.maxHp * 0.3)));
+
+    recordLastFriction(winnerEntry, 'duel', today, true);
+    recordLastFriction(loserEntry, 'duel', today, true);
+    winnerEntry.affinity = Math.max(-100, winnerEntry.affinity - 4);
+    loserEntry.affinity = Math.max(-100, loserEntry.affinity - 4);
+
+    if (canExileAgentToBandit(loser, world)) {
+      const camp = findOrCreateExileBanditCamp(world, subRng);
+      if (camp) {
+        const prevVillageName = village?.name ?? 'a aldeia';
+        const exileAngle = subRng() * Math.PI * 2;
+        const exileX = Math.round(camp.centerX + Math.cos(exileAngle) * 52);
+        const exileY = Math.round(camp.centerY + Math.sin(exileAngle) * 38);
+
+        // Limpa vínculos civis, grupos da guilda, torres e liderança antes da conversão em Bandido
+        const prevWinnerClan = winner.clanId;
+        const prevLoserClan = loser.clanId;
+        if (loser.partnerId) {
+          const exPartner = world.agents.find((p) => p.id === loser.partnerId);
+          if (exPartner && exPartner.partnerId === loser.id) {
+            exPartner.partnerId = null;
+          }
+          loser.partnerId = null;
+        }
+        handleClanSuccession(loser, world, emitEvent);
+        handleCouncilMemberDeath(loser, world, emitEvent);
+
+        if (Array.isArray(world.adventurerParties)) {
+          for (const party of world.adventurerParties) {
+            if (party.memberIds.includes(loser.id)) {
+              party.memberIds = party.memberIds.filter((id) => id !== loser.id);
+            }
+          }
+        }
+        handleGuildPartyMemberLoss(world, loser.id, 'exílio', emitEvent);
+        if (Array.isArray(world.structures)) {
+          for (const st of world.structures) {
+            if (st.kind === 'watchtower_wood' && st.assignedWatcherId === loser.id) {
+              st.assignedWatcherId = null;
+            }
+          }
+        }
+
+        loser.species = 'bandit';
+        loser.banditCampId = camp.id;
+        loser.banditRole = 'raider';
+        loser.banditState = 'patrolling';
+        loser.villageId = camp.id;
+        loser.homeId = camp.tentIds[0] ?? null;
+        loser.clanId = null;
+        loser.partyId = null;
+        loser.councilRole = null;
+        loser.isInsideHouse = false;
+        loser.activeCamp = null;
+        loser.x = exileX;
+        loser.y = exileY;
+        loser.vx = 0;
+        loser.vy = 0;
+        loser.targetId = null;
+        loser.targetPos = null;
+        loser.action = 'wandering';
+        loser.actionLabel = 'Exilado — bando de salteadores';
+        loser.thought = `Nunca mais volto para ${prevVillageName}...`;
+
+        if (prevWinnerClan && prevLoserClan && prevWinnerClan !== prevLoserClan) {
+          adjustClanRelation(world, prevWinnerClan, prevLoserClan, -24, 'exile');
+        }
+        recordLastFriction(winnerEntry, 'exile', today, true);
+        recordLastFriction(loserEntry, 'exile', today, true);
+
+        addDiaryEntry(
+          winner,
+          world.time,
+          `Venceu um duelo amargo contra ${loser.name}, que foi exilado de ${prevVillageName}.`,
+          'social'
+        );
+        addDiaryEntry(
+          loser,
+          world.time,
+          `Após perder um duelo contra ${winner.name}, foi exilado de ${prevVillageName} e juntou-se ao ${camp.name}.`,
+          'social'
+        );
+        notifyProtagonistEvent(
+          world,
+          winner,
+          'danger',
+          `${loser.name} foi exilado após duelo contra ${winner.name}!`
+        );
+        addWorldRumor(
+          world,
+          'general',
+          `${loser.name} foi banido de ${prevVillageName} após duelarem!`,
+          { ttlDays: 4, witnessIds: [winner.id] }
+        );
+        if (emitEvent) {
+          emitEvent(
+            'social',
+            `${loser.name} foi exilado de ${prevVillageName} após duelo contra ${winner.name} e rumou para o ${camp.name}.`,
+            { agentId: loser.id, x: camp.centerX, y: camp.centerY }
+          );
+        }
+        return 'exile';
+      }
+    }
+
+    // Duelo contido sem exílio (trava anti-extinção, protagonista ou teto de acampamentos)
+    if (winner.clanId && loser.clanId && winner.clanId !== loser.clanId) {
+      adjustClanRelation(world, winner.clanId, loser.clanId, -18, 'duel');
+    }
+    addMoodMemory(loser, 'social_friction', today);
+    addMoodMemory(winner, 'social_friction', today);
+    loser.speech = { text: `Isso ainda não acabou, ${winner.name}!`, timer: 4, priority: 8 };
+    winner.speech = { text: `Recue antes que a vila sofra mais.`, timer: 4, priority: 8 };
+    addDiaryEntry(
+      winner,
+      world.time,
+      `Enfrentou ${loser.name} em duelo; a vila impediu o exílio para preservar sua gente.`,
+      'social'
+    );
+    addDiaryEntry(
+      loser,
+      world.time,
+      `Perdeu um duelo tenso contra ${winner.name}, mas permaneceu na vila.`,
+      'social'
+    );
+    if (emitEvent) {
+      emitEvent(
+        'social',
+        `${winner.name} e ${loser.name} travaram um duelo acirrado em ${village?.name ?? 'a vila'}, mas foram contidos sem exílio.`,
+        { agentId: winner.id, x: winner.x, y: winner.y }
+      );
+    }
+    return 'duel';
+  }
+
+  // Degrau 3: Traição / Sabotagem (<= -68, apenas adultos)
+  if (
+    affinity <= CONFLICT_SABOTAGE_THRESHOLD &&
+    a.lifeStage === 'adult' &&
+    b.lifeStage === 'adult'
+  ) {
+    const saboteur = a.personality === 'Ambicioso' || hasInnateTrait(a, 'Ganancioso') ? a : b;
+    const victim = saboteur === a ? b : a;
+    const stolenCoins = Math.min(Math.max(0, Math.floor(victim.coins ?? 0)), 3);
+    if (stolenCoins > 0) {
+      victim.coins = Math.max(0, (victim.coins ?? 0) - stolenCoins);
+      saboteur.coins = (saboteur.coins ?? 0) + stolenCoins;
+    } else if (village && village.food > 6) {
+      village.food = Math.max(4, village.food - 2);
+    }
+
+    entryA.affinity = Math.max(-100, entryA.affinity - 6);
+    entryB.affinity = Math.max(-100, entryB.affinity - 6);
+    if (saboteur.clanId && victim.clanId && saboteur.clanId !== victim.clanId) {
+      adjustClanRelation(world, saboteur.clanId, victim.clanId, -12, 'sabotage');
+    }
+    recordLastFriction(entryA, 'sabotage', today, true);
+    recordLastFriction(entryB, 'sabotage', today, true);
+    addMoodMemory(victim, 'social_friction', today);
+
+    victim.speech = {
+      text: `${saboteur.name} sabotou o que era meu!`,
+      timer: 4,
+      priority: 8,
+    };
+    addDiaryEntry(
+      victim,
+      world.time,
+      `Foi vítima de sabotagem e traição por parte de ${saboteur.name}.`,
+      'social'
+    );
+    addDiaryEntry(
+      saboteur,
+      world.time,
+      `Desviou recursos de ${victim.name} durante uma disputa acirrada.`,
+      'social'
+    );
+    addWorldRumor(
+      world,
+      'general',
+      `Rumores de sabotagem entre ${saboteur.name} e ${victim.name}!`,
+      { ttlDays: 3, witnessIds: [saboteur.id, victim.id] }
+    );
+    if (emitEvent) {
+      emitEvent(
+        'social',
+        `${saboteur.name} sabotou ${victim.name}${stolenCoins > 0 ? ` (tomou ${stolenCoins} moedas)` : ' no armazém da vila'}.`,
+        { agentId: victim.id, x: victim.x, y: victim.y }
+      );
+    }
+    return 'sabotage';
+  }
+
+  // Degrau 2: Briga física não-letal (<= -45)
+  if (affinity <= CONFLICT_BRAWL_THRESHOLD) {
+    const floorA = Math.max(2, Math.round(a.maxHp * 0.25));
+    const floorB = Math.max(2, Math.round(b.maxHp * 0.25));
+    const dmgToB = Math.max(1, Math.min(4, 2 + Math.max(0, getStatModifier(a.stats.vig) - 1)));
+    const dmgToA = Math.max(1, Math.min(4, 2 + Math.max(0, getStatModifier(b.stats.vig) - 1)));
+    applyAgentHpDelta(b, -dmgToB, floorB);
+    applyAgentHpDelta(a, -dmgToA, floorA);
+
+    entryA.affinity = Math.max(-100, entryA.affinity - 5);
+    entryB.affinity = Math.max(-100, entryB.affinity - 5);
+    if (a.clanId && b.clanId && a.clanId !== b.clanId) {
+      adjustClanRelation(world, a.clanId, b.clanId, -6, 'brawl');
+    }
+    recordLastFriction(entryA, 'brawl', today, true);
+    recordLastFriction(entryB, 'brawl', today, true);
+    addMoodMemory(a, 'social_friction', today);
+    addMoodMemory(b, 'social_friction', today);
+
+    pushCombatTextCue(world, {
+      x: b.x,
+      y: b.y - 34,
+      text: `-${dmgToB}`,
+      outcome: 'hit',
+      targetAgentId: b.id,
+    });
+    a.speech = { text: `Chega de conversa, ${b.name}!`, timer: 3.8, priority: 7 };
+    b.speech = { text: `Tire as mãos de mim!`, timer: 3.8, priority: 7 };
+    addDiaryEntry(
+      a,
+      world.time,
+      `Entrou em briga física com ${b.name} no calor da discussão.`,
+      'social'
+    );
+    addDiaryEntry(
+      b,
+      world.time,
+      `Trocaram empurrões e golpes leves com ${a.name}.`,
+      'social'
+    );
+    if (emitEvent) {
+      emitEvent(
+        'social',
+        `${a.name} e ${b.name} brigaram fisicamente em ${village?.name ?? 'a vila'} (sem ferimentos graves).`,
+        { agentId: a.id, x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+      );
+    }
+    return 'brawl';
+  }
+
+  // Degrau 1: Discussão acalorada (<= -20)
+  entryA.affinity = Math.max(-100, entryA.affinity - 3);
+  entryB.affinity = Math.max(-100, entryB.affinity - 3);
+  recordLastFriction(entryA, 'argument', today, true);
+  recordLastFriction(entryB, 'argument', today, true);
+  addMoodMemory(a, 'social_friction', today);
+  addMoodMemory(b, 'social_friction', today);
+  a.speech = { text: `Não concordo com você, ${b.name}!`, timer: 3.5, priority: 6 };
+  b.speech = { text: `Cuide da própria vida, ${a.name}!`, timer: 3.5, priority: 6 };
+  addDiaryEntry(
+    a,
+    world.time,
+    `Teve uma discussão acalorada com ${b.name}.`,
+    'social'
+  );
+  addDiaryEntry(
+    b,
+    world.time,
+    `Discutiu seriamente com ${a.name}.`,
+    'social'
+  );
+  return 'argument';
+}
+
+const COMBAT_ACTIONS_NO_ROMANCE: ReadonlySet<Agent['action']> = new Set([
+  'defending',
+  'fleeing',
+  'raiding',
+  'retreating',
+]);
+
+function hasNearbyHostileForRomance(agent: Agent, world: WorldState, radius = 190): boolean {
+  const monsters = world.monsters;
+  if (monsters) {
+    for (let i = 0; i < monsters.length; i++) {
+      const m = monsters[i];
+      if (m.state === 'dead' || m.hp <= 0 || m.dungeonId) continue;
+      if (Math.hypot(m.x - agent.x, m.y - agent.y) <= radius) {
+        return true;
+      }
+    }
+  }
+  const agents = world.agents;
+  for (let i = 0; i < agents.length; i++) {
+    const other = agents[i];
+    if (!other.alive || other.id === agent.id || other.inDungeonId) continue;
+    if (
+      (other.species === 'goblin' && other.goblinRaidState === 'raiding') ||
+      (other.species === 'bandit' && other.banditState === 'fighting')
+    ) {
+      if (Math.hypot(other.x - agent.x, other.y - agent.y) <= radius) {
+        return true;
+      }
+    }
+    if (
+      other.species === 'human' &&
+      other.diplomaticMission?.kind === 'war_raid' &&
+      other.villageId !== agent.villageId
+    ) {
+      if (Math.hypot(other.x - agent.x, other.y - agent.y) <= radius) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isAgentInCombatOrDanger(agent: Agent, world: WorldState): boolean {
+  if (agent.unconscious || agent.action === 'unconscious') return true;
+  if (COMBAT_ACTIONS_NO_ROMANCE.has(agent.action)) return true;
+  if ((agent.action as string) === 'fighting') return true;
+  return hasNearbyHostileForRomance(agent, world);
+}
+
+/**
  * Une dois adultos solteiros compatíveis em casal e os acomoda sob o mesmo teto.
  */
 export function formCouple(
@@ -213,6 +848,7 @@ export function formCouple(
 ): boolean {
   if (!a.alive || !b.alive) return false;
   if (a.species !== 'human' || b.species !== 'human') return false;
+  if (isAgentInCombatOrDanger(a, world) || isAgentInCombatOrDanger(b, world)) return false;
   const vA = a.villageId || world.villages[0]?.id;
   const vB = b.villageId || world.villages[0]?.id;
   if (vA && vB && vA !== vB && areVillagesAtWar(world, vA, vB)) return false;
@@ -231,6 +867,23 @@ export function formCouple(
 
   a.partnerId = b.id;
   b.partnerId = a.id;
+
+  const preClanAId = a.clanId;
+  const preClanBId = b.clanId;
+  if (preClanAId && preClanBId && preClanAId !== preClanBId) {
+    const clanA = getClanById(world, preClanAId);
+    const clanB = getClanById(world, preClanBId);
+    if (clanA && clanB) {
+      addClanHistoryMilestone(
+        clanA,
+        `Casamento entre ${a.name} e ${b.name} uniu laços com ${clanB.name} no Ano ${world.time.year}`
+      );
+      addClanHistoryMilestone(
+        clanB,
+        `Casamento entre ${b.name} e ${a.name} uniu laços com ${clanA.name} no Ano ${world.time.year}`
+      );
+    }
+  }
 
   // Casamentos entre clãs: cônjuge que não é líder adota o clã e a cor do parceiro
   resolveCoupleClanMerge(a, b, world);
@@ -676,13 +1329,13 @@ export function updateSocialLife(
   // 1. Interação por proximidade (fogueira, trabalho lado a lado, crescer juntos)
   for (let i = 0; i < alive.length; i++) {
     const a = alive[i];
-    if (a.isInsideHouse || a.diplomaticMission) continue;
+    if (a.isInsideHouse || a.diplomaticMission || isAgentInCombatOrDanger(a, world)) continue;
     const aVillageId = a.villageId || world.villages[0]?.id;
     const campfire = (aVillageId ? campfireByVillage.get(aVillageId) : undefined) ?? fallbackCampfire;
 
     for (let j = i + 1; j < alive.length; j++) {
       const b = alive[j];
-      if (b.isInsideHouse || b.diplomaticMission) continue;
+      if (b.isInsideHouse || b.diplomaticMission || isAgentInCombatOrDanger(b, world)) continue;
       const bVillageId = b.villageId || world.villages[0]?.id;
       const sameVillage = aVillageId === bVillageId;
       const sameParty = Boolean(a.partyId && b.partyId && a.partyId === b.partyId);
@@ -715,9 +1368,31 @@ export function updateSocialLife(
         context = 'childhood';
       }
 
-      adjustAffinity(a, b, rate * simDt, world, context);
+      const sameClanAmbitionTension =
+        sameVillage &&
+        Boolean(a.clanId) &&
+        a.clanId === b.clanId &&
+        world.clans.some(
+          (c) =>
+            c.id === a.clanId &&
+            !c.extinct &&
+            ((c.leaderId === a.id &&
+              (b.personality === 'Ambicioso' || hasInnateTrait(b, 'Ganancioso'))) ||
+              (c.leaderId === b.id &&
+                (a.personality === 'Ambicioso' || hasInnateTrait(a, 'Ganancioso'))))
+        );
+      adjustAffinity(a, b, (sameClanAmbitionTension ? rate * 0.2 : rate) * simDt, world, context);
       if (sameVillage && a.clanId && a.clanId === b.clanId) {
         applyIntraClanAmbitionFriction(a, b, world, simDt, livingClanCount.get(a.clanId));
+      }
+      if (sameVillage && world.time.totalDays >= CONFLICT_MIN_DAY) {
+        const pairAff = Math.min(
+          a.relationships[b.id]?.affinity ?? 0,
+          b.relationships[a.id]?.affinity ?? 0
+        );
+        if (pairAff <= CONFLICT_ARGUMENT_THRESHOLD) {
+          evaluateConflictEscalation(a, b, world, emitEvent);
+        }
       }
 
       // 2. Formação orgânica de casais (permitida inclusive entre vilas em pacto/aliança; bloqueada apenas em guerra)
@@ -853,9 +1528,45 @@ export function handleAgentLoss(
   const wasProtagonist = Boolean(
     deceased.isProtagonist || (world.protagonistIds ?? []).includes(deceased.id)
   );
+  if (deceased.clanId) {
+    let creditedKiller = false;
+    if (deceased.downedByAgentId) {
+      const killer = world.agents.find((ag) => ag.alive && ag.id === deceased.downedByAgentId);
+      if (killer?.clanId && killer.clanId !== deceased.clanId) {
+        adjustClanRelation(world, deceased.clanId, killer.clanId, -18, 'blood_feud');
+        const key =
+          deceased.clanId < killer.clanId
+            ? `${deceased.clanId}::${killer.clanId}`
+            : `${killer.clanId}::${deceased.clanId}`;
+        if (world.clanRelations?.[key]) {
+          world.clanRelations[key].feudInstigatorAgentId = killer.id;
+        }
+        creditedKiller = true;
+      }
+    }
+    if (!creditedKiller) {
+      for (const rel of Object.values(deceased.relationships)) {
+        if (
+          rel.affinity <= -35 &&
+          rel.lastFriction &&
+          world.time.totalDays - rel.lastFriction.day <= 5
+        ) {
+          const suspect = world.agents.find((ag) => ag.alive && ag.id === rel.targetId);
+          if (suspect?.clanId && suspect.clanId !== deceased.clanId) {
+            adjustClanRelation(world, deceased.clanId, suspect.clanId, -10, 'blood_feud');
+          }
+        }
+      }
+    }
+  }
   handleClanSuccession(deceased, world, emitEvent);
   handleCouncilMemberDeath(deceased, world, emitEvent);
   if (deceased.species === 'human') {
+    const lossReason = deceased.downedByLabel
+      ? `baixa contra ${deceased.downedByLabel}`
+      : 'baixa em serviço';
+    detachAgentFromParty(world, deceased, { notifyLossReason: lossReason, emitEvent });
+    handleProphetLoss(deceased, world, emitEvent);
     resolveEquipmentInheritance(deceased, world, emitEvent);
     recordDeceasedInMemorial(world, deceased, undefined, undefined, {
       protected: wasClanLeader || wasProtagonist,

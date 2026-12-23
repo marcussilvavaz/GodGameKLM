@@ -15,11 +15,11 @@ import { addMoodMemory } from './mood';
 import {
   arePointsSameSideOfRiver,
   isBridgeActive,
-  isPointInCentralChunk,
+  isPointInAnyVillageChunk,
   isPointInWater,
   MOUNTAIN_BAND_Y,
 } from './mapGenerator';
-import { getHouseDoorPosition } from './villages';
+import { getHouseDoorPosition, pushVillageHistory } from './villages';
 import {
   clearNaturalObstaclesInFootprint,
   evaluateNaturalObstacles,
@@ -37,9 +37,27 @@ export const WATCHTOWER_DETECT_RADIUS = 520;
 export const WATCHTOWER_MANNED_DETECT_RADIUS = 640;
 
 export const OUTPOST_MIN_DIST_FROM_VILLAGE = 900;
+export const OUTPOST_MIN_DIST_BETWEEN_OUTPOSTS = 450;
+export const OUTPOST_MIN_CLEARANCE_FROM_POIS = 140;
 export const OUTPOST_WOOD_COST = 12;
 export const MAX_OUTPOSTS_PER_CHUNK = 1;
 export const OUTPOST_REST_RADIUS = 520;
+
+export function isRuinOrMonumentDecor(kind: string): boolean {
+  return (
+    kind === 'ruins_pillar' ||
+    kind === 'ruins_flagstone' ||
+    kind === 'ancient_waystone' ||
+    kind === 'broken_statue' ||
+    kind === 'bone_pile_camp'
+  );
+}
+
+function areVillagesAtWarLocal(world: WorldState, villageAId?: string, villageBId?: string): boolean {
+  if (!villageAId || !villageBId || villageAId === villageBId || !world.diplomacy) return false;
+  const key = villageAId < villageBId ? `${villageAId}::${villageBId}` : `${villageBId}::${villageAId}`;
+  return world.diplomacy[key]?.state === 'war';
+}
 
 export const MAX_MEMORIAL_GRAVESTONES = 5;
 export const MAX_FAMILY_TOMBS = 8;
@@ -177,13 +195,23 @@ export function assignOrRotateWatchtowerGuards(
 
   let changed = false;
   const assignedSet = new Set<string>();
-  const aliveAdultsCount = world.agents.filter(
-    (a) => a.alive && a.species === 'human' && a.lifeStage !== 'child' && a.lifeStage !== 'youth'
-  ).length;
-  const maxMannedTowers = aliveAdultsCount >= 8 ? 2 : aliveAdultsCount >= 4 ? 1 : 0;
-  let mannedCount = 0;
+  const adultsByVillage = new Map<string, number>();
+  for (const a of world.agents) {
+    if (a.alive && a.species === 'human' && a.lifeStage !== 'child' && a.lifeStage !== 'youth') {
+      const vid = a.villageId || world.villages[0]?.id || 'default';
+      adultsByVillage.set(vid, (adultsByVillage.get(vid) ?? 0) + 1);
+    }
+  }
+  const mannedByVillage = new Map<string, number>();
+  const getMaxMannedForVillage = (vid: string): number => {
+    const aliveAdultsCount = adultsByVillage.get(vid) ?? 0;
+    return aliveAdultsCount >= 8 ? 2 : aliveAdultsCount >= 4 ? 1 : 0;
+  };
 
   for (const tower of towers) {
+    const towerVid = tower.villageId || world.villages[0]?.id || 'default';
+    const maxMannedTowers = getMaxMannedForVillage(towerVid);
+    const mannedCount = mannedByVillage.get(towerVid) ?? 0;
     const current = tower.assignedWatcherId
       ? world.agents.find((a) => a.id === tower.assignedWatcherId)
       : undefined;
@@ -208,7 +236,7 @@ export function assignOrRotateWatchtowerGuards(
 
     if (currentStillValid && current) {
       assignedSet.add(current.id);
-      mannedCount++;
+      mannedByVillage.set(towerVid, mannedCount + 1);
       continue;
     }
 
@@ -268,7 +296,7 @@ export function assignOrRotateWatchtowerGuards(
     const chosen = eligible[0];
     tower.assignedWatcherId = chosen.id;
     assignedSet.add(chosen.id);
-    mannedCount++;
+    mannedByVillage.set(towerVid, (mannedByVillage.get(towerVid) ?? 0) + 1);
     chosen.action = 'watching';
     chosen.actionLabel = 'De vigia na torre';
     chosen.targetId = tower.id;
@@ -311,12 +339,13 @@ export function getWatchtowerDetectedMonsters(world: WorldState): Monster[] {
   for (let i = 0; i < monsters.length; i++) {
     const m = monsters[i];
     if (m.state === 'dead' || m.hp <= 0) continue;
-    // Ignora monstros territoriais passivos presos fora do Chunk Central que não ameaçam a aldeia
+    // Ignora monstros territoriais passivos presos longe que não ameaçam nem o Chunk Central nem qualquer torre
     if (
       !m.canEnterCentralChunk &&
       !m.isDivineSummon &&
       !m.isBoss &&
-      !isPointInCentralChunk(m.x, m.y, 40, world.map)
+      !isPointInAnyVillageChunk(world, m.x, m.y, 40) &&
+      !towers.some((t) => Math.hypot(m.x - t.x, m.y - t.y) <= getWatchtowerDetectionRadius(t, world))
     ) {
       continue;
     }
@@ -363,7 +392,7 @@ export function checkWatchtowerEarlyDetection(
   const detectedMonsters = getWatchtowerDetectedMonsters(world);
   const detectedMonsterIds = detectedMonsters.map((m) => m.id);
 
-  const shelterExposedYouth = () => {
+  const shelterExposedYouth = (alertVillageId?: string, alertX?: number, alertY?: number) => {
     const completedHouses = world.structures.filter((s) => s.kind === 'house' && s.complete);
     if (completedHouses.length === 0) return;
 
@@ -379,6 +408,14 @@ export function checkWatchtowerEarlyDetection(
         a.needs.hunger >= 80
       ) {
         continue;
+      }
+      if (alertVillageId || (typeof alertX === 'number' && typeof alertY === 'number')) {
+        const sameVillage = Boolean(alertVillageId && a.villageId === alertVillageId);
+        const nearAlert =
+          typeof alertX === 'number' &&
+          typeof alertY === 'number' &&
+          Math.hypot(a.x - alertX, a.y - alertY) < 900;
+        if (!sameVillage && !nearAlert) continue;
       }
       const preferredHome = a.homeId
         ? completedHouses.find((h) => h.id === a.homeId)
@@ -465,11 +502,13 @@ export function checkWatchtowerEarlyDetection(
       (a) => a.alive && a.species === 'goblin' && raid.raiderIds.includes(a.id)
     );
     let spottedRaider: Agent | null = null;
+    let spottingTower: Structure | null = null;
     for (const tower of towers) {
       const radius = getWatchtowerDetectionRadius(tower, world);
       const found = aliveRaiders.find((r) => Math.hypot(r.x - tower.x, r.y - tower.y) <= radius);
       if (found) {
         spottedRaider = found;
+        spottingTower = tower;
         break;
       }
     }
@@ -484,8 +523,8 @@ export function checkWatchtowerEarlyDetection(
           { agentId: spottedRaider.id, x: spottedRaider.x, y: spottedRaider.y }
         );
       }
-      // Sinergia "Recolher Crianças": ordena que crianças e jovens expostos corram para dentro das casas
-      shelterExposedYouth();
+      // Sinergia "Recolher Crianças": ordena apenas que crianças/jovens da vila em alerta (ou < 900px) corram para dentro das casas
+      shelterExposedYouth(spottingTower?.villageId, spottingTower?.x ?? spottedRaider.x, spottingTower?.y ?? spottedRaider.y);
       rallyNearbyDefenders(spottedRaider.id, spottedRaider.x, spottedRaider.y, 4);
     }
   }
@@ -514,16 +553,73 @@ export function canPlaceOutpostShelter(world: WorldState, x: number, y: number):
       return false;
     }
   }
-  if (isPointInCentralChunk(x, y, 40, world.map)) return false;
+  if (isPointInAnyVillageChunk(world, x, y, 40)) return false;
   if (x < 160 || x > world.map.width - 160) return false;
   if (y < MOUNTAIN_BAND_Y + 110 || y > world.map.height - 160) return false;
   if (isPointInWater(x, y, world.map, 48)) return false;
 
   const targetChunk = getChunkKeyForPosition(x, y);
-  const countInChunk = world.structures.filter(
-    (s) => s.kind === 'outpost_shelter' && getChunkKeyForPosition(s.x, s.y) === targetChunk
-  ).length;
+  let countInChunk = 0;
+  for (let i = 0; i < world.structures.length; i++) {
+    const s = world.structures[i];
+    if (s.kind !== 'outpost_shelter') continue;
+    if (getChunkKeyForPosition(s.x, s.y) === targetChunk) countInChunk++;
+    if (Math.hypot(s.x - x, s.y - y) < OUTPOST_MIN_DIST_BETWEEN_OUTPOSTS) return false;
+  }
   if (countInChunk >= MAX_OUTPOSTS_PER_CHUNK) return false;
+
+  // Folga mínima >= 140 px em relação a masmorras e seus baús/POIs fixos
+  if (world.dungeons && world.dungeons.length > 0) {
+    for (let i = 0; i < world.dungeons.length; i++) {
+      const d = world.dungeons[i];
+      if (Math.hypot(x - d.x, y - d.y) < OUTPOST_MIN_CLEARANCE_FROM_POIS) {
+        return false;
+      }
+      if (d.chest && Math.hypot(x - d.chest.x, y - d.chest.y) < OUTPOST_MIN_CLEARANCE_FROM_POIS) {
+        return false;
+      }
+    }
+  }
+
+  // Folga mínima >= 140 px em relação a estátuas do Deus Perdido
+  if (world.lostGodStatues && world.lostGodStatues.length > 0) {
+    for (let i = 0; i < world.lostGodStatues.length; i++) {
+      const st = world.lostGodStatues[i];
+      if (Math.hypot(x - st.x, y - st.y) < OUTPOST_MIN_CLEARANCE_FROM_POIS) {
+        return false;
+      }
+    }
+  }
+
+  // Folga mínima >= 140 px em relação a ruínas e monumentos de terreno
+  if (world.map?.decor && world.map.decor.length > 0) {
+    for (let i = 0; i < world.map.decor.length; i++) {
+      const dp = world.map.decor[i];
+      if (isRuinOrMonumentDecor(dp.kind)) {
+        if (Math.hypot(x - dp.x, y - dp.y) < OUTPOST_MIN_CLEARANCE_FROM_POIS) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Folga mínima >= 140 px em relação a acampamentos fixos de monstros/bandidos
+  if (world.goblinCamps && world.goblinCamps.length > 0) {
+    for (let i = 0; i < world.goblinCamps.length; i++) {
+      const gc = world.goblinCamps[i];
+      if (gc.state !== 'destroyed' && Math.hypot(x - gc.centerX, y - gc.centerY) < OUTPOST_MIN_CLEARANCE_FROM_POIS) {
+        return false;
+      }
+    }
+  }
+  if (world.banditCamps && world.banditCamps.length > 0) {
+    for (let i = 0; i < world.banditCamps.length; i++) {
+      const bc = world.banditCamps[i];
+      if (bc.state !== 'destroyed' && Math.hypot(x - bc.centerX, y - bc.centerY) < OUTPOST_MIN_CLEARANCE_FROM_POIS) {
+        return false;
+      }
+    }
+  }
 
   if (overlapsBuiltObjects(x, y, 'outpost_shelter', world.structures, world.farmPlots)) {
     return false;
@@ -585,13 +681,17 @@ export function findNearestOutpostShelter(
   world: WorldState,
   x: number,
   y: number,
-  maxDist = OUTPOST_REST_RADIUS
+  maxDist = OUTPOST_REST_RADIUS,
+  agentVillageId?: string
 ): Structure | null {
   let best: Structure | null = null;
   let bestDist = maxDist;
   for (let i = 0; i < world.structures.length; i++) {
     const s = world.structures[i];
     if (s.kind !== 'outpost_shelter' || !s.complete) continue;
+    if (agentVillageId && s.villageId && areVillagesAtWarLocal(world, agentVillageId, s.villageId)) {
+      continue;
+    }
     const d = Math.hypot(s.x - x, s.y - y);
     if (d < bestDist) {
       bestDist = d;
@@ -605,9 +705,10 @@ export function isNearCompletedOutpost(
   world: WorldState,
   x: number,
   y: number,
-  radius = 120
+  radius = 120,
+  agentVillageId?: string
 ): boolean {
-  return findNearestOutpostShelter(world, x, y, radius) !== null;
+  return findNearestOutpostShelter(world, x, y, radius, agentVillageId) !== null;
 }
 
 export function tryEstablishOutpostOnExpedition(
@@ -621,16 +722,50 @@ export function tryEstablishOutpostOnExpedition(
   if (world.time.totalDays < 10) return null;
   if (village.wood < OUTPOST_WOOD_COST + 16) return null;
 
-  const outpost = buildOutpostShelter(world, agent.x, agent.y, village.id, {
+  let targetX = Math.round(agent.x);
+  let targetY = Math.round(agent.y);
+  if (!canPlaceOutpostShelter(world, targetX, targetY)) {
+    const candidateOffsets = [
+      { dx: 50, dy: 0 },
+      { dx: -50, dy: 0 },
+      { dx: 0, dy: 50 },
+      { dx: 0, dy: -50 },
+      { dx: 70, dy: 70 },
+      { dx: -70, dy: 70 },
+      { dx: 70, dy: -70 },
+      { dx: -70, dy: -70 },
+      { dx: 120, dy: 0 },
+      { dx: -120, dy: 0 },
+      { dx: 0, dy: 120 },
+      { dx: 0, dy: -120 },
+      { dx: 150, dy: 0 },
+      { dx: -150, dy: 0 },
+      { dx: 0, dy: 150 },
+      { dx: 0, dy: -150 },
+    ];
+    let found = false;
+    for (const off of candidateOffsets) {
+      const cx = targetX + off.dx;
+      const cy = targetY + off.dy;
+      if (canPlaceOutpostShelter(world, cx, cy)) {
+        targetX = cx;
+        targetY = cy;
+        found = true;
+        break;
+      }
+    }
+    if (!found) return null;
+  }
+
+  const outpost = buildOutpostShelter(world, targetX, targetY, village.id, {
     complete: true,
     consumeWood: true,
   });
   if (!outpost) return null;
 
-  emitEvent?.(
-    'construction',
-    `${agent.name} montou o ${outpost.name} nas terras periféricas como abrigo de expedição!`,
-    { structureId: outpost.id, x: outpost.x, y: outpost.y }
+  pushVillageHistory(
+    village,
+    `Ano ${world.time.year}: ${agent.name} ergueu ${outpost.name} nas terras periféricas.`
   );
   return outpost;
 }
@@ -742,7 +877,7 @@ function findMemorialGravestoneSiteFallback(
   kind: 'memorial_family_tomb' | 'memorial_gravestone',
   rng: () => number
 ): { x: number; y: number; needsClear: boolean } | null {
-  const rings = [340, 380, 420, 460, 280, 240];
+  const rings = [340, 380, 420, 460, 280, 240, 200];
   const slots = 20;
   const startAngle = rng() * Math.PI * 2;
   let best: { x: number; y: number; costScore: number; rank: number } | null = null;
@@ -755,7 +890,7 @@ function findMemorialGravestoneSiteFallback(
         !isValidCemeteryCandidate(x, y, world, village, kind, {
           roadClearance: 55,
           bridgeClearance: 120,
-          checkCoreClearance: radius >= 320,
+          checkCoreClearance: radius >= 260,
           requireSameBankOrBridge: false,
         })
       ) {
@@ -1073,7 +1208,7 @@ export function recordDeceasedInMemorial(
       clearNaturalObstaclesInFootprint(world, site.x, site.y, 'memorial_gravestone', village);
     }
     const stone: Structure = {
-      id: `memorial_common_${world.time.totalDays}`,
+      id: `memorial_common_${village.id}_${world.time.totalDays}`,
       kind: 'memorial_gravestone',
       name: 'Lápide Comum dos Viajantes',
       villageId: village.id,

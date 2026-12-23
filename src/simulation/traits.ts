@@ -183,6 +183,9 @@ export function buildVisibleTraits(
   acquiredTraits: AcquiredTrait[]
 ): string[] {
   const combined: string[] = [personality];
+  if (acquiredTraits.includes('Iluminado')) {
+    combined.push('Iluminado');
+  }
   for (const t of innateTraits) {
     if (combined.length >= MAX_VISIBLE_TRAITS) break;
     if (!combined.includes(t)) combined.push(t);
@@ -389,8 +392,13 @@ export function addAcquiredTrait(agent: Agent, trait: AcquiredTrait): boolean {
 
   const maxAcquired = Math.max(1, MAX_VISIBLE_TRAITS - 1 - agent.innateTraits.length);
   if (agent.acquiredTraits.length >= maxAcquired) {
-    // Substitui o mais antigo para manter a ficha sempre limpa e legível
-    agent.acquiredTraits.shift();
+    // Nunca remove o traço sagrado 'Iluminado' ao adicionar outros traços adquiridos
+    const evictIdx = agent.acquiredTraits.findIndex((t) => t !== 'Iluminado');
+    if (evictIdx >= 0) {
+      agent.acquiredTraits.splice(evictIdx, 1);
+    } else if (trait !== 'Iluminado') {
+      return false;
+    }
   }
 
   agent.acquiredTraits.push(trait);
@@ -411,10 +419,12 @@ export function grantMagicAffinity(agent: Agent): 'granted' | 'already_has' {
     agent.innateTraits.push('Afinidade Mágica');
   }
 
-  // Garante espaço legível na lista visível respeitando teto de 4
+  // Garante espaço legível na lista visível respeitando teto de 4, sem remover 'Iluminado'
   const maxAcquired = Math.max(1, MAX_VISIBLE_TRAITS - 1 - agent.innateTraits.length);
   while (agent.acquiredTraits.length > maxAcquired) {
-    agent.acquiredTraits.shift();
+    const evictIdx = agent.acquiredTraits.findIndex((t) => t !== 'Iluminado');
+    if (evictIdx < 0) break;
+    agent.acquiredTraits.splice(evictIdx, 1);
   }
 
   syncVisibleTraits(agent);
@@ -481,14 +491,20 @@ export function getEquipmentSummary(
     Agent,
     'profession' | 'innateTraits' | 'heldItem' | 'lifeStage' | 'action'
   > &
-    Partial<Pick<Agent, 'mastery' | 'stats' | 'equipment'>>,
+    Partial<Pick<Agent, 'mastery' | 'stats' | 'equipment' | 'prophet' | 'species'>>,
   season: Season,
   isClanLeader = false
 ): EquipmentSummary {
   const isWinter = season === 'Inverno';
   const isAutumn = season === 'Outono';
   const isAdultLike = agent.lifeStage !== 'child';
-  const wearsHealerHood = agent.profession === 'Curandeiro' || agent.action === 'healing';
+  const isProphet =
+    isAdultLike &&
+    agent.species !== 'goblin' &&
+    agent.species !== 'bandit' &&
+    Boolean(agent.prophet);
+  const wearsHealerHood =
+    !isProphet && (agent.profession === 'Curandeiro' || agent.action === 'healing');
   const eq = agent.equipment;
   const armorTier = isAdultLike ? (eq?.armorTier ?? 'none') : 'none';
   const armorCategory =
@@ -541,7 +557,16 @@ export function getEquipmentSummary(
       : season === 'Verão'
         ? 'Túnica leve de linho'
         : 'Túnica leve de primavera';
-  if (armorTier !== 'none' && eq?.armorSpriteKey === 'armor_elven_cloak') {
+  if (isProphet && agent.prophet) {
+    attire =
+      agent.prophet.aspect === 'light'
+        ? 'Manto Sacerdotal da Luz'
+        : agent.prophet.aspect === 'flame'
+          ? 'Manto Sacerdotal da Chama'
+          : agent.prophet.aspect === 'nature'
+            ? 'Manto Sacerdotal da Natureza'
+            : 'Manto Sacerdotal da Sombra';
+  } else if (armorTier !== 'none' && eq?.armorSpriteKey === 'armor_elven_cloak') {
     attire = eq.armorName ?? 'Gibão Élfico';
   } else if (armorTier !== 'none' && eq?.armorSpriteKey === 'armor_chainmail') {
     attire = eq.armorName ?? 'Cota de Malha';
@@ -562,6 +587,8 @@ export function getEquipmentSummary(
   let headgear = 'Descoberto';
   if (isAdultLike && isClanLeader) {
     headgear = 'Coroa de Líder de Clã';
+  } else if (isProphet) {
+    headgear = 'Descoberto';
   } else if (armorTier === 'iron' && armorCategory === 'heavy') {
     headgear = 'Elmo de Ferro';
   } else if (wearsHealerHood) {

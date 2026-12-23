@@ -712,6 +712,8 @@ export async function requestMacroDirectiveAsync(world: WorldState): Promise<{
   };
 }
 
+export const MAX_CHRONICLE_CHAPTER_HIGHLIGHTS = 20;
+
 function inferVignetteForYearEvents(yearEvents: WorldEvent[]): ChronicleVignetteKey {
   const hasType = (t: WorldEvent['type']) => yearEvents.some((e) => e.type === t);
   const textIncludes = (kw: string) =>
@@ -719,10 +721,10 @@ function inferVignetteForYearEvents(yearEvents: WorldEvent[]): ChronicleVignette
 
   if (textIncludes('lâmina solar') || textIncludes('protagonista')) return 'hero';
   if (hasType('monster') && textIncludes('lich')) return 'boss';
-  if (hasType('raid')) return 'raid';
+  if (hasType('raid') || textIncludes('declaração de guerra')) return 'raid';
   if (hasType('discovery')) return 'discovery';
   if (hasType('clan')) return 'clan';
-  if (hasType('guild')) return 'guild';
+  if (hasType('guild') || hasType('dungeon')) return 'guild';
   if (textIncludes('forja')) return 'forge';
   if (hasType('settlement')) return 'settlement';
   return 'season';
@@ -730,7 +732,7 @@ function inferVignetteForYearEvents(yearEvents: WorldEvent[]): ChronicleVignette
 
 /**
  * Consolida um capítulo anual determinístico do Livro das Crônicas a partir dos marcos históricos do ano.
- * Limite estrito de caracteres (~760) para proteger a cota do localStorage.
+ * Limite estrito de caracteres (~760) para proteger a cota do localStorage e até 20 destaques por ano.
  */
 export function buildDeterministicChronicleChapter(
   world: WorldState,
@@ -747,7 +749,7 @@ export function buildDeterministicChronicleChapter(
     if (!clean || seenMsg.has(clean)) continue;
     seenMsg.add(clean);
     uniqueHighlights.push(clean.slice(0, 140));
-    if (uniqueHighlights.length >= 6) break;
+    if (uniqueHighlights.length >= MAX_CHRONICLE_CHAPTER_HIGHLIGHTS) break;
   }
 
   const humans = world.agents.filter((a) => a.alive && a.species === 'human');

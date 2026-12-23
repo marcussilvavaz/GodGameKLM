@@ -26,6 +26,7 @@ import {
   DUNGEON_ROOM_HEIGHT,
   DUNGEON_ROOM_WIDTH,
   DUNGEON_THEME_CATALOG,
+  getDungeonHighestVisitedFloor,
   getDungeonPowerCooldownRemainingMs,
   getDungeonShortcutStartFloor,
   resolveWatchedDungeonRun,
@@ -168,7 +169,7 @@ function drawRoomHero(
   const motion = computeAgentMotion(proxy, tSec);
   const heroExpr = isDown ? 'tired' : attacking ? 'focused' : 'happy';
   const drewRig = drawVillagerRig(ctx, {
-    bodyH: 44,
+    bodyH: 48,
     stridePhase: slot.walkPhase,
     speedRatio: isMoving ? 0.85 : 0,
     workSwing: attacking ? Math.sin(attackProg * Math.PI) : 0,
@@ -217,11 +218,11 @@ function drawRoomHero(
   ctx.restore();
 
   // Barra de HP + Cooldown de skill (sempre alinhada corretamente, fora do flip horizontal)
-  const barW = 30;
+  const barW = 32;
   const ratio = Math.max(0, Math.min(1, agent.hp / Math.max(1, agent.maxHp)));
   ctx.fillStyle = 'rgba(20, 16, 12, 0.85)';
   ctx.beginPath();
-  ctx.roundRect(-barW * 0.5 - 1, -43, barW + 2, 5.5, 2);
+  ctx.roundRect(-barW * 0.5 - 1, -47, barW + 2, 6, 2);
   ctx.fill();
 
   ctx.fillStyle = isDown
@@ -233,7 +234,7 @@ function drawRoomHero(
         : '#EF4444';
   if (ratio > 0) {
     ctx.beginPath();
-    ctx.roundRect(-barW * 0.5, -42, barW * ratio, 3.5, 1.5);
+    ctx.roundRect(-barW * 0.5, -46, barW * ratio, 4, 1.5);
     ctx.fill();
   }
 
@@ -241,10 +242,10 @@ function drawRoomHero(
   if (cd > 0 && !isDown) {
     const cdRatio = Math.max(0, Math.min(1, cd / 12));
     ctx.fillStyle = '#38BDF8';
-    ctx.fillRect(-barW * 0.5, -36.5, barW * (1 - cdRatio), 1.8);
+    ctx.fillRect(-barW * 0.5, -40, barW * (1 - cdRatio), 1.8);
   }
 
-  ctx.font = 'bold 8.5px "Plus Jakarta Sans", sans-serif';
+  ctx.font = 'bold 9.5px "Plus Jakarta Sans", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   ctx.fillStyle = isDown ? '#FCA5A5' : '#FAF5E8';
@@ -359,6 +360,11 @@ export function DungeonWatchModal({
   const [, setHudTick] = useState(0);
   const [feedback, setFeedback] = useState<{ text: string; ok: boolean } | null>(null);
   const [divineOpen, setDivineOpen] = useState(false);
+  const [mobileTab, setMobileTab] = useState<'registro' | 'poderes' | 'saque'>('registro');
+  const displaySizeRef = useRef<{ width: number; height: number }>({
+    width: DUNGEON_ROOM_WIDTH,
+    height: DUNGEON_ROOM_HEIGHT,
+  });
 
   const run: ActiveDungeonRun | null = isOpen ? resolveWatchedDungeonRun(world, runId) : null;
 
@@ -393,6 +399,7 @@ export function DungeonWatchModal({
     if (!isOpen) {
       setFeedback(null);
       setDivineOpen(false);
+      setMobileTab('registro');
       agentMapRef.current.clear();
       lastVisualSeqRef.current = 0;
       lastLogSeqRef.current = 0;
@@ -468,6 +475,33 @@ export function DungeonWatchModal({
     }
   }, [isOpen, newestLogSeq]);
 
+  // Medição real do canvas via ResizeObserver (fora do rAF) para nitidez hi-DPI
+  const hasLiveRun = Boolean(run);
+  useEffect(() => {
+    if (!isOpen || !hasLiveRun) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const updateSize = (w: number, h: number) => {
+      if (w <= 0 || h <= 0) return;
+      const prev = displaySizeRef.current;
+      if (Math.abs(prev.width - w) < 0.5 && Math.abs(prev.height - h) < 0.5) return;
+      displaySizeRef.current = { width: w, height: h };
+      if ((world?.speed ?? 0) === 0) {
+        renderOnceRef.current?.();
+      }
+    };
+    const rect = canvas.getBoundingClientRect();
+    updateSize(rect.width, rect.height);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      updateSize(entry.contentRect.width, entry.contentRect.height);
+    });
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, [isOpen, hasLiveRun, runId, world?.speed]);
+
   // Loop de renderização 2.5D do mini-canvas (pausa automaticamente quando fechado, encerrado, oculto ou mundo pausado)
   const worldSpeed = world?.speed ?? 0;
   useEffect(() => {
@@ -485,9 +519,14 @@ export function DungeonWatchModal({
         return false;
       }
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      const targetW = Math.round(DUNGEON_ROOM_WIDTH * dpr);
-      const targetH = Math.round(DUNGEON_ROOM_HEIGHT * dpr);
+      const measuredW = displaySizeRef.current.width;
+      const cssW = measuredW > 0 ? measuredW : canvas.getBoundingClientRect().width || DUNGEON_ROOM_WIDTH;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const renderScale = Math.max(1, Math.min(cssW * dpr, 1280) / DUNGEON_ROOM_WIDTH);
+      const scaleKey = Math.round(renderScale * 8);
+      const quantizedScale = Math.max(1, scaleKey / 8);
+      const targetW = Math.round(DUNGEON_ROOM_WIDTH * renderScale);
+      const targetH = Math.round(DUNGEON_ROOM_HEIGHT * renderScale);
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -497,6 +536,10 @@ export function DungeonWatchModal({
       let ctx = ctxRef.current;
       if (!ctx) {
         ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+        }
         ctxRef.current = ctx;
       }
       if (!ctx) return false;
@@ -507,7 +550,8 @@ export function DungeonWatchModal({
         activeRun.floor,
         activeRun.roomIndex,
         activeRun.totalRooms,
-        roomKind
+        roomKind,
+        scaleKey
       );
       if (!offscreenRef.current) {
         offscreenRef.current = document.createElement('canvas');
@@ -519,16 +563,17 @@ export function DungeonWatchModal({
           activeRun.floor,
           activeRun.roomIndex,
           activeRun.totalRooms,
-          roomKind
+          roomKind,
+          quantizedScale
         );
         backdropKeyRef.current = nextKey;
       }
 
       ctx.save();
-      ctx.scale(dpr, dpr);
+      ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
 
-      // 1. Copia fundo 2.5D cacheado em O(1)
-      ctx.drawImage(offscreenRef.current, 0, 0);
+      // 1. Copia fundo 2.5D cacheado hi-DPI em O(1)
+      ctx.drawImage(offscreenRef.current, 0, 0, DUNGEON_ROOM_WIDTH, DUNGEON_ROOM_HEIGHT);
 
       const tSec = now * 0.001;
       const dt =
@@ -564,12 +609,12 @@ export function DungeonWatchModal({
       if ((mods?.valorUntilSec ?? 0) > 0) {
         const alpha = 0.1 + 0.05 * Math.sin(tSec * 4.5);
         ctx.fillStyle = `rgba(251, 191, 36, ${alpha.toFixed(3)})`;
-        ctx.fillRect(0, 68, DUNGEON_ROOM_WIDTH * 0.52, DUNGEON_ROOM_HEIGHT - 68);
+        ctx.fillRect(0, 56, DUNGEON_ROOM_WIDTH * 0.52, DUNGEON_ROOM_HEIGHT - 56);
       }
       if ((mods?.curseUntilSec ?? 0) > 0) {
         const alpha = 0.12 + 0.05 * Math.sin(tSec * 5.2);
         ctx.fillStyle = `rgba(147, 51, 234, ${alpha.toFixed(3)})`;
-        ctx.fillRect(0, 68, DUNGEON_ROOM_WIDTH * 0.52, DUNGEON_ROOM_HEIGHT - 68);
+        ctx.fillRect(0, 56, DUNGEON_ROOM_WIDTH * 0.52, DUNGEON_ROOM_HEIGHT - 56);
       }
       if (mods?.safeRefuge) {
         const glow = 0.16 + 0.06 * Math.sin(tSec * 6);
@@ -607,7 +652,7 @@ export function DungeonWatchModal({
           const pose: 'idle' | 'attack' | 'hit' = hitT > 0 ? 'hit' : atkT > 0 ? 'attack' : 'idle';
           const visual = getDungeonMonsterVisualSprite(mon.species, pose);
           const bob = Math.abs(Math.sin(tSec * 3.6 + monSlot.walkPhase)) * 2.4;
-          const baseDrawH = Math.min(64, Math.max(30, visual.targetHeight * 0.62));
+          const baseDrawH = Math.min(mon.isBoss ? 76 : 62, Math.max(36, visual.targetHeight * 0.7));
           const drawH = baseDrawH * visual.heightScale;
           const lungeX = atkT > 0 ? -Math.sin(Math.min(1, atkT / 0.28) * Math.PI) * 9 : 0;
           const spawnScale =
@@ -704,14 +749,14 @@ export function DungeonWatchModal({
                 ? 'ELITE'
                 : '';
           if (tag) {
-            ctx.font = 'bold 7.5px "Plus Jakarta Sans", sans-serif';
+            ctx.font = 'bold 9px "Plus Jakarta Sans", sans-serif';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'bottom';
             ctx.fillStyle = mon.enraged ? '#FCA5A5' : '#FDE68A';
             ctx.fillText(tag, 0, barY - 2);
           }
 
-          ctx.font = '600 8px "Plus Jakarta Sans", sans-serif';
+          ctx.font = '600 9.5px "Plus Jakarta Sans", sans-serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
           ctx.fillStyle = '#E5DAC2';
@@ -842,7 +887,8 @@ export function DungeonWatchModal({
   }
 
   const themeSpec = DUNGEON_THEME_CATALOG[run.theme];
-  const deepest = world.deepestFloorByTheme?.[run.theme] ?? 0;
+  const deepest = getDungeonHighestVisitedFloor(world, run.theme);
+  const milestoneDeepest = world.deepestFloorByTheme?.[run.theme] ?? 0;
   const shortcutFloor = getDungeonShortcutStartFloor(world, run.theme);
   const blockMaterialsCount = Object.values(run.blockLoot.materials ?? {}).reduce(
     (sum, qty) => sum + (qty ?? 0),
@@ -899,7 +945,7 @@ export function DungeonWatchModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-2 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={`Expedição em ${themeSpec.name}`}
@@ -907,11 +953,11 @@ export function DungeonWatchModal({
       data-testid="dungeon-watch-modal"
     >
       <div
-        className="dungeon-watch-card w-full max-w-[404px] max-h-[94dvh] flex flex-col overflow-y-auto rounded-xl border border-[#C9B390] bg-[#FAF5E8] text-[#2D241E] shadow-2xl"
+        className="dungeon-watch-card w-full max-w-none md:max-w-[min(96vw,920px)] max-h-[96dvh] md:max-h-[92dvh] flex flex-col overflow-hidden rounded-t-2xl sm:rounded-xl border border-[#C9B390] bg-[#FAF5E8] text-[#2D241E] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 1. Cabeçalho enxuto */}
-        <div className="flex items-center justify-between gap-2 border-b border-[#E4D7BE] px-3 py-2 shrink-0">
+        <div className="flex items-center justify-between gap-2 border-b border-[#E4D7BE] px-3 py-1.5 sm:py-2 shrink-0">
           <div className="min-w-0">
             <div className="flex items-baseline gap-1.5 min-w-0">
               <h2 className="font-display truncate text-[15px] font-bold leading-tight text-[#2D241E]">
@@ -938,206 +984,282 @@ export function DungeonWatchModal({
           </button>
         </div>
 
-        {/* Corpo adaptativo: pilha no retrato / 2 colunas no paisagem de celular (<= 500px altura) */}
+        {/* Corpo adaptativo: mobile retrato (canvas fixo + 3 abas) / desktop md+ e paisagem baixa (2 colunas) */}
         <div className="dungeon-watch-body flex flex-col min-h-0">
-          {/* 2. Canvas 2.5D em destaque (360×220 lógico + minimapa no topo) */}
-          <div className="bg-[#181310] px-2 pt-2 pb-1.5 shrink-0 flex items-center justify-center">
+          {/* 2. Canvas 2.5D protagonista (360×220 lógico, buffer físico hi-DPI via ResizeObserver) */}
+          <div className="dungeon-watch-arena bg-[#181310] px-0 py-0 sm:p-2 shrink-0 flex items-center justify-center">
             <canvas
               ref={canvasRef}
               width={DUNGEON_ROOM_WIDTH}
               height={DUNGEON_ROOM_HEIGHT}
-              className="mx-auto block w-full max-w-[384px] aspect-[360/220] rounded-lg border border-[#4A3B2F]"
+              className="dungeon-watch-canvas mx-auto block w-full aspect-[360/220] sm:rounded-lg sm:border sm:border-[#4A3B2F]"
               data-testid="dungeon-watch-canvas"
             />
           </div>
 
           <div className="dungeon-watch-side flex flex-col min-h-0">
-          {/* 3. Log de Batalha ao vivo (4–5 linhas visíveis, rolável até 20 entradas) */}
-          <div className="border-b border-[#E4D7BE] bg-[#F6EFE0] px-3 py-2 flex flex-col min-h-0">
-            <div className="flex items-center justify-between text-[10.5px] mb-1 shrink-0">
-              <span className="font-semibold text-[#3C2F26] flex items-center gap-1">
-                <Swords className="h-3 w-3 text-[#8E5A2B]" aria-hidden="true" />
-                <span>Registro de Combate</span>
-              </span>
-              <span className="tabular-nums text-[10px] text-[#6B5A49]">
-                {aliveCount} herói{aliveCount !== 1 ? 's' : ''}
-                {downedCount > 0 ? ` (${downedCount} KO)` : ''}
-              </span>
-            </div>
+            {/* Abas compactas exclusivas de mobile retrato */}
             <div
-              ref={logContainerRef}
-              data-testid="dungeon-battle-log"
-              className="dungeon-watch-log h-[116px] overflow-y-auto space-y-1 pr-0.5 text-[10.5px] leading-snug"
+              role="tablist"
+              aria-label="Painéis da expedição"
+              className="dungeon-watch-tabs grid grid-cols-3 border-b border-[#E4D7BE] bg-[#F2E9D5] shrink-0"
             >
-            {feedLogs.length === 0 ? (
-              <p className="py-3 text-center text-[10.5px] text-[#8A7763]">
-                Acompanhando a expedição em tempo real…
-              </p>
-            ) : (
-              feedLogs.map((entry) => {
-                const rowStyle = getLogRowStyle(entry.category);
-                return (
-                  <div
-                    key={entry.seq}
-                    className={`flex items-start gap-1.5 rounded px-1.5 py-0.5 ${rowStyle.bgClass}`}
-                  >
-                    <span className={`mt-0.5 ${rowStyle.iconClass}`}>
-                      {renderLogCategoryIcon(entry.category)}
-                    </span>
-                    <span className={`min-w-0 break-words ${rowStyle.textClass}`}>
-                      {entry.text}
-                    </span>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileTab === 'registro'}
+                data-testid="dungeon-tab-registro"
+                onClick={() => setMobileTab('registro')}
+                className={`min-h-[42px] px-2 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  mobileTab === 'registro'
+                    ? 'border-b-2 border-[#8E5A2B] bg-[#FAF5E8] text-[#2D241E]'
+                    : 'text-[#6B5A49] hover:text-[#2D241E]'
+                }`}
+              >
+                Registro{downedCount > 0 ? ` (${downedCount} KO)` : ''}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileTab === 'poderes'}
+                data-testid="dungeon-tab-poderes"
+                onClick={() => setMobileTab('poderes')}
+                className={`min-h-[42px] px-2 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  mobileTab === 'poderes'
+                    ? 'border-b-2 border-[#C28A1C] bg-[#FAF5E8] text-[#2D241E]'
+                    : 'text-[#6B5A49] hover:text-[#2D241E]'
+                }`}
+              >
+                Poderes{activeModifierLabels.length > 0 ? ` (${activeModifierLabels.length})` : ''}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileTab === 'saque'}
+                data-testid="dungeon-tab-saque"
+                onClick={() => setMobileTab('saque')}
+                className={`min-h-[42px] px-2 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  mobileTab === 'saque'
+                    ? 'border-b-2 border-[#3A6B4C] bg-[#FAF5E8] text-[#2D241E]'
+                    : 'text-[#6B5A49] hover:text-[#2D241E]'
+                }`}
+              >
+                Saque
+              </button>
+            </div>
 
-        {/* 4. Intervenção Divina em gaveta recolhível compacta (1 toque expande os 6 poderes) */}
-        <div className="border-b border-[#E4D7BE] bg-[#FAF5E8] shrink-0">
-          <button
-            type="button"
-            onClick={() => setDivineOpen((prev) => !prev)}
-            data-testid="dungeon-divine-drawer-toggle"
-            aria-expanded={divineOpen}
-            className="flex w-full min-h-[42px] items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[#F1E8D6] cursor-pointer"
-          >
-            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[#3C2F26]">
-              <Sparkles className="h-3.5 w-3.5 text-[#C28A1C]" aria-hidden="true" />
-              <span>Intervenção Divina</span>
-              {activeModifierLabels.length > 0 && (
-                <span className="text-[10px] font-semibold text-[#9A5B13]">
-                  ({activeModifierLabels.length} ativa{activeModifierLabels.length > 1 ? 's' : ''})
+            {/* 3. Log de Batalha ao vivo */}
+            <div
+              className={`dungeon-watch-panel ${
+                mobileTab === 'registro' ? 'flex flex-1 min-h-[200px] max-h-[42dvh]' : 'hidden'
+              } border-b border-[#E4D7BE] bg-[#F6EFE0] px-3 py-2 flex-col min-h-0 md:flex-none md:max-h-none`}
+            >
+              <div className="flex items-center justify-between text-[10.5px] mb-1 shrink-0">
+                <span className="font-semibold text-[#3C2F26] flex items-center gap-1">
+                  <Swords className="h-3 w-3 text-[#8E5A2B]" aria-hidden="true" />
+                  <span>Registro de Combate</span>
                 </span>
-              )}
-            </span>
-            <span className="flex items-center gap-1.5 text-[10.5px] font-semibold text-[#7A5415] tabular-nums">
-              <span>{isFreeMode ? 'Livre · 0 Fé' : `Fé: ${currentFaith}`}</span>
-              {divineOpen ? (
-                <ChevronUp className="h-4 w-4 text-[#7A6856]" aria-hidden="true" />
-              ) : (
-                <ChevronDown className="h-4 w-4 text-[#7A6856]" aria-hidden="true" />
-              )}
-            </span>
-          </button>
-
-          {divineOpen && (
-            <div className="space-y-2 border-t border-[#EAE0CA] px-3 py-2">
-              {feedback && (
-                <div
-                  className={`rounded-md border px-2 py-1 text-[10.5px] font-medium ${
-                    feedback.ok
-                      ? 'border-[#B6D7BA] bg-[#E8F4E9] text-[#22582C]'
-                      : 'border-[#E6B8B3] bg-[#FBEAE8] text-[#8E261C]'
-                  }`}
-                  data-testid="dungeon-power-feedback"
-                >
-                  {feedback.text}
-                </div>
-              )}
-
-              <div className="space-y-1">
-                <div className="text-[10px] font-semibold text-[#3B6B46]">Ajudar Expedição</div>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {HELP_POWER_IDS.map((pid) => {
-                    const spec = DUNGEON_DIVINE_POWER_CATALOG[pid];
-                    const cdMs = getDungeonPowerCooldownRemainingMs(run, pid, nowMs);
-                    const cost = isFreeMode ? 0 : spec.faithCost;
-                    const cantAfford = !isFreeMode && currentFaith < cost;
-                    const disabled = cdMs > 0 || cantAfford;
+                <span className="tabular-nums text-[10px] text-[#6B5A49]">
+                  {aliveCount} herói{aliveCount !== 1 ? 's' : ''}
+                  {downedCount > 0 ? ` (${downedCount} KO)` : ''}
+                </span>
+              </div>
+              <div
+                ref={logContainerRef}
+                data-testid="dungeon-battle-log"
+                className="dungeon-watch-log overflow-y-auto space-y-1 pr-0.5 text-[10.5px] leading-snug warm-scroll"
+              >
+                {feedLogs.length === 0 ? (
+                  <p className="py-3 text-center text-[10.5px] text-[#8A7763]">
+                    Acompanhando a expedição em tempo real…
+                  </p>
+                ) : (
+                  feedLogs.map((entry) => {
+                    const rowStyle = getLogRowStyle(entry.category);
                     return (
-                      <button
-                        key={pid}
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => handleCastPower(pid)}
-                        title={spec.shortDesc}
-                        data-testid={`dungeon-power-${pid}`}
-                        className="flex min-h-[42px] flex-col items-center justify-center rounded-lg border border-[#B8D4BE] bg-[#EEF6F0] px-1.5 py-1 text-center text-[#1F4E2B] transition-colors hover:bg-[#DFEFE3] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                      <div
+                        key={entry.seq}
+                        className={`flex items-start gap-1.5 rounded px-1.5 py-0.5 ${rowStyle.bgClass}`}
                       >
-                        <span className="flex items-center gap-1 text-[10.5px] font-bold leading-tight">
-                          {renderPowerIcon(pid)}
-                          <span className="truncate">{spec.shortLabel}</span>
+                        <span className={`mt-0.5 ${rowStyle.iconClass}`}>
+                          {renderLogCategoryIcon(entry.category)}
                         </span>
-                        <span className="mt-0.5 text-[9.5px] text-[#4E6D55] tabular-nums whitespace-nowrap">
-                          {cdMs > 0 ? `${Math.ceil(cdMs / 1000)}s` : `${cost} Fé`}
+                        <span className={`min-w-0 break-words ${rowStyle.textClass}`}>
+                          {entry.text}
                         </span>
-                      </button>
+                      </div>
                     );
-                  })}
+                  })
+                )}
+              </div>
+            </div>
+
+            {/* 4. Intervenção Divina (aba aberta no mobile retrato / gaveta recolhível no desktop & paisagem) */}
+            <div
+              className={`dungeon-watch-panel ${
+                mobileTab === 'poderes' ? 'flex flex-1 min-h-[200px] max-h-[42dvh] overflow-y-auto' : 'hidden'
+              } flex-col border-b border-[#E4D7BE] bg-[#FAF5E8] shrink-0 md:flex-none md:max-h-none md:overflow-visible`}
+            >
+              <button
+                type="button"
+                onClick={() => setDivineOpen((prev) => !prev)}
+                data-testid="dungeon-divine-drawer-toggle"
+                aria-expanded={divineOpen}
+                className="dungeon-watch-drawer-toggle flex w-full min-h-[44px] items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[#F1E8D6] cursor-pointer"
+              >
+                <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[#3C2F26]">
+                  <Sparkles className="h-3.5 w-3.5 text-[#C28A1C]" aria-hidden="true" />
+                  <span>Intervenção Divina</span>
+                  {activeModifierLabels.length > 0 && (
+                    <span className="text-[10px] font-semibold text-[#9A5B13]">
+                      ({activeModifierLabels.length} ativa{activeModifierLabels.length > 1 ? 's' : ''})
+                    </span>
+                  )}
+                </span>
+                <span className="flex items-center gap-1.5 text-[10.5px] font-semibold text-[#7A5415] tabular-nums">
+                  <span>{isFreeMode ? 'Livre · 0 Fé' : `Fé: ${currentFaith}`}</span>
+                  {divineOpen ? (
+                    <ChevronUp className="h-4 w-4 text-[#7A6856]" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 text-[#7A6856]" aria-hidden="true" />
+                  )}
+                </span>
+              </button>
+
+              <div
+                className={`${
+                  mobileTab === 'poderes' ? 'block' : divineOpen ? 'block' : 'hidden'
+                } space-y-2 border-t border-[#EAE0CA] px-3 py-2`}
+              >
+                <div className="dungeon-watch-mobile-only-header flex items-center justify-between text-[10.5px] text-[#7A5415] md:hidden">
+                  <span className="font-semibold flex items-center gap-1 text-[#3C2F26]">
+                    <Sparkles className="h-3.5 w-3.5 text-[#C28A1C]" aria-hidden="true" />
+                    Intervenção Divina
+                  </span>
+                  <span className="font-semibold tabular-nums">
+                    {isFreeMode ? 'Livre · 0 Fé' : `Fé: ${currentFaith}`}
+                  </span>
+                </div>
+
+                {feedback && (
+                  <div
+                    className={`rounded-md border px-2 py-1 text-[10.5px] font-medium ${
+                      feedback.ok
+                        ? 'border-[#B6D7BA] bg-[#E8F4E9] text-[#22582C]'
+                        : 'border-[#E6B8B3] bg-[#FBEAE8] text-[#8E261C]'
+                    }`}
+                    data-testid="dungeon-power-feedback"
+                  >
+                    {feedback.text}
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-[#3B6B46]">Ajudar Expedição</div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {HELP_POWER_IDS.map((pid) => {
+                      const spec = DUNGEON_DIVINE_POWER_CATALOG[pid];
+                      const cdMs = getDungeonPowerCooldownRemainingMs(run, pid, nowMs);
+                      const cost = isFreeMode ? 0 : spec.faithCost;
+                      const cantAfford = !isFreeMode && currentFaith < cost;
+                      const disabled = cdMs > 0 || cantAfford;
+                      return (
+                        <button
+                          key={pid}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => handleCastPower(pid)}
+                          title={spec.shortDesc}
+                          data-testid={`dungeon-power-${pid}`}
+                          className="flex min-h-[44px] flex-col items-center justify-center rounded-lg border border-[#B8D4BE] bg-[#EEF6F0] px-1.5 py-1 text-center text-[#1F4E2B] transition-colors hover:bg-[#DFEFE3] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <span className="flex items-center gap-1 text-[10.5px] font-bold leading-tight">
+                            {renderPowerIcon(pid)}
+                            <span className="truncate">{spec.shortLabel}</span>
+                          </span>
+                          <span className="mt-0.5 text-[9.5px] text-[#4E6D55] tabular-nums whitespace-nowrap">
+                            {cdMs > 0 ? `${Math.ceil(cdMs / 1000)}s` : `${cost} Fé`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-[#963224]">Modo Caos</div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {CHAOS_POWER_IDS.map((pid) => {
+                      const spec = DUNGEON_DIVINE_POWER_CATALOG[pid];
+                      const cdMs = getDungeonPowerCooldownRemainingMs(run, pid, nowMs);
+                      const cost = isFreeMode ? 0 : spec.faithCost;
+                      const cantAfford = !isFreeMode && currentFaith < cost;
+                      const noMonsters =
+                        pid === 'guardian_fury' &&
+                        (run.roomMonsters ?? []).filter((m) => m.hp > 0).length === 0;
+                      const disabled = cdMs > 0 || cantAfford || noMonsters;
+                      return (
+                        <button
+                          key={pid}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => handleCastPower(pid)}
+                          title={spec.shortDesc}
+                          data-testid={`dungeon-power-${pid}`}
+                          className="flex min-h-[44px] flex-col items-center justify-center rounded-lg border border-[#DFB9B3] bg-[#FBF0EE] px-1.5 py-1 text-center text-[#7E2318] transition-colors hover:bg-[#F5E0DC] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <span className="flex items-center gap-1 text-[10.5px] font-bold leading-tight">
+                            {renderPowerIcon(pid)}
+                            <span className="truncate">{spec.shortLabel}</span>
+                          </span>
+                          <span className="mt-0.5 text-[9.5px] text-[#8E4C43] tabular-nums whitespace-nowrap">
+                            {cdMs > 0 ? `${Math.ceil(cdMs / 1000)}s` : `${cost} Fé`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
+            </div>
 
-              <div className="space-y-1">
-                <div className="text-[10px] font-semibold text-[#963224]">Modo Caos</div>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {CHAOS_POWER_IDS.map((pid) => {
-                    const spec = DUNGEON_DIVINE_POWER_CATALOG[pid];
-                    const cdMs = getDungeonPowerCooldownRemainingMs(run, pid, nowMs);
-                    const cost = isFreeMode ? 0 : spec.faithCost;
-                    const cantAfford = !isFreeMode && currentFaith < cost;
-                    const noMonsters =
-                      pid === 'guardian_fury' &&
-                      (run.roomMonsters ?? []).filter((m) => m.hp > 0).length === 0;
-                    const disabled = cdMs > 0 || cantAfford || noMonsters;
-                    return (
-                      <button
-                        key={pid}
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => handleCastPower(pid)}
-                        title={spec.shortDesc}
-                        data-testid={`dungeon-power-${pid}`}
-                        className="flex min-h-[42px] flex-col items-center justify-center rounded-lg border border-[#DFB9B3] bg-[#FBF0EE] px-1.5 py-1 text-center text-[#7E2318] transition-colors hover:bg-[#F5E0DC] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                      >
-                        <span className="flex items-center gap-1 text-[10.5px] font-bold leading-tight">
-                          {renderPowerIcon(pid)}
-                          <span className="truncate">{spec.shortLabel}</span>
-                        </span>
-                        <span className="mt-0.5 text-[9.5px] text-[#8E4C43] tabular-nums whitespace-nowrap">
-                          {cdMs > 0 ? `${Math.ceil(cdMs / 1000)}s` : `${cost} Fé`}
-                        </span>
-                      </button>
-                    );
-                  })}
+            {/* 5. Rodapé enxuto: blockLoot (em risco), securedLoot (garantido) e Recorde/Atalho */}
+            <div
+              className={`dungeon-watch-panel ${
+                mobileTab === 'saque' ? 'flex flex-col min-h-[120px] max-h-[42dvh] overflow-y-auto' : 'hidden'
+              } px-3 py-2.5 text-[10.5px] tabular-nums shrink-0 md:flex-none md:max-h-none md:overflow-visible`}
+              data-testid="dungeon-watch-footer"
+            >
+              <div className="grid grid-cols-3 gap-2 w-full">
+                <div>
+                  <div className="text-[9.5px] font-medium text-[#8E4C24]">Em risco</div>
+                  <div className="font-bold text-[#2D241E]">
+                    {run.blockLoot.coins}m · {blockMaterialsCount} mat
+                  </div>
+                  {run.blockLoot.rarityBoost > 0 && (
+                    <div className="text-[9.5px] font-semibold text-[#B45309]">
+                      +{run.blockLoot.rarityBoost} raridade
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <div className="text-[9.5px] font-medium text-[#2F683D]">Garantido</div>
+                  <div className="font-bold text-[#2D241E]">
+                    {run.securedLoot.coins}m · {run.securedLoot.items.length} rel
+                  </div>
+                  {securedMaterialsCount > 0 && (
+                    <div className="text-[9.5px] text-[#6B5A49]">{securedMaterialsCount} mat</div>
+                  )}
+                </div>
+                <div className="text-right">
+                  <div className="text-[9.5px] font-medium text-[#6B5A49]">Recorde / Atalho</div>
+                  <div className="font-bold text-[#2D241E]">Andar {deepest || run.floor}</div>
+                  <div className="text-[9.5px] text-[#7A6856]">
+                    {milestoneDeepest >= 5 ? `Atalho: A.${shortcutFloor}` : 'Sem atalho'}
+                  </div>
                 </div>
               </div>
             </div>
-          )}
-        </div>
-
-        {/* 5. Rodapé enxuto: blockLoot (em risco), securedLoot (garantido) e Recorde/Atalho */}
-        <div
-          className="grid grid-cols-3 gap-2 px-3 py-2 text-[10.5px] tabular-nums shrink-0"
-          data-testid="dungeon-watch-footer"
-        >
-          <div>
-            <div className="text-[9.5px] font-medium text-[#8E4C24]">Em risco</div>
-            <div className="font-bold text-[#2D241E]">
-              {run.blockLoot.coins}m · {blockMaterialsCount} mat
-            </div>
-            {run.blockLoot.rarityBoost > 0 && (
-              <div className="text-[9.5px] font-semibold text-[#B45309]">
-                +{run.blockLoot.rarityBoost} raridade
-              </div>
-            )}
-          </div>
-          <div>
-            <div className="text-[9.5px] font-medium text-[#2F683D]">Garantido</div>
-            <div className="font-bold text-[#2D241E]">
-              {run.securedLoot.coins}m · {run.securedLoot.items.length} rel
-            </div>
-            {securedMaterialsCount > 0 && (
-              <div className="text-[9.5px] text-[#6B5A49]">{securedMaterialsCount} mat</div>
-            )}
-          </div>
-          <div className="text-right">
-            <div className="text-[9.5px] font-medium text-[#6B5A49]">Recorde / Atalho</div>
-            <div className="font-bold text-[#2D241E]">Andar {deepest || run.floor}</div>
-            <div className="text-[9.5px] text-[#7A6856]">Atalho: A.{shortcutFloor}</div>
-          </div>
-          </div>
           </div>
         </div>
       </div>

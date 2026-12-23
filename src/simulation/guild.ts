@@ -5,6 +5,7 @@ import type {
   FarmPlot,
   GuildClass,
   GuildParty,
+  GuildPartyRank,
   GuildQuest,
   GuildQuestKind,
   GuildRank,
@@ -29,12 +30,15 @@ import {
   enforceAgentEquipmentProficiency,
   getHunterWeapon,
   grantCharacterXp,
+  isAgentBusyInExclusiveMission,
+  isWorldCooldownTickManaged,
   pushCombatTextCue,
   recoverFromUnconscious,
   scoreCraftedItemForAgent,
   scoreEquippedSlotForAgent,
   syncAgentHpFromHealthPct,
   tryCastClericHealingPrayer,
+  tryConsumeHealingPotion,
 } from './combat';
 import {
   applyCraftedItemToAgent,
@@ -44,7 +48,7 @@ import {
 } from './monsters';
 import { resolveAgentVsAgentAttack, stepRangedKiting } from './goblins';
 import { ensureAgentEquipment } from './economy';
-import { ensureAgentBag } from './inventory';
+import { ensureAgentBag, MAX_AGENT_POTIONS } from './inventory';
 import { syncAgentEquipmentSlots } from './equipmentSets';
 import {
   isPointInWater,
@@ -62,6 +66,8 @@ import { startDungeonRun } from './dungeons';
 import { areVillagesAllied, areVillagesAtWar } from './diplomacy';
 import { getAgentRace } from './races';
 import { notifyGuildPartyDeparture, notifyGuildPartyReturn } from './dailyLife';
+import { BOTICA_POTION_PRICE, getCompletedHerbalistHut } from './medicine';
+import { CARAVAN_POTION_BASE_PRICE } from './caravan';
 
 export const GUILD_LV1_WOOD_COST = STRUCTURE_ECONOMY_COSTS.adventurer_guild_lv1.wood;
 export const GUILD_LV1_MIN_POPULATION = STRUCTURE_ECONOMY_COSTS.adventurer_guild_lv1.minPopulation;
@@ -197,6 +203,145 @@ export function computeGuildRankForAgent(agent: Agent): GuildRank {
   return 'Bronze';
 }
 
+/**
+ * Rank derivado puro do grupo (`GuildParty`) com base em `fame` e `questsCompleted`.
+ * Nunca é gravado no save para evitar dessincronia em saves antigos.
+ */
+export function getGuildPartyRank(
+  gp: Pick<GuildParty, 'fame' | 'questsCompleted'>
+): GuildPartyRank {
+  const fame = Math.max(0, gp.fame ?? 0);
+  const completed = Math.max(0, gp.questsCompleted ?? 0);
+  if (fame >= 24 || (fame >= 16 && completed >= 8)) return 'Lendário';
+  if (fame >= 12 || (fame >= 8 && completed >= 4)) return 'Ouro';
+  if (fame >= 4 || completed >= 2) return 'Prata';
+  return 'Bronze';
+}
+
+const GUILD_GATHER_TIMEOUT_SEC = 25;
+const GUILD_GATHER_RESCUE_TIMEOUT_SEC = 12;
+const GUILD_MARCH_LAG_TIMEOUT_SEC = 12;
+const GUILD_PORTAL_WAIT_TIMEOUT_SEC = 10;
+
+interface PartyGatherRuntime {
+  elapsedSec: number;
+  preparedIds: Set<string>;
+}
+
+const partyGatherStateByWorld = new WeakMap<WorldState, Map<string, PartyGatherRuntime>>();
+const partyMarchLagByWorld = new WeakMap<WorldState, Map<string, Map<string, number>>>();
+const partyPortalWaitByWorld = new WeakMap<WorldState, Map<string, number>>();
+
+function getOrCreateGatherState(world: WorldState, partyId: string): PartyGatherRuntime {
+  let map = partyGatherStateByWorld.get(world);
+  if (!map) {
+    map = new Map();
+    partyGatherStateByWorld.set(world, map);
+  }
+  let state = map.get(partyId);
+  if (!state) {
+    state = { elapsedSec: 0, preparedIds: new Set() };
+    map.set(partyId, state);
+  }
+  return state;
+}
+
+function getOrCreateMarchLagMap(world: WorldState, partyId: string): Map<string, number> {
+  let map = partyMarchLagByWorld.get(world);
+  if (!map) {
+    map = new Map();
+    partyMarchLagByWorld.set(world, map);
+  }
+  let inner = map.get(partyId);
+  if (!inner) {
+    inner = new Map();
+    map.set(partyId, inner);
+  }
+  return inner;
+}
+
+function clearPartyRuntimeState(world: WorldState, partyId: string): void {
+  partyGatherStateByWorld.get(world)?.delete(partyId);
+  partyMarchLagByWorld.get(world)?.delete(partyId);
+  partyPortalWaitByWorld.get(world)?.delete(partyId);
+}
+
+/**
+ * Preparo único executado quando o membro chega fisicamente à Guilda durante `'forming'`:
+ * - equipa item do cofre da Guilda;
+ * - reabastece rações até 2;
+ * - compra até `MAX_AGENT_POTIONS = 2` poções (Botica primeiro, depois Caravana estacionada);
+ * - pequena refeição/descanso se chegou cansado ou com fome.
+ */
+export function prepareMemberAtGuild(
+  world: WorldState,
+  member: Agent,
+  guild: Structure | undefined,
+  village: Village | undefined
+): { potionsBought: number } {
+  if (guild) {
+    equipAgentFromGuildVault(
+      member,
+      guild,
+      getWorldRules(world).strictClassProficiency
+    );
+  }
+  const bag = ensureAgentBag(member);
+  if (village && village.food >= 16) {
+    const neededRations = Math.max(0, 2 - bag.travelRations);
+    const pack = Math.min(neededRations, Math.max(0, Math.floor(village.food - 12)));
+    if (pack > 0) {
+      bag.travelRations += pack;
+      village.food = Math.max(0, village.food - pack);
+    }
+  }
+  // Pequeno ajuste de prontidão ao descansar na Guilda
+  if (member.needs.hunger >= 55 && village && village.food >= 2) {
+    village.food = Math.max(0, village.food - 1);
+    member.needs.hunger = Math.max(0, member.needs.hunger - 32);
+  }
+  if (member.needs.energy < 55) {
+    member.needs.energy = Math.min(100, member.needs.energy + 18);
+  }
+
+  let potionsBought = 0;
+  // 1. Compra na Botica (`potionStock`) primeiro (mais barata: 8 moedas)
+  const hut = village ? getCompletedHerbalistHut(world, village.id) : undefined;
+  while (
+    hut &&
+    (hut.potionStock ?? 0) > 0 &&
+    (bag.potions ?? 0) < MAX_AGENT_POTIONS &&
+    (member.coins ?? 0) >= BOTICA_POTION_PRICE
+  ) {
+    member.coins = (member.coins ?? 0) - BOTICA_POTION_PRICE;
+    hut.potionStock = Math.max(0, (hut.potionStock ?? 0) - 1);
+    bag.potions = Math.min(MAX_AGENT_POTIONS, (bag.potions ?? 0) + 1);
+    potionsBought += 1;
+  }
+
+  // 2. Complemento na Caravana estacionada (`potionOffer`, preço 12 moedas)
+  const caravan = world.merchantCaravan;
+  const caravanReady =
+    caravan &&
+    caravan.phase === 'parked' &&
+    caravan.travelerAlive !== false &&
+    (!village || !caravan.targetVillageId || caravan.targetVillageId === village.id);
+  while (
+    caravanReady &&
+    (caravan.potionOffer ?? 0) > 0 &&
+    (bag.potions ?? 0) < MAX_AGENT_POTIONS &&
+    (member.coins ?? 0) >= CARAVAN_POTION_BASE_PRICE
+  ) {
+    member.coins = (member.coins ?? 0) - CARAVAN_POTION_BASE_PRICE;
+    caravan.coins = (caravan.coins ?? 0) + CARAVAN_POTION_BASE_PRICE;
+    caravan.potionOffer = Math.max(0, (caravan.potionOffer ?? 0) - 1);
+    bag.potions = Math.min(MAX_AGENT_POTIONS, (bag.potions ?? 0) + 1);
+    potionsBought += 1;
+  }
+
+  return { potionsBought };
+}
+
 function isEligibleForGuildCore(
   agent: Agent | undefined,
   villageId: string,
@@ -219,6 +364,63 @@ function isEligibleForGuildCore(
     return true;
   }
   return false;
+}
+
+/**
+ * Helper único (v0.37.2): desvincula um agente de qualquer `AdventurerParty` de superfície,
+ * limpa `agent.partyId = null` e opcionalmente aciona `handleGuildPartyMemberLoss`.
+ */
+export function detachAgentFromParty(
+  world: WorldState,
+  agent: Agent,
+  options?: {
+    notifyLossReason?: string;
+    emitEvent?: GuildEventEmitter;
+  }
+): void {
+  const prevPartyId = agent.partyId;
+  if (prevPartyId && Array.isArray(world.adventurerParties)) {
+    const party = world.adventurerParties.find((p) => p.id === prevPartyId);
+    if (party) {
+      party.memberIds = party.memberIds.filter((id) => id !== agent.id);
+      if (party.leaderId === agent.id && party.memberIds.length > 0) {
+        party.leaderId = party.memberIds[0];
+      }
+    }
+  }
+  agent.partyId = null;
+  if (options?.notifyLossReason) {
+    handleGuildPartyMemberLoss(world, agent.id, options.notifyLossReason, options.emitEvent);
+  }
+}
+
+/**
+ * Helper único (v0.37.2): varre e limpa `partyId` órfãos em agentes que não pertencem a
+ * nenhuma `AdventurerParty` ativa na superfície nem a uma `ActiveDungeonRun` em curso.
+ */
+export function clearOrphanPartyIds(world: WorldState): number {
+  const validMembersByParty = new Map<string, Set<string>>();
+  for (const p of world.adventurerParties ?? []) {
+    validMembersByParty.set(p.id, new Set(p.memberIds));
+  }
+  const activeDungeonMemberIds = new Set<string>();
+  for (const run of world.dungeonRuns ?? []) {
+    for (const id of run.memberIds) {
+      activeDungeonMemberIds.add(id);
+    }
+  }
+
+  let cleared = 0;
+  for (const ag of world.agents) {
+    if (!ag.partyId) continue;
+    const inActiveDungeon = Boolean(ag.inDungeonId) && activeDungeonMemberIds.has(ag.id);
+    const inSurfaceParty = Boolean(validMembersByParty.get(ag.partyId)?.has(ag.id));
+    if (!inActiveDungeon && !inSurfaceParty) {
+      ag.partyId = null;
+      cleared++;
+    }
+  }
+  return cleared;
 }
 
 /**
@@ -915,8 +1117,8 @@ export function formAdventurerParty(
     world.guildParties = [];
   }
 
-  // Teto global leve de grupos ativos simultâneos para performance mobile 60 FPS
-  const globalPartyCap = Math.min(6, Math.max(2, world.villages.length * 2));
+  // Teto global leve proporcional às vilas permitindo até 6 grupos em Guilda Lv.2
+  const globalPartyCap = Math.min(18, Math.max(2, world.villages.length * 6));
   if (world.adventurerParties.length >= globalPartyCap) return null;
 
   syncVillageGuildMembership(world);
@@ -925,7 +1127,7 @@ export function formAdventurerParty(
   for (const guild of completedGuilds) {
     const village = getAgentVillage(world, { villageId: guild.villageId, x: guild.x, y: guild.y });
     const villageId = village?.id ?? guild.villageId;
-    const maxPartiesForVillage = guild.level >= 2 ? 2 : 1;
+    const maxPartiesForVillage = guild.level >= 2 ? 6 : 2;
     const villageActiveParties = world.adventurerParties.filter(
       (p) => (p.villageId ?? world.villages[0]?.id) === villageId
     ).length;
@@ -1025,9 +1227,7 @@ function formAdventurerPartyForGuild(
         (Boolean(a.villageId) && areVillagesAllied(world, villageId, a.villageId))
       ) ||
       a.lifeStage === 'child' ||
-      a.unconscious ||
-      a.captiveInStructureId ||
-      a.inDungeonId ||
+      isAgentBusyInExclusiveMission(a) ||
       a.action === 'captive' ||
       (a.action === 'building' && a.profession === 'Construtor') ||
       busyIds.has(a.id)
@@ -1102,7 +1302,7 @@ function formAdventurerPartyForGuild(
 
   const sorted = [...candidates].sort((a, b) => baseScore(b) - baseScore(a));
   const candidateById = new Map(sorted.map((c) => [c.id, c]));
-  const maxPersistentGroups = guild.level >= 2 ? 3 : 2;
+  const maxPersistentGroups = guild.level >= 2 ? 6 : 2;
   const villagePersistentGroups = persistentParties.filter((gp) => gp.villageId === villageId);
 
   let guildParty = villagePersistentGroups.find(
@@ -1204,9 +1404,11 @@ function formAdventurerPartyForGuild(
       viceLeaderId: adultVice?.id ?? null,
       contractorIds: members.filter((m) => !coreIdSet.has(m.id)).map((m) => m.id),
       activeQuestId: openQuest.id,
-      status: 'marching',
+      status: 'gathering',
       inDungeonId: null,
       deepestFloorByTheme: {},
+      questsCompleted: 0,
+      questsFailed: 0,
       defeatMarks: 0,
     };
     persistentParties.push(guildParty);
@@ -1226,7 +1428,7 @@ function formAdventurerPartyForGuild(
   if (guildParty) {
     guildParty.contractorIds = members.filter((m) => !coreIds.has(m.id)).map((m) => m.id);
     guildParty.activeQuestId = openQuest.id;
-    guildParty.status = 'marching';
+    guildParty.status = 'gathering';
     guildParty.inDungeonId = null;
   }
 
@@ -1238,7 +1440,7 @@ function formAdventurerPartyForGuild(
     leaderId: members[0].id,
     memberIds: members.map((m) => m.id),
     questId: openQuest.id,
-    state: 'executing',
+    state: 'forming',
     targetX: openQuest.targetX,
     targetY: openQuest.targetY,
     targetId: openQuest.targetId ?? null,
@@ -1247,6 +1449,9 @@ function formAdventurerPartyForGuild(
     carryingUnconsciousId: null,
   };
 
+  clearPartyRuntimeState(world, partyId);
+  getOrCreateGatherState(world, partyId);
+
   for (const member of members) {
     const isCoreMember = coreIds.has(member.id);
     // Apenas o núcleo fixo (leaderId / viceLeaderId) vira guildMember permanente; contratados civis permanecem temporários
@@ -1254,32 +1459,16 @@ function formAdventurerPartyForGuild(
       member.guildMember = true;
     }
     member.guildClass = member.guildClass ?? determineGuildClass(member);
-    if (member.guildMember) {
-      member.guildRank = computeGuildRankForAgent(member);
-    }
+    member.guildRank = computeGuildRankForAgent(member);
     enforceAgentEquipmentProficiency(member, {
       strictClassProficiency: getWorldRules(world).strictClassProficiency,
     });
     member.partyId = partyId;
     member.isInsideHouse = false;
-    member.action = openQuest.kind === 'rescue_captive' ? 'rescuing' : 'exploring';
-    member.actionLabel = openQuest.title;
-    member.targetPos = { x: openQuest.targetX, y: openQuest.targetY };
-    member.targetId = openQuest.targetId ?? null;
-    equipAgentFromGuildVault(
-      member,
-      guild,
-      getWorldRules(world).strictClassProficiency
-    );
-    if (village && village.food >= 16) {
-      const bag = ensureAgentBag(member);
-      const neededRations = Math.max(0, 2 - bag.travelRations);
-      const pack = Math.min(neededRations, Math.max(0, Math.floor(village.food - 12)));
-      if (pack > 0) {
-        bag.travelRations += pack;
-        village.food = Math.max(0, village.food - pack);
-      }
-    }
+    member.action = 'wandering';
+    member.actionLabel = `Reunindo para: ${openQuest.title}`;
+    member.targetPos = { x: guild.x, y: guild.y };
+    member.targetId = guild.id;
   }
 
   openQuest.status = 'active';
@@ -1288,15 +1477,8 @@ function formAdventurerPartyForGuild(
 
   emitEvent?.(
     'guild',
-    `${guildParty ? guildParty.name : 'Grupo da Guilda'} (${members.map((m) => m.name).join(', ')}) partiu para: ${openQuest.title}.`,
+    `${guildParty ? guildParty.name : 'Grupo da Guilda'} (${members.map((m) => m.name).join(', ')}) está se reunindo na Guilda para: ${openQuest.title}.`,
     { agentId: members[0].id, structureId: guild.id, x: guild.x, y: guild.y }
-  );
-  notifyGuildPartyDeparture(
-    world,
-    party.memberIds,
-    guild.x,
-    guild.y,
-    party.id
   );
 
   return party;
@@ -1331,15 +1513,36 @@ export function shouldPartyRetreatCollectively(
   const vx = village?.centerX ?? world.map.width * 0.5;
   const vy = village?.centerY ?? world.map.height * 0.5;
 
+  const guildStructure = world.structures.find(
+    (s) =>
+      s.kind === 'adventurer_guild' &&
+      s.complete &&
+      (!village || s.villageId === village.id)
+  );
+  const homeAnchorX = guildStructure?.x ?? vx;
+  const homeAnchorY = guildStructure?.y ?? vy;
+
   let lowHpCount = 0;
   let noRationWoundedCount = 0;
   for (const m of members) {
     if (m.needs.health < 35) lowHpCount++;
-    if (!m.unconscious && m.needs.hunger >= 78 && (m.bag?.travelRations ?? 0) <= 0) {
+    const distFromGuild = Math.hypot(m.x - homeAnchorX, m.y - homeAnchorY);
+    const exemptFormingNearGuild = party.state === 'forming' && distFromGuild < 250;
+    if (
+      !exemptFormingNearGuild &&
+      !m.unconscious &&
+      m.needs.hunger >= 78 &&
+      (m.bag?.travelRations ?? 0) <= 0
+    ) {
       return { retreat: true, reason: 'fome crítica sem rações de viagem' };
     }
     const distFromHome = Math.hypot(m.x - vx, m.y - vy);
-    if (distFromHome > 680 && (m.bag?.travelRations ?? 0) <= 0 && m.needs.health < 65) {
+    if (
+      !exemptFormingNearGuild &&
+      distFromHome > 680 &&
+      (m.bag?.travelRations ?? 0) <= 0 &&
+      m.needs.health < 65
+    ) {
       noRationWoundedCount++;
     }
   }
@@ -1370,7 +1573,10 @@ export function stepAdventurerParties(
   syncGuildParties(world, emitEvent);
 
   const parties = world.adventurerParties;
-  if (!parties || parties.length === 0) return;
+  if (!parties || parties.length === 0) {
+    clearOrphanPartyIds(world);
+    return;
+  }
 
   for (let i = parties.length - 1; i >= 0; i--) {
     const party = parties[i];
@@ -1382,9 +1588,20 @@ export function stepAdventurerParties(
         return Boolean(ag && ag.alive && ag.inDungeonId);
       });
 
-    // Se o grupo já cruzou um portal e está sob controle de `stepDungeonRuns`, apenas remove o wrapper de superfície
-    // SEM resetar `guildParty.status` nem `activeQuestId`!
+    // Se o grupo já cruzou um portal e está sob controle de `stepDungeonRuns`, remove o wrapper de superfície
+    // liberando `partyId` de membros atrasados/inconscientes que ficaram fora, SEM resetar `guildParty`.
     if (hasMembersInDungeon) {
+      for (const id of party.memberIds) {
+        const ag = world.agents.find((a) => a.id === id);
+        if (ag && !ag.inDungeonId && ag.partyId === party.id) {
+          ag.partyId = null;
+          if (ag.alive && !ag.unconscious && !ag.captiveInStructureId) {
+            ag.action = 'wandering';
+            ag.actionLabel = 'Retornando à vila';
+          }
+        }
+      }
+      clearPartyRuntimeState(world, party.id);
       parties.splice(i, 1);
       continue;
     }
@@ -1409,6 +1626,7 @@ export function stepAdventurerParties(
         guildParty.activeQuestId = null;
         guildParty.contractorIds = [];
       }
+      clearPartyRuntimeState(world, party.id);
       parties.splice(i, 1);
       continue;
     }
@@ -1417,7 +1635,16 @@ export function stepAdventurerParties(
 
     // Clérigos ativos lançam Prece de Cura em aliados feridos e membros consomem rações em campo
     const consciousMembers = members.filter((m) => !m.unconscious);
+    const cooldownManaged = isWorldCooldownTickManaged(world);
     for (const cm of consciousMembers) {
+      if (!cooldownManaged) {
+        if ((cm.combatCooldown ?? 0) > 0) {
+          cm.combatCooldown = Math.max(0, (cm.combatCooldown ?? 0) - simDt);
+        }
+        if ((cm.potionCooldownSec ?? 0) > 0) {
+          cm.potionCooldownSec = Math.max(0, (cm.potionCooldownSec ?? 0) - simDt);
+        }
+      }
       if (cm.needs.hunger >= 60) {
         if ((cm.bag?.travelRations ?? 0) > 0 && cm.bag) {
           cm.bag.travelRations -= 1;
@@ -1435,6 +1662,98 @@ export function stepAdventurerParties(
       if (cm.guildClass === 'Clérigo') {
         tryCastClericHealingPrayer(cm, world, rng);
       }
+    }
+
+    // Fase 1: Reunião universal e preparo na Guilda (`forming`) antes de qualquer missão externa
+    if (party.state === 'forming') {
+      if (guildParty) guildParty.status = 'gathering';
+      const gatherState = getOrCreateGatherState(world, party.id);
+      gatherState.elapsedSec += simDt;
+      const maxGatherSec =
+        quest?.kind === 'rescue_captive'
+          ? GUILD_GATHER_RESCUE_TIMEOUT_SEC
+          : GUILD_GATHER_TIMEOUT_SEC;
+
+      let allAtGuild = consciousMembers.length > 0;
+      for (const m of consciousMembers) {
+        const dist = moveEntityTowardWithBridge(m, homeX, homeY, 62, simDt, world);
+        m.action = 'wandering';
+        m.actionLabel = quest ? `Reunindo para: ${quest.title}` : 'Reunindo na Guilda';
+        m.targetPos = { x: homeX, y: homeY };
+        if (dist <= 110 && !gatherState.preparedIds.has(m.id)) {
+          gatherState.preparedIds.add(m.id);
+          prepareMemberAtGuild(world, m, guild, village);
+        }
+        if (dist > 120) {
+          allAtGuild = false;
+        }
+      }
+
+      if (allAtGuild || gatherState.elapsedSec >= maxGatherSec) {
+        // Na saída, descarta retardatários presos/inconscientes fora do raio da Guilda
+        const readyMembers = consciousMembers.filter(
+          (m) => Math.hypot(m.x - homeX, m.y - homeY) <= 120
+        );
+        const droppedMembers = members.filter((m) => !readyMembers.includes(m));
+        if (readyMembers.length < 2) {
+          // Cancela saída sem penalizar defeatMarks nem questsFailed
+          for (const m of members) {
+            m.partyId = null;
+            m.action = 'wandering';
+            m.actionLabel = 'Reunião cancelada';
+            m.targetPos = null;
+            m.targetId = null;
+          }
+          if (quest && quest.status === 'active') {
+            quest.status = 'open';
+            quest.assignedPartyId = null;
+          }
+          if (guildParty) {
+            guildParty.status = 'idle';
+            guildParty.activeQuestId = null;
+            guildParty.contractorIds = [];
+          }
+          clearPartyRuntimeState(world, party.id);
+          parties.splice(i, 1);
+          continue;
+        }
+
+        for (const dm of droppedMembers) {
+          dm.partyId = null;
+          dm.action = 'wandering';
+          dm.targetPos = null;
+          dm.targetId = null;
+        }
+        party.memberIds = readyMembers.map((m) => m.id);
+        party.leaderId = readyMembers[0].id;
+        if (guildParty) {
+          const coreIds = new Set(
+            [guildParty.leaderId, guildParty.viceLeaderId].filter((id): id is string => Boolean(id))
+          );
+          guildParty.contractorIds = readyMembers
+            .filter((m) => !coreIds.has(m.id))
+            .map((m) => m.id);
+          guildParty.status = 'marching';
+        }
+        party.state = 'departing';
+        partyGatherStateByWorld.get(world)?.delete(party.id);
+        for (const m of readyMembers) {
+          if (!gatherState.preparedIds.has(m.id)) {
+            prepareMemberAtGuild(world, m, guild, village);
+          }
+          m.action = quest?.kind === 'rescue_captive' ? 'rescuing' : 'exploring';
+          m.actionLabel = quest?.title ?? 'Em marcha';
+          m.targetPos = { x: party.targetX, y: party.targetY };
+          m.targetId = party.targetId ?? null;
+        }
+        emitEvent?.(
+          'guild',
+          `${guildParty ? guildParty.name : 'Grupo da Guilda'} (${readyMembers.map((m) => m.name).join(', ')}) partiu unido para: ${quest?.title ?? 'missão'}.`,
+          { agentId: readyMembers[0].id, structureId: guild?.id, x: homeX, y: homeY }
+        );
+        notifyGuildPartyDeparture(world, party.memberIds, homeX, homeY, party.id);
+      }
+      continue;
     }
 
     // Socorro imediato em campo: Clérigo/companheiro consciente socorre membro inconsciente próximo
@@ -1467,11 +1786,15 @@ export function stepAdventurerParties(
         if (guildParty) {
           guildParty.status = 'retreating';
           guildParty.defeatMarks = (guildParty.defeatMarks ?? 0) + 1;
+          guildParty.questsFailed = (guildParty.questsFailed ?? 0) + 1;
           guildParty.lastDefeatReason = party.retreatReason;
           appendGuildPartyHistory(
             guildParty,
             `Dia ${world.time.totalDays}: Recuou de "${quest?.title ?? 'missão'}" (${party.retreatReason}).`
           );
+        }
+        for (const m of members) {
+          m.guildQuestsFailed = (m.guildQuestsFailed ?? 0) + 1;
         }
         if (quest && quest.status === 'active') {
           quest.status = 'open';
@@ -1487,6 +1810,72 @@ export function stepAdventurerParties(
           }
         );
       }
+    }
+
+    // Fase 2: Marcha unida (`departing`) — líder espera retardatários (> 110px) com watchdog 12s
+    if (party.state === 'departing' && consciousMembers.length > 0 && quest) {
+      if (guildParty) guildParty.status = 'marching';
+      const leader = consciousMembers[0];
+      const lagMap = getOrCreateMarchLagMap(world, party.id);
+
+      // Se qualquer membro encontrar hostil próximo na estrada, entra em combate/execução imediatamente
+      const spottedHostile = consciousMembers.some((m) =>
+        (world.monsters ?? []).some(
+          (mon) => mon.state !== 'dead' && mon.hp > 0 && Math.hypot(mon.x - m.x, mon.y - m.y) <= 220
+        )
+      );
+
+      let waitingForLagging = false;
+      for (let mi = 1; mi < consciousMembers.length; mi++) {
+        const follower = consciousMembers[mi];
+        const distToLeader = Math.hypot(follower.x - leader.x, follower.y - leader.y);
+        if (distToLeader > 110) {
+          const prevLag = lagMap.get(follower.id) ?? 0;
+          const nextLag = prevLag + simDt;
+          lagMap.set(follower.id, nextLag);
+          if (nextLag < GUILD_MARCH_LAG_TIMEOUT_SEC) {
+            waitingForLagging = true;
+          }
+        } else {
+          lagMap.set(follower.id, 0);
+        }
+      }
+
+      const leaderDistTarget = Math.hypot(quest.targetX - leader.x, quest.targetY - leader.y);
+      const leaderSpeed = waitingForLagging ? 0 : 58;
+      if (leaderDistTarget > 135) {
+        if (leaderSpeed > 0) {
+          moveEntityTowardWithBridge(leader, quest.targetX, quest.targetY, leaderSpeed, simDt, world);
+        } else {
+          leader.vx = 0;
+          leader.vy = 0;
+        }
+      }
+      leader.action = quest.kind === 'rescue_captive' ? 'rescuing' : 'exploring';
+      leader.actionLabel = waitingForLagging
+        ? `Aguardando grupo: ${quest.title}`
+        : `Marchando para: ${quest.title}`;
+
+      let allNearTarget = leaderDistTarget <= 180;
+      for (let mi = 1; mi < consciousMembers.length; mi++) {
+        const follower = consciousMembers[mi];
+        const distTarget = Math.hypot(quest.targetX - follower.x, quest.targetY - follower.y);
+        const bypassed = (lagMap.get(follower.id) ?? 0) >= GUILD_MARCH_LAG_TIMEOUT_SEC;
+        if (distTarget > 135) {
+          moveEntityTowardWithBridge(follower, quest.targetX, quest.targetY, 64, simDt, world);
+        }
+        follower.action = quest.kind === 'rescue_captive' ? 'rescuing' : 'exploring';
+        follower.actionLabel = `Marchando para: ${quest.title}`;
+        if (!bypassed && distTarget > 180) {
+          allNearTarget = false;
+        }
+      }
+
+      if (spottedHostile || allNearTarget) {
+        partyMarchLagByWorld.get(world)?.delete(party.id);
+        party.state = 'executing';
+      }
+      continue;
     }
 
     // Checa se a missão já foi cumprida em campo
@@ -1507,12 +1896,104 @@ export function stepAdventurerParties(
                 mo.dungeonId === d.id &&
                 Math.hypot(mo.x - d.x, mo.y - d.y) < 160
             );
-          if (leader && !guardsNear && Math.hypot(leader.x - d.x, leader.y - d.y) <= 95) {
-            const run = startDungeonRun(world, d, consciousMembers, rng, {
-              guildParty: guildParty ?? null,
-              emitEvent,
-            });
+          const leaderDistToPortal = leader ? Math.hypot(leader.x - d.x, leader.y - d.y) : Infinity;
+          let portalReady = false;
+          if (leader && !guardsNear && leaderDistToPortal <= 135) {
+            const allAtPortal = consciousMembers.every(
+              (cm) => Math.hypot(cm.x - d.x, cm.y - d.y) <= 135
+            );
+            let waitMap = partyPortalWaitByWorld.get(world);
+            if (!waitMap) {
+              waitMap = new Map();
+              partyPortalWaitByWorld.set(world, waitMap);
+            }
+            const waited = (waitMap.get(party.id) ?? 0) + simDt;
+            waitMap.set(party.id, waited);
+            if (allAtPortal || waited >= GUILD_PORTAL_WAIT_TIMEOUT_SEC) {
+              portalReady = true;
+              waitMap.delete(party.id);
+            }
+          }
+          if (portalReady && leader) {
+            const occupiedByOtherRun =
+              Boolean(d.activeRunId) &&
+              (world.dungeonRuns ?? []).some((r) => {
+                if (r.id !== d.activeRunId) return false;
+                if (guildParty) return r.guildPartyId !== guildParty.id;
+                return !r.memberIds.some((id) => party.memberIds.includes(id));
+              });
+            if (occupiedByOtherRun) {
+              const partyLabel = guildParty?.name ?? 'A expedição';
+              // Outro grupo já está no portal: reatribui contrato para outra masmorra ativa ou encerra como cancelado
+              const altDungeon = (world.dungeons ?? []).find(
+                (cand) =>
+                  cand.id !== d.id &&
+                  cand.state === 'active' &&
+                  !cand.activeRunId
+              );
+              if (altDungeon) {
+                quest.targetId = altDungeon.id;
+                quest.targetX = altDungeon.x;
+                quest.targetY = altDungeon.y;
+                quest.title = `Purgar ${altDungeon.name}`;
+                emitEvent?.(
+                  'dungeon',
+                  `${partyLabel} encontrou ${d.name} já ocupado e rumou para ${altDungeon.name}.`,
+                  { x: altDungeon.x, y: altDungeon.y }
+                );
+                continue;
+              }
+              quest.status = 'expired';
+              quest.assignedPartyId = null;
+              party.state = 'returning';
+              if (guildParty) {
+                guildParty.questsFailed = (guildParty.questsFailed ?? 0) + 1;
+                appendGuildPartyHistory(
+                  guildParty,
+                  `Dia ${world.time.totalDays}: Abortou "${quest.title}" (portal ocupado).`
+                );
+              }
+              for (const m of members) {
+                m.guildQuestsFailed = (m.guildQuestsFailed ?? 0) + 1;
+              }
+              emitEvent?.(
+                'dungeon',
+                `${partyLabel} recuou de ${d.name}: outro grupo já explora o portal.`,
+                { x: d.x, y: d.y }
+              );
+              continue;
+            }
+            const entrants = consciousMembers.filter(
+              (cm) => Math.hypot(cm.x - d.x, cm.y - d.y) <= 135
+            );
+            const run = startDungeonRun(
+              world,
+              d,
+              entrants.length > 0 ? entrants : consciousMembers,
+              rng,
+              {
+                guildParty: guildParty ?? null,
+                emitEvent,
+              }
+            );
             if (run) {
+              const enteredIds = new Set(run.memberIds);
+              for (const id of party.memberIds) {
+                if (enteredIds.has(id)) continue;
+                const leftBehind = world.agents.find((a) => a.id === id);
+                if (leftBehind && leftBehind.partyId === party.id) {
+                  leftBehind.partyId = null;
+                  if (leftBehind.alive && !leftBehind.unconscious && !leftBehind.captiveInStructureId) {
+                    leftBehind.action = 'wandering';
+                    leftBehind.actionLabel = 'Retornando à vila';
+                  }
+                }
+              }
+              const partyIdx = parties.findIndex((p) => p.id === party.id);
+              if (partyIdx >= 0) {
+                parties.splice(partyIdx, 1);
+              }
+              clearPartyRuntimeState(world, party.id);
               continue;
             }
           }
@@ -1569,10 +2050,14 @@ export function stepAdventurerParties(
           party.retreatReason = 'jaula vazia — prisioneiro perdido antes do resgate';
           if (guildParty) {
             guildParty.status = 'retreating';
+            guildParty.questsFailed = (guildParty.questsFailed ?? 0) + 1;
             appendGuildPartyHistory(
               guildParty,
               `Dia ${world.time.totalDays}: Chegou tarde demais para "${quest.title}".`
             );
+          }
+          for (const m of members) {
+            m.guildQuestsFailed = (m.guildQuestsFailed ?? 0) + 1;
           }
           emitEvent?.(
             'guild',
@@ -1645,7 +2130,17 @@ export function stepAdventurerParties(
               quest.assignedPartyId = null;
               party.state = 'retreating';
               party.retreatReason = 'viajante da caravana abatido';
-              if (guildParty) guildParty.status = 'retreating';
+              if (guildParty) {
+                guildParty.status = 'retreating';
+                guildParty.questsFailed = (guildParty.questsFailed ?? 0) + 1;
+                appendGuildPartyHistory(
+                  guildParty,
+                  `Dia ${world.time.totalDays}: Falhou escolta "${quest.title}" (viajante abatido).`
+                );
+              }
+              for (const m of members) {
+                m.guildQuestsFailed = (m.guildQuestsFailed ?? 0) + 1;
+              }
             } else {
               missionDone = true;
             }
@@ -1696,6 +2191,7 @@ export function stepAdventurerParties(
         if (guildParty) {
           guildParty.status = 'retreating';
           guildParty.fame += quest.dangerTier >= 3 ? 2 : 1;
+          guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
           appendGuildPartyHistory(
             guildParty,
             `Dia ${world.time.totalDays}: Concluiu "${quest.title}" (+${quest.dangerTier >= 3 ? 2 : 1} Fama).`
@@ -1757,6 +2253,7 @@ export function stepAdventurerParties(
           guildParty.status = 'idle';
           guildParty.inDungeonId = null;
         }
+        clearPartyRuntimeState(world, party.id);
         parties.splice(i, 1);
       }
     } else if (consciousMembers.length > 0 && quest) {
@@ -1775,6 +2272,19 @@ export function stepAdventurerParties(
 
         if (nearbyMonster) {
           engagedInCombat = true;
+          if ((m.combatCooldown ?? 0) <= 0) {
+            const pot = tryConsumeHealingPotion(m);
+            if (pot.used) {
+              pushCombatTextCue(world, {
+                x: m.x,
+                y: m.y - 26,
+                text: `+${pot.healed} 🧪`,
+                outcome: 'heal',
+                targetAgentId: m.id,
+              });
+              continue;
+            }
+          }
           const isRangedClass = m.guildClass === 'Arqueiro' || m.guildClass === 'Mago';
           const weapon = getHunterWeapon(m);
           const isRangedAttacker = isRangedClass || weapon === 'bow' || weapon === 'crossbow';
@@ -1793,7 +2303,11 @@ export function stepAdventurerParties(
               world,
               { kiteDist: 56, kiteSpeed: 54, chaseSpeed: 62 }
             );
-            if ((moveState === 'hold' || moveState === 'kiting') && (m.combatCooldown ?? 0) <= 0) {
+            const postMoveDist = Math.hypot(nearbyMonster.x - m.x, nearbyMonster.y - m.y);
+            if (
+              (moveState === 'hold' || moveState === 'kiting' || postMoveDist <= attackRange) &&
+              (m.combatCooldown ?? 0) <= 0
+            ) {
               resolveAgentAttackMonster(
                 m,
                 nearbyMonster,
@@ -1806,6 +2320,21 @@ export function stepAdventurerParties(
             }
           } else if (dMon > attackRange) {
             moveEntityTowardWithBridge(m, nearbyMonster.x, nearbyMonster.y, 62, simDt, world);
+            const postMoveDist = Math.hypot(nearbyMonster.x - m.x, nearbyMonster.y - m.y);
+            if (postMoveDist >= dMon - 0.35) {
+              // Desvio perpendicular curto se obstáculo sólido travar aproximação corpo a corpo
+              const dx = nearbyMonster.x - m.x;
+              const dy = nearbyMonster.y - m.y;
+              const inv = postMoveDist > 0.01 ? 1 / postMoveDist : 1;
+              moveEntityTowardWithBridge(
+                m,
+                m.x - dy * inv * 44,
+                m.y + dx * inv * 44,
+                58,
+                simDt,
+                world
+              );
+            }
           } else {
             m.vx = 0;
             m.vy = 0;
@@ -1842,6 +2371,19 @@ export function stepAdventurerParties(
 
         if (nearbyGoblin) {
           engagedInCombat = true;
+          if ((m.combatCooldown ?? 0) <= 0) {
+            const pot = tryConsumeHealingPotion(m);
+            if (pot.used) {
+              pushCombatTextCue(world, {
+                x: m.x,
+                y: m.y - 26,
+                text: `+${pot.healed} 🧪`,
+                outcome: 'heal',
+                targetAgentId: m.id,
+              });
+              continue;
+            }
+          }
           const isRangedClass = m.guildClass === 'Arqueiro' || m.guildClass === 'Mago';
           const isRangedWeapon =
             m.equipment?.weaponKind === 'bow' || m.equipment?.weaponKind === 'crossbow';
@@ -1922,6 +2464,8 @@ export function stepAdventurerParties(
       }
     }
   }
+
+  clearOrphanPartyIds(world);
 }
 
 export function hasUniqueItemSpawned(world: WorldState, uniqueId: string): boolean {

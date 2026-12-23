@@ -1,6 +1,23 @@
-import { AlertTriangle, Bell, Home, Star, X } from 'lucide-react';
-import type { ClanCrest } from '../types/world';
+import { AlertTriangle, Bell, Home, Star, Swords, X } from 'lucide-react';
+import type { ClanCrest, DungeonTheme } from '../types/world';
 import { ClanCrestSvg } from './ClanCrestSvg';
+
+export interface ActiveDungeonRunSummary {
+  id: string;
+  dungeonId: string;
+  theme: DungeonTheme;
+  floor: number;
+  roomIndex: number;
+  totalRooms: number;
+  hasDowned: boolean;
+}
+
+const DUNGEON_THEME_SHORT_LABEL: Record<DungeonTheme, string> = {
+  spider_den: 'Toca',
+  cursed_crypt: 'Cripta',
+  volcanic_cavern: 'Vulcão',
+  toxic_pit: 'Fosso',
+};
 
 export interface ProtagonistSummary {
   id: string;
@@ -17,26 +34,78 @@ export interface ProtagonistSummary {
 
 export interface ProtagonistsBarProps {
   protagonists: ProtagonistSummary[];
+  activeDungeonRuns?: ActiveDungeonRunSummary[];
   selectedAgentId: string | null;
   onSelectProtagonist: (agentId: string, openDiary: boolean) => void;
   onDismissMemorial: (agentId: string) => void;
+  onWatchDungeonRun?: (runId: string) => void;
 }
 
 export function ProtagonistsBar({
   protagonists,
+  activeDungeonRuns = [],
   selectedAgentId,
   onSelectProtagonist,
   onDismissMemorial,
+  onWatchDungeonRun,
 }: ProtagonistsBarProps) {
-  if (protagonists.length === 0) return null;
+  if (protagonists.length === 0 && activeDungeonRuns.length === 0) return null;
 
   return (
     <div
       className="pointer-events-auto mt-1.5 flex max-w-full flex-nowrap items-center gap-1.5 self-start overflow-x-auto sm:mt-2 sm:flex-wrap sm:overflow-visible"
       role="region"
-      aria-label="Protagonistas marcados"
+      aria-label={
+        activeDungeonRuns.length > 0 && protagonists.length > 0
+          ? 'Expedições ativas e protagonistas marcados'
+          : activeDungeonRuns.length > 0
+            ? 'Expedições de masmorra ativas'
+            : 'Protagonistas marcados'
+      }
       data-testid="protagonists-bar"
     >
+      {activeDungeonRuns.length > 0 && onWatchDungeonRun && activeDungeonRuns.map((run, idx) => {
+        const shortTheme = DUNGEON_THEME_SHORT_LABEL[run.theme] ?? 'Masmorra';
+        const extraCount = idx === 0 && activeDungeonRuns.length > 1 ? activeDungeonRuns.length - 1 : 0;
+        return (
+          <button
+            key={run.id}
+            type="button"
+            data-testid={`active-dungeon-pill-${run.id}`}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onWatchDungeonRun(run.id);
+            }}
+            aria-label={`Assistir expedição em ${shortTheme}, Andar ${run.floor}, Sala ${run.roomIndex + 1} de ${run.totalRooms}${run.hasDowned ? ' (herói caído)' : ''}`}
+            title={`Assistir ${shortTheme} · A.${run.floor} · S.${run.roomIndex + 1}/${run.totalRooms}`}
+            className="flex min-h-[44px] -my-2 shrink-0 items-center sm:my-0 sm:min-h-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#B87B22] rounded-full"
+          >
+            <span
+              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-bold shadow-[0_4px_12px_rgba(45,36,30,0.2)] transition-colors whitespace-nowrap tabular-nums ${
+                run.hasDowned
+                  ? 'border-[#C84B3B] bg-[#5C2018]/95 text-[#FFE6DF] hover:bg-[#73281E]'
+                  : 'border-[#C89436] bg-[#3B2A1A]/95 text-[#FDE8B4] hover:bg-[#4D3722]'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  run.hasDowned ? 'bg-[#F87171] animate-pulse' : 'bg-[#FBBF24] animate-pulse'
+                }`}
+                aria-hidden="true"
+              />
+              <Swords className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>
+                {shortTheme} · A.{run.floor}
+              </span>
+              {extraCount > 0 && (
+                <span className="rounded-full bg-[#B87B22]/45 px-1.5 py-0.5 text-[9.5px] leading-none text-[#FFF6DE]">
+                  +{extraCount}
+                </span>
+              )}
+            </span>
+          </button>
+        );
+      })}
       {protagonists.map((p) => {
         const isSelected = selectedAgentId === p.id;
         const clampedHealth = Math.max(0, Math.min(100, Math.round(p.health)));

@@ -78,8 +78,26 @@ export function syncCaravanEscortMarkup(world: WorldState): boolean {
   return false;
 }
 
+function findClosestCompletedGuild(
+  world: WorldState,
+  x: number,
+  y: number
+): { guild: Structure; dist: number } | null {
+  let bestGuild: Structure | null = null;
+  let bestDist = Infinity;
+  for (const s of world.structures) {
+    if (s.kind !== 'adventurer_guild' || !s.complete) continue;
+    const d = Math.hypot(s.x - x, s.y - y);
+    if (d < bestDist) {
+      bestDist = d;
+      bestGuild = s;
+    }
+  }
+  return bestGuild ? { guild: bestGuild, dist: bestDist } : null;
+}
+
 /**
- * Publica um contrato de escolta da Caravana no mural da Guilda (sem duplicar).
+ * Publica um contrato de escolta da Caravana no mural da Guilda mais próxima (sem duplicar).
  */
 export function postCaravanEscortContract(
   world: WorldState,
@@ -87,8 +105,9 @@ export function postCaravanEscortContract(
 ): string | null {
   const caravan = world.merchantCaravan;
   if (!caravan || caravan.travelerAlive === false) return null;
-  const guild = world.structures.find((s) => s.kind === 'adventurer_guild' && s.complete);
-  if (!guild) return null;
+  const closestGuild = findClosestCompletedGuild(world, caravan.x, caravan.y);
+  if (!closestGuild) return null;
+  const guild = closestGuild.guild;
   if (!Array.isArray(world.guildQuests)) world.guildQuests = [];
   const existing = world.guildQuests.find(
     (q) =>
@@ -99,6 +118,9 @@ export function postCaravanEscortContract(
   if (existing) {
     existing.targetX = caravan.x;
     existing.targetY = caravan.y;
+    if (!existing.villageId && guild.villageId) {
+      existing.villageId = guild.villageId;
+    }
     return existing.id;
   }
   const questId = `quest_escort_${world.nextId++}`;
@@ -116,6 +138,7 @@ export function postCaravanEscortContract(
     expiresDay: world.time.totalDays + 3,
     status: 'open',
     source: 'auto',
+    ...(guild.villageId ? { villageId: guild.villageId } : {}),
   });
   emitEvent?.(
     'guild',
@@ -133,7 +156,37 @@ export const CARAVAN_DEFAULT_MARKUP = 1.2;
 export const CARAVAN_FOG_MAP_BASE_PRICE = 25;
 export const CARAVAN_TREASURE_BASE_VALUE = 14;
 export const CARAVAN_MEDICINE_BASE_PRICE = Math.round(PRICE_ANCHORS.rationPack * 1.5); // 9 moedas base
+export const CARAVAN_POTION_BASE_PRICE = 12;
+export const CARAVAN_MAX_POTION_OFFER = 3;
 export const CARAVAN_MOVE_SPEED = 42;
+export const CARAVAN_INTER_VILLAGE_SPEED = 58;
+export const CARAVAN_MAX_STOPS_PER_TOUR = 4;
+export const CARAVAN_MAX_FOG_MAPS_PER_TOUR = 2;
+
+const CARAVAN_AMBUSH_MAX_GUILD_DIST = 3200;
+const CARAVAN_AMBUSH_T3_EXCLUSION_RADIUS = 420;
+const CARAVAN_AMBUSH_COOLDOWN_DAYS = 3;
+const CARAVAN_AMBUSH_TIMEOUT_SEC = 32;
+const CARAVAN_STALL_CHECK_SEC = 4;
+const CARAVAN_STALL_MIN_MOVE_PX = 6;
+const CARAVAN_STALL_DETOUR_SEC = 2;
+const CARAVAN_STALL_SKIP_SEC = 12;
+
+interface CaravanStallWatchdog {
+  anchorX: number;
+  anchorY: number;
+  bestTargetDist: number;
+  checkElapsed: number;
+  totalStalled: number;
+  detourTimer: number;
+  detourSign: 1 | -1;
+  detourAngleRad: number;
+}
+
+const caravanStallByRef = new WeakMap<MerchantCaravanState, CaravanStallWatchdog>();
+const caravanAmbushTimerByRef = new WeakMap<MerchantCaravanState, number>();
+const caravanAmbushedLegByRef = new WeakMap<MerchantCaravanState, number>();
+const caravanVisitedStopsByRef = new WeakMap<MerchantCaravanState, number>();
 
 const CARAVAN_MERCHANT_NAMES = [
   'Bram, Mercador da Estrada',
@@ -151,9 +204,14 @@ export type CaravanEventEmitter = (
 
 export function getCaravanCooldownDays(world: WorldState): number {
   const storyteller = getStorytellerId(world);
-  if (storyteller === 'serene') return 5;
-  if (storyteller === 'chaos') return 11;
-  return 9;
+  const base = storyteller === 'serene' ? 5 : storyteller === 'chaos' ? 11 : 9;
+  const extra =
+    typeof world.lastCaravanCooldownExtraDays === 'number' &&
+    Number.isFinite(world.lastCaravanCooldownExtraDays) &&
+    world.lastCaravanCooldownExtraDays > 0
+      ? Math.floor(world.lastCaravanCooldownExtraDays)
+      : 0;
+  return base + extra;
 }
 
 export function getCaravanArrivalChance(world: WorldState): number {
@@ -183,21 +241,97 @@ export function getCaravanBuybackPrice(baseValue: number, bonusRatio = 0): numbe
   );
 }
 
+function getLivingVillagesForCaravan(world: WorldState): WorldState['villages'] {
+  const villages = world.villages ?? [];
+  if (villages.length === 0) return [];
+  const living = villages.filter((v) =>
+    world.agents.some(
+      (a) => a.alive && a.species === 'human' && (a.villageId || villages[0]?.id) === v.id
+    )
+  );
+  return living.length > 0 ? living : villages;
+}
+
+function isVillageLivingForCaravan(world: WorldState, villageId: string): boolean {
+  const village = (world.villages ?? []).find((v) => v.id === villageId);
+  if (!village) return false;
+  const hasAnyHuman = world.agents.some((a) => a.alive && a.species === 'human');
+  if (!hasAnyHuman) return true; // Preserva fixtures de teste sem agentes
+  return world.agents.some(
+    (a) => a.alive && a.species === 'human' && (a.villageId || world.villages[0]?.id) === villageId
+  );
+}
+
 /**
- * Escolhe a vila alvo da Caravana priorizando vilas com `market_stall` concluída
- * e rotacionando organicamente entre vilas elegíveis quando há múltiplas vilas.
+ * Constrói o circuito ordenado da Caravana Itinerante:
+ * - <= 1 vila: retorna apenas `[vila.id]` (fluxo idêntico ao legado single_village).
+ * - >= 2 vilas: limita a no máximo 4 vilas por tour ordenadas por vizinho mais próximo
+ *   determinístico a partir da vila de entrada, rotacionando vilas excedentes (>= 5 por cisão)
+ *   que ficaram de fora nos tours anteriores.
+ */
+export function buildCaravanRoute(
+  world: WorldState,
+  entryVillage?: WorldState['villages'][number] | null
+): string[] {
+  const pool = getLivingVillagesForCaravan(world);
+  if (pool.length === 0) return [];
+  if (pool.length === 1) return [pool[0].id];
+
+  const entry = (entryVillage ? pool.find((v) => v.id === entryVillage.id) : undefined) ?? pool[0];
+  let chosen: WorldState['villages'];
+
+  if (pool.length <= CARAVAN_MAX_STOPS_PER_TOUR) {
+    chosen = [...pool];
+  } else {
+    const history = world.lastCaravanVisitedIds ?? [];
+    const recencyMap = new Map<string, number>();
+    history.forEach((id, idx) => recencyMap.set(id, idx));
+
+    const others = pool.filter((v) => v.id !== entry.id);
+    others.sort((a, b) => {
+      const ra = recencyMap.get(a.id) ?? -1;
+      const rb = recencyMap.get(b.id) ?? -1;
+      if (ra !== rb) return ra - rb;
+      const da = Math.hypot(a.centerX - entry.centerX, a.centerY - entry.centerY);
+      const db = Math.hypot(b.centerX - entry.centerX, b.centerY - entry.centerY);
+      if (Math.abs(da - db) > 0.001) return da - db;
+      return a.id.localeCompare(b.id);
+    });
+    chosen = [entry, ...others.slice(0, CARAVAN_MAX_STOPS_PER_TOUR - 1)];
+  }
+
+  const ordered: WorldState['villages'] = [entry];
+  const remaining = chosen.filter((v) => v.id !== entry.id);
+  while (remaining.length > 0) {
+    const cur = ordered[ordered.length - 1];
+    remaining.sort((a, b) => {
+      const da = Math.hypot(a.centerX - cur.centerX, a.centerY - cur.centerY);
+      const db = Math.hypot(b.centerX - cur.centerX, b.centerY - cur.centerY);
+      if (Math.abs(da - db) > 0.001) return da - db;
+      return a.id.localeCompare(b.id);
+    });
+    ordered.push(remaining.shift()!);
+  }
+
+  return ordered.map((v) => v.id);
+}
+
+/**
+ * Escolhe a vila alvo inicial da Caravana priorizando vilas vivas com `market_stall`
+ * concluída e rotacionando organicamente entre vilas elegíveis.
  */
 export function pickCaravanTargetVillage(
   world: WorldState,
   rng: () => number
 ): WorldState['villages'][number] | null {
-  if (!world.villages || world.villages.length === 0) return null;
-  if (world.villages.length === 1) return world.villages[0];
+  const living = getLivingVillagesForCaravan(world);
+  if (living.length === 0) return null;
+  if (living.length === 1) return living[0];
 
-  const withMarket = world.villages.filter((v) =>
+  const withMarket = living.filter((v) =>
     world.structures.some((s) => s.kind === 'market_stall' && s.complete && s.villageId === v.id)
   );
-  const pool = withMarket.length > 0 ? withMarket : world.villages;
+  const pool = withMarket.length > 0 ? withMarket : living;
   const rotationIdx =
     Math.floor((world.time.totalDays + Math.floor(rng() * pool.length)) % pool.length);
   return pool[Math.max(0, Math.min(pool.length - 1, rotationIdx))] ?? pool[0];
@@ -206,6 +340,10 @@ export function pickCaravanTargetVillage(
 export function getCaravanTargetVillage(world: WorldState): WorldState['villages'][number] | null {
   const caravan = world.merchantCaravan;
   if (!caravan) return world.villages[0] ?? null;
+  if (caravan.targetVillageId) {
+    const explicit = world.villages.find((v) => v.id === caravan.targetVillageId);
+    if (explicit) return explicit;
+  }
   return (
     getAgentVillage(world, { x: caravan.anchorX, y: caravan.anchorY }) ??
     world.villages[0] ??
@@ -366,12 +504,16 @@ export function spawnMerchantCaravan(
   emitEvent?: CaravanEventEmitter,
   startParked = false
 ): MerchantCaravanState | null {
-  const spot = findCaravanParkingSpot(world, rng);
+  const entryVillage = pickCaravanTargetVillage(world, rng);
+  const spot = findCaravanParkingSpot(world, rng, entryVillage);
   if (!spot) return null;
 
-  const stayDays =
-    CARAVAN_STAY_MIN_DAYS +
-    Math.floor(rng() * (CARAVAN_STAY_MAX_DAYS - CARAVAN_STAY_MIN_DAYS + 1));
+  const routeVillageIds = buildCaravanRoute(world, entryVillage);
+  const isMultiStop = routeVillageIds.length > 1;
+  const stayDays = isMultiStop
+    ? CARAVAN_STAY_MIN_DAYS
+    : CARAVAN_STAY_MIN_DAYS +
+      Math.floor(rng() * (CARAVAN_STAY_MAX_DAYS - CARAVAN_STAY_MIN_DAYS + 1));
   const merchantName =
     CARAVAN_MERCHANT_NAMES[Math.floor(rng() * CARAVAN_MERCHANT_NAMES.length)];
 
@@ -413,6 +555,7 @@ export function spawnMerchantCaravan(
     ...(rng() < 0.65 ? { arcaneCrystal: 1 + Math.floor(rng() * 2) } : {}),
   };
 
+  const firstStopVillageId = routeVillageIds[0] ?? entryVillage?.id;
   const initialFacing: 1 | -1 = spot.x >= spawnX ? 1 : -1;
   const caravan: MerchantCaravanState = {
     id: `caravan_${world.nextId++}`,
@@ -430,9 +573,13 @@ export function spawnMerchantCaravan(
     craftedStock: buildCaravanCraftedOffer(world, rng),
     materialsOffer,
     medicineOffer: 1 + Math.floor(rng() * 3),
+    potionOffer: 2 + (world.nextId % 2),
     fogMapOffer: 1,
+    fogMapsOfferedThisTour: 1,
     specialItem: rng() < 0.55 ? rollSpecialItem(world, rng) : null,
     lastTradeDay: -1,
+    ...(firstStopVillageId ? { targetVillageId: firstStopVillageId } : {}),
+    ...(routeVillageIds.length > 0 ? { routeVillageIds, routeIndex: 0 } : {}),
     ...(hasTradeRoad
       ? {
           roadIndex: initialRoadIndex,
@@ -447,6 +594,18 @@ export function spawnMerchantCaravan(
     travelerWalkPhase: 0,
     ambushActive: false,
   };
+
+  if (routeVillageIds.length > 0) {
+    const prevHistory = world.lastCaravanVisitedIds ?? [];
+    const routeSet = new Set(routeVillageIds);
+    world.lastCaravanVisitedIds = [
+      ...prevHistory.filter((id) => !routeSet.has(id)),
+      ...routeVillageIds,
+    ].slice(-16);
+  }
+  if (startParked) {
+    caravanVisitedStopsByRef.set(caravan, 1);
+  }
 
   world.merchantCaravan = caravan;
   world.lastCaravanDay = world.time.totalDays;
@@ -475,7 +634,7 @@ export function maybeSpawnMerchantCaravan(
       world.merchantCaravan.travelerAlive === false &&
       world.time.totalDays >= Math.max(world.merchantCaravan.departDay, world.merchantCaravan.arrivedDay + 2)
     ) {
-      world.merchantCaravan = null;
+      finishCaravanTour(world, world.merchantCaravan);
     } else {
       return null;
     }
@@ -695,7 +854,7 @@ export function sellSurplusToCaravan(
     treasurerMod.buybackBonusRatio
   );
   for (const ag of world.agents) {
-    if (!ag.alive || ag.species !== 'human') continue;
+    if (!ag.alive || ag.species !== 'human' || (ag.villageId || village.id) !== village.id) continue;
     const lootQty = ag.bag?.dungeonLoot ?? 0;
     if (lootQty <= 0 || caravan.coins < treasureBuyPrice) continue;
     const toSell = Math.min(lootQty, Math.floor(caravan.coins / treasureBuyPrice));
@@ -772,9 +931,9 @@ export function tradeVillageWithCaravan(
 
   const treasurerMod = getTreasurerCaravanModifiers(world, village.id);
 
-  // 2. Compra de Mapa da Névoa pela barraquinha ou adulto mais próspero
+  // 2. Compra de Mapa da Névoa pela barraquinha ou adulto mais próspero da vila alvo
   if (caravan.fogMapOffer > 0) {
-    const targetVillageId = stall?.villageId ?? world.villages[0]?.id;
+    const targetVillageId = stall?.villageId ?? village.id;
     const mapBuyer =
       stall &&
       (stall.stallCoins ?? 0) >=
@@ -790,7 +949,7 @@ export function tradeVillageWithCaravan(
                 a.alive &&
                 a.species === 'human' &&
                 a.lifeStage !== 'child' &&
-                (!targetVillageId || (a.villageId || world.villages[0]?.id) === targetVillageId)
+                (a.villageId || village.id) === targetVillageId
             )
             .sort((a, b) => (b.coins ?? 0) - (a.coins ?? 0))[0];
     if (mapBuyer) {
@@ -858,13 +1017,14 @@ export function tradeVillageWithCaravan(
       );
 
       const strictProficiency = getWorldRules(world).strictClassProficiency;
-      // Tenta primeiro um herói adulto que cumpra `canEquip` e tenha moedas
+      // Tenta primeiro um herói adulto da vila atual que cumpra `canEquip` e tenha moedas
       const hero = world.agents
         .filter(
           (a) =>
             a.alive &&
             a.species === 'human' &&
             a.lifeStage !== 'child' &&
+            (a.villageId || village.id) === village.id &&
             (a.coins ?? 0) >= itemPrice &&
             canEquip(a, item, { strictClassProficiency: strictProficiency }).ok
         )
@@ -1051,10 +1211,226 @@ export function tradeAgentWithCaravan(
   return { traded, coinsDelta, summary };
 }
 
+function getCaravanVisitedStopCount(
+  world: WorldState,
+  caravan: MerchantCaravanState
+): number {
+  const recorded = caravanVisitedStopsByRef.get(caravan);
+  if (recorded !== undefined) return recorded;
+  const route = caravan.routeVillageIds ?? [];
+  if (route.length === 0) return 1;
+  const idx = Math.max(0, Math.min(route.length - 1, caravan.routeIndex ?? 0));
+  let count = 0;
+  for (let i = 0; i <= idx; i++) {
+    if (isVillageLivingForCaravan(world, route[i])) count++;
+  }
+  return Math.max(1, count);
+}
+
+function finishCaravanTour(world: WorldState, caravan: MerchantCaravanState): void {
+  const visitedCount = getCaravanVisitedStopCount(world, caravan);
+  world.lastCaravanDay = world.time.totalDays;
+  if (visitedCount >= 3) {
+    world.lastCaravanCooldownExtraDays = 2;
+  } else {
+    delete world.lastCaravanCooldownExtraDays;
+  }
+  caravanStallByRef.delete(caravan);
+  caravanAmbushTimerByRef.delete(caravan);
+  caravanAmbushedLegByRef.delete(caravan);
+  caravanVisitedStopsByRef.delete(caravan);
+  world.merchantCaravan = null;
+}
+
+const RESTOCK_MATERIALS_ORDER: readonly BiomeMaterialId[] = [
+  'ironOre',
+  'hardwood',
+  'granite',
+  'arcaneCrystal',
+];
+
+function restockCaravanOnRouteStop(
+  world: WorldState,
+  caravan: MerchantCaravanState,
+  routeIdx: number
+): void {
+  const restockRng = createRng(
+    world.seed + world.time.totalDays * 173 + routeIdx * 389 + world.nextId
+  );
+
+  // Piso de moedas (nunca soma cumulativa)
+  caravan.coins = Math.max(caravan.coins, 80);
+
+  // Materiais: +1 em cada material abaixo de 2 (teto 3)
+  if (!caravan.materialsOffer) caravan.materialsOffer = {};
+  for (const matId of RESTOCK_MATERIALS_ORDER) {
+    const cur = caravan.materialsOffer[matId] ?? 0;
+    if (cur < 2) {
+      caravan.materialsOffer[matId] = Math.min(3, cur + 1);
+    }
+  }
+  for (const matId of Object.keys(caravan.materialsOffer) as BiomeMaterialId[]) {
+    if (RESTOCK_MATERIALS_ORDER.includes(matId)) continue;
+    const cur = caravan.materialsOffer[matId] ?? 0;
+    if (cur < 2) {
+      caravan.materialsOffer[matId] = Math.min(3, cur + 1);
+    }
+  }
+
+  // Remédios: reposição conservadora até teto 2
+  caravan.medicineOffer = Math.min(2, (caravan.medicineOffer ?? 0) + 1);
+  // Poções de cura: reposição conservadora até teto 3 por parada
+  caravan.potionOffer = Math.min(CARAVAN_MAX_POTION_OFFER, (caravan.potionOffer ?? 0) + 1);
+
+  // Item forjado: repõe 1 item apenas se o estoque estiver zerado (sem specialItem extra)
+  if (caravan.craftedStock.length === 0) {
+    const offerPool = buildCaravanCraftedOffer(world, restockRng);
+    if (offerPool.length > 0) {
+      caravan.craftedStock = [offerPool[0]];
+    }
+  }
+
+  // Mapas da Névoa: teto rígido de 2 mapas por tour inteiro (1 inicial + 1 na metade se o 1º foi vendido)
+  const totalStops = caravan.routeVillageIds?.length ?? 1;
+  const halfwayIdx = Math.max(1, Math.floor(totalStops / 2));
+  const offeredSoFar = caravan.fogMapsOfferedThisTour ?? (caravan.fogMapOffer > 0 ? 1 : 1);
+  if (
+    routeIdx >= halfwayIdx &&
+    caravan.fogMapOffer === 0 &&
+    offeredSoFar < CARAVAN_MAX_FOG_MAPS_PER_TOUR
+  ) {
+    caravan.fogMapOffer = 1;
+    caravan.fogMapsOfferedThisTour = offeredSoFar + 1;
+  } else {
+    caravan.fogMapsOfferedThisTour = offeredSoFar;
+  }
+}
+
+function getCaravanEdgeExitTarget(
+  world: WorldState,
+  anchorX: number,
+  anchorY: number
+): { x: number; y: number } {
+  const minX = 76;
+  const maxX = world.map.width - 76;
+  const minY = MOUNTAIN_BAND_Y + 48;
+  const maxY = world.map.height - 76;
+  const dLeft = Math.max(0, anchorX - minX);
+  const dRight = Math.max(0, maxX - anchorX);
+  const dTop = Math.max(0, anchorY - minY);
+  const dBottom = Math.max(0, maxY - anchorY);
+  const minEdge = Math.min(dLeft, dRight, dTop, dBottom);
+  let ex = anchorX;
+  let ey = anchorY;
+  if (minEdge === dLeft) ex = Math.max(minX, anchorX - 430);
+  else if (minEdge === dRight) ex = Math.min(maxX, anchorX + 430);
+  else if (minEdge === dTop) ey = Math.max(minY, anchorY - 430);
+  else ey = Math.min(maxY, anchorY + 430);
+  return { x: ex, y: ey };
+}
+
+function prepareCaravanDeparture(
+  world: WorldState,
+  caravan: MerchantCaravanState,
+  emitEvent?: CaravanEventEmitter
+): void {
+  const road = world.map.tradeRoad;
+  const hasRoad = Boolean(road && road.length >= 3);
+  caravan.phase = 'departing';
+  caravanStallByRef.delete(caravan);
+  if (hasRoad && road) {
+    const parkIdx = findClosestTradeRoadIndex(world, caravan.anchorX, caravan.anchorY);
+    const distToRoad =
+      parkIdx >= 0
+        ? Math.hypot(road[parkIdx].x - caravan.anchorX, road[parkIdx].y - caravan.anchorY)
+        : Infinity;
+    if (parkIdx >= 0 && distToRoad <= 700) {
+      const dir = caravan.roadDirection ?? (parkIdx < road.length - 1 ? 1 : -1);
+      caravan.roadDirection = dir;
+      caravan.roadIndex = Math.max(0, Math.min(road.length - 1, parkIdx + dir));
+    } else {
+      caravan.roadIndex = -1;
+    }
+  } else {
+    caravan.roadIndex = -1;
+  }
+  emitEvent?.(
+    'trade',
+    `A Caravana de ${caravan.merchantName} levantou acampamento e segue viagem de volta.`,
+    { x: caravan.x, y: caravan.y }
+  );
+}
+
+function advanceCaravanToNextStopOrDepart(
+  world: WorldState,
+  caravan: MerchantCaravanState,
+  hasActiveEscort: boolean,
+  emitEvent?: CaravanEventEmitter
+): void {
+  const route = caravan.routeVillageIds ?? [];
+  const curIdx = caravan.routeIndex ?? 0;
+
+  for (let nextIdx = curIdx + 1; nextIdx < route.length; nextIdx++) {
+    const nextVillageId = route[nextIdx];
+    if (!isVillageLivingForCaravan(world, nextVillageId)) continue;
+    const nextVillage = world.villages.find((v) => v.id === nextVillageId);
+    if (!nextVillage) continue;
+    const spotRng = createRng(
+      world.seed + world.time.totalDays * 97 + (nextIdx + 1) * 313 + world.nextId
+    );
+    const spot = findCaravanParkingSpot(world, spotRng, nextVillage);
+    if (!spot) continue;
+
+    caravan.routeIndex = nextIdx;
+    caravan.targetVillageId = nextVillage.id;
+    caravan.anchorX = spot.x;
+    caravan.anchorY = spot.y;
+    caravan.roadIndex = -1;
+    caravan.phase = 'arriving';
+    caravanStallByRef.delete(caravan);
+    if (!hasActiveEscort) {
+      caravan.escortPartyId = null;
+      caravan.markupMultiplier = CARAVAN_DEFAULT_MARKUP;
+    }
+    emitEvent?.(
+      'trade',
+      `A Caravana de ${caravan.merchantName} partiu rumo a ${nextVillage.name} (Parada ${nextIdx + 1}/${route.length}).`,
+      { x: caravan.x, y: caravan.y }
+    );
+    return;
+  }
+
+  prepareCaravanDeparture(world, caravan, emitEvent);
+}
+
+function stepCaravanOffRoad(
+  caravan: MerchantCaravanState,
+  targetX: number,
+  targetY: number,
+  speed: number,
+  dt: number,
+  world: WorldState
+): void {
+  const proxy = {
+    x: caravan.x,
+    y: caravan.y,
+    vx: 0,
+    vy: 0,
+    facing: caravan.facing,
+    walkPhase: caravan.travelerWalkPhase ?? 0,
+  };
+  moveEntityTowardWithBridge(proxy, targetX, targetY, speed, dt, world);
+  caravan.x = proxy.x;
+  caravan.y = proxy.y;
+  caravan.facing = proxy.facing;
+  caravan.travelerFacing = proxy.facing;
+  caravan.travelerWalkPhase = proxy.walkPhase;
+}
+
 /**
- * Emboscada rara e calibrada na Estrada Comercial durante `arriving` ou `departing`.
- * Spawna 2–3 ameaças T1–T2 (lobos/slimes ou invasores goblins — nunca T3/Chefe) e cria contrato
- * de escolta de emergência na Guilda dos Aventureiros.
+ * Emboscada rara e calibrada na Estrada Comercial ou em trechos inter-vilas durante `arriving` ou `departing`.
+ * Spawna 2–3 ameaças T1–T2 (lobos/slimes ou invasores goblins/bandidos — nunca T3/Chefe) e cria contrato
+ * de escolta de emergência na Guilda concluída mais próxima.
  */
 export function tryTriggerCaravanAmbush(
   world: WorldState,
@@ -1072,11 +1448,30 @@ export function tryTriggerCaravanAmbush(
     return { triggered: false, ambusherCount: 0 };
   }
 
+  const legIdx = caravan.routeIndex ?? 0;
+  const closestGuild = findClosestCompletedGuild(world, caravan.x, caravan.y);
+
   if (!force) {
     if (world.time.totalDays < 10) return { triggered: false, ambusherCount: 0 };
     const aliveHumans = world.agents.filter((a) => a.alive && a.species === 'human').length;
     if (aliveHumans < 7) return { triggered: false, ambusherCount: 0 };
-    if (world.time.totalDays - (caravan.ambushedDay ?? -999) < 4) {
+    if (world.time.totalDays - (caravan.ambushedDay ?? -999) < CARAVAN_AMBUSH_COOLDOWN_DAYS) {
+      return { triggered: false, ambusherCount: 0 };
+    }
+    if (caravanAmbushedLegByRef.get(caravan) === legIdx) {
+      return { triggered: false, ambusherCount: 0 };
+    }
+    if (!closestGuild || closestGuild.dist > CARAVAN_AMBUSH_MAX_GUILD_DIST) {
+      return { triggered: false, ambusherCount: 0 };
+    }
+    const hasTier3OrBossNearby = (world.monsters ?? []).some(
+      (m) =>
+        m.state !== 'dead' &&
+        m.hp > 0 &&
+        (m.dangerTier >= 3 || m.isBoss) &&
+        Math.hypot(m.x - caravan.x, m.y - caravan.y) <= CARAVAN_AMBUSH_T3_EXCLUSION_RADIUS
+    );
+    if (hasTier3OrBossNearby) {
       return { triggered: false, ambusherCount: 0 };
     }
     const chance = Math.min(0.18, 0.065 * getCrisisProbabilityMultiplier(world));
@@ -1164,6 +1559,8 @@ export function tryTriggerCaravanAmbush(
   caravan.travelerHp = caravan.travelerHp ?? 36;
   caravan.travelerMaxHp = caravan.travelerMaxHp ?? 36;
   caravan.travelerCombatCooldown = 0.6;
+  caravanAmbushedLegByRef.set(caravan, legIdx);
+  caravanAmbushTimerByRef.set(caravan, 0);
 
   emitEvent?.(
     'raid',
@@ -1171,9 +1568,9 @@ export function tryTriggerCaravanAmbush(
     { x: caravan.x, y: caravan.y }
   );
 
-  // Gera contrato automático de escolta na Guilda e tenta despachar um grupo imediatamente
+  // Gera contrato automático de escolta na Guilda concluída mais próxima e tenta despachar grupo
   let escortQuestId: string | undefined;
-  const guild = world.structures.find((s) => s.kind === 'adventurer_guild' && s.complete);
+  const guild = closestGuild?.guild;
   if (guild) {
     if (!Array.isArray(world.guildQuests)) {
       world.guildQuests = [];
@@ -1184,6 +1581,9 @@ export function tryTriggerCaravanAmbush(
     if (existing) {
       existing.targetX = caravan.x;
       existing.targetY = caravan.y;
+      if (!existing.villageId && guild.villageId) {
+        existing.villageId = guild.villageId;
+      }
       escortQuestId = existing.id;
     } else {
       escortQuestId = `quest_escort_${world.nextId++}`;
@@ -1201,6 +1601,7 @@ export function tryTriggerCaravanAmbush(
         expiresDay: world.time.totalDays + 3,
         status: 'open',
         source: 'auto',
+        ...(guild.villageId ? { villageId: guild.villageId } : {}),
       });
     }
     formAdventurerParty(world, rng, emitEvent);
@@ -1210,8 +1611,8 @@ export function tryTriggerCaravanAmbush(
 }
 
 /**
- * Atualiza a movimentação contínua pela Estrada Comercial (`arriving -> parked -> departing`),
- * a presença física do viajante e eventual combate de emboscada.
+ * Atualiza a movimentação contínua pela Estrada Comercial e trechos inter-vilas (`arriving -> parked -> departing`),
+ * a presença física do viajante, watchdog anti-travamento e eventual combate de emboscada.
  */
 export function stepMerchantCaravan(
   world: WorldState,
@@ -1225,13 +1626,15 @@ export function stepMerchantCaravan(
   // Após encerrar o prazo de permanência, é removida para não causar softlock de caravanas futuras.
   if (caravan.travelerAlive === false) {
     caravan.ambushActive = false;
+    caravanAmbushTimerByRef.delete(caravan);
+    caravanStallByRef.delete(caravan);
     if (world.time.totalDays >= Math.max(caravan.departDay, caravan.arrivedDay + 2)) {
       emitEvent?.(
         'trade',
         `A carroça abandonada de ${caravan.merchantName} foi recolhida da Estrada Comercial.`,
         { x: caravan.x, y: caravan.y }
       );
-      world.merchantCaravan = null;
+      finishCaravanTour(world, caravan);
     }
     return;
   }
@@ -1239,10 +1642,18 @@ export function stepMerchantCaravan(
   // Sincroniza desconto de escolta (1.2 -> 1.0 quando há grupo da Guilda escoltando)
   const hasActiveEscort = syncCaravanEscortMarkup(world);
 
-  // Combate de emboscada na estrada: caravana para e o viajante (+ escolta se houver) se defende
+  // Combate de emboscada: caravana para e o viajante (+ escolta se houver) se defende até conter ou romper cerco
   if (caravan.ambushActive) {
+    const nextAmbushElapsed = (caravanAmbushTimerByRef.get(caravan) ?? 0) + dt;
+    caravanAmbushTimerByRef.set(caravan, nextAmbushElapsed);
+
     const nearbyMonsters = (world.monsters ?? []).filter(
-      (m) => m.state !== 'dead' && m.hp > 0 && Math.hypot(m.x - caravan.x, m.y - caravan.y) <= 260
+      (m) =>
+        m.state !== 'dead' &&
+        m.hp > 0 &&
+        m.dangerTier <= 2 &&
+        !m.isBoss &&
+        Math.hypot(m.x - caravan.x, m.y - caravan.y) <= 260
     );
     const nearbyGoblins = world.agents.filter(
       (g) =>
@@ -1259,11 +1670,19 @@ export function stepMerchantCaravan(
         Math.hypot(b.x - caravan.x, b.y - caravan.y) <= 260
     );
 
-    if (nearbyMonsters.length === 0 && nearbyGoblins.length === 0 && nearbyBandits.length === 0) {
+    if (
+      (nearbyMonsters.length === 0 && nearbyGoblins.length === 0 && nearbyBandits.length === 0) ||
+      nextAmbushElapsed >= CARAVAN_AMBUSH_TIMEOUT_SEC
+    ) {
       caravan.ambushActive = false;
+      caravanAmbushTimerByRef.delete(caravan);
+      caravanStallByRef.delete(caravan);
+      const brokeOut = nextAmbushElapsed >= CARAVAN_AMBUSH_TIMEOUT_SEC;
       emitEvent?.(
         'trade',
-        `A emboscada contra ${caravan.merchantName} foi contida e a caravana retomou a viagem!`,
+        brokeOut
+          ? `A Caravana de ${caravan.merchantName} conseguiu romper o cerco e seguiu viagem!`
+          : `A emboscada contra ${caravan.merchantName} foi contida e a caravana retomou a viagem!`,
         { x: caravan.x, y: caravan.y }
       );
     } else {
@@ -1335,6 +1754,7 @@ export function stepMerchantCaravan(
         if (caravan.travelerHp <= 0) {
           caravan.travelerAlive = false;
           caravan.ambushActive = false;
+          caravanAmbushTimerByRef.delete(caravan);
           emitEvent?.(
             'death',
             `${caravan.merchantName} caiu em uma emboscada na Estrada Comercial! A carroça ficou parada na estrada.`,
@@ -1351,13 +1771,21 @@ export function stepMerchantCaravan(
   const hasRoad = Boolean(road && road.length >= 3);
 
   if (caravan.phase === 'arriving') {
+    const routeIdx = caravan.routeIndex ?? 0;
     const parkIdx = hasRoad ? findClosestTradeRoadIndex(world, caravan.anchorX, caravan.anchorY) : -1;
     const dir = caravan.roadDirection ?? 1;
     let targetX = caravan.anchorX;
     let targetY = caravan.anchorY;
     let advancingWaypoint = false;
 
-    if (hasRoad && road && parkIdx >= 0 && typeof caravan.roadIndex === 'number') {
+    if (
+      routeIdx === 0 &&
+      hasRoad &&
+      road &&
+      parkIdx >= 0 &&
+      typeof caravan.roadIndex === 'number' &&
+      caravan.roadIndex >= 0
+    ) {
       const idx = Math.max(0, Math.min(road.length - 1, caravan.roadIndex));
       const reachedParkWaypoint =
         (dir === 1 && idx >= parkIdx) || (dir === -1 && idx <= parkIdx);
@@ -1371,34 +1799,75 @@ export function stepMerchantCaravan(
     const dx = targetX - caravan.x;
     const dy = targetY - caravan.y;
     const dist = Math.hypot(dx, dy);
-    if (dist <= 10) {
+    if (dist <= 14) {
       caravan.x = targetX;
       caravan.y = targetY;
       if (advancingWaypoint && hasRoad && road && typeof caravan.roadIndex === 'number') {
         caravan.roadIndex = Math.max(0, Math.min(road.length - 1, caravan.roadIndex + dir));
+        caravanStallByRef.delete(caravan);
       } else {
         caravan.x = caravan.anchorX;
         caravan.y = caravan.anchorY;
         caravan.phase = 'parked';
-        if (parkIdx >= 0) caravan.roadIndex = parkIdx;
+        caravan.arrivedDay = world.time.totalDays;
+        caravanStallByRef.delete(caravan);
+        const totalStops = caravan.routeVillageIds?.length ?? 1;
+        if (totalStops > 1) {
+          caravan.departDay = world.time.totalDays + CARAVAN_STAY_MIN_DAYS;
+        }
+        caravanVisitedStopsByRef.set(
+          caravan,
+          Math.max(caravanVisitedStopsByRef.get(caravan) ?? 0, 1) + (routeIdx > 0 ? 1 : 0)
+        );
+        if (routeIdx > 0) {
+          restockCaravanOnRouteStop(world, caravan, routeIdx);
+        }
+        if (routeIdx === 0 && hasRoad && parkIdx >= 0) {
+          caravan.roadIndex = parkIdx;
+        }
+        const stopVillage = getCaravanTargetVillage(world);
+        const stopLabel = totalStops > 1 ? ` (Parada ${routeIdx + 1}/${totalStops})` : '';
+        emitEvent?.(
+          'trade',
+          stopVillage
+            ? `A Caravana de ${caravan.merchantName} chegou em ${stopVillage.name}${stopLabel}!`
+            : `A Caravana de ${caravan.merchantName} estacionou${stopLabel}!`,
+          { x: caravan.x, y: caravan.y }
+        );
       }
-    } else if (!hasRoad) {
-      const proxy = {
-        x: caravan.x,
-        y: caravan.y,
-        vx: 0,
-        vy: 0,
-        facing: caravan.facing,
-        walkPhase: caravan.travelerWalkPhase ?? 0,
+      return;
+    }
+
+    const moveSpeed =
+      routeIdx >= 1 || dist > 900 ? CARAVAN_INTER_VILLAGE_SPEED : CARAVAN_MOVE_SPEED;
+
+    let stall = caravanStallByRef.get(caravan);
+    if (!stall) {
+      stall = {
+        anchorX: caravan.x,
+        anchorY: caravan.y,
+        bestTargetDist: dist,
+        checkElapsed: 0,
+        totalStalled: 0,
+        detourTimer: 0,
+        detourSign: 1,
+        detourAngleRad: Math.PI / 3,
       };
-      moveEntityTowardWithBridge(proxy, targetX, targetY, CARAVAN_MOVE_SPEED, dt, world);
-      caravan.x = proxy.x;
-      caravan.y = proxy.y;
-      caravan.facing = proxy.facing;
-      caravan.travelerFacing = proxy.facing;
-      caravan.travelerWalkPhase = proxy.walkPhase;
-    } else {
-      const step = Math.min(dist, CARAVAN_MOVE_SPEED * dt);
+      caravanStallByRef.set(caravan, stall);
+    }
+
+    if (stall.detourTimer > 0) {
+      stall.detourTimer = Math.max(0, stall.detourTimer - dt);
+      const baseAngle = Math.atan2(dy, dx);
+      const detourAngle = baseAngle + stall.detourSign * stall.detourAngleRad;
+      const detourX = Math.max(64, Math.min(world.map.width - 64, caravan.x + Math.cos(detourAngle) * 180));
+      const detourY = Math.max(
+        MOUNTAIN_BAND_Y + 32,
+        Math.min(world.map.height - 64, caravan.y + Math.sin(detourAngle) * 180)
+      );
+      stepCaravanOffRoad(caravan, detourX, detourY, moveSpeed, dt, world);
+    } else if (advancingWaypoint) {
+      const step = Math.min(dist, moveSpeed * dt);
       caravan.x += (dx / dist) * step;
       caravan.y += (dy / dist) * step;
       if (Math.abs(dx) > 1) {
@@ -1406,91 +1875,162 @@ export function stepMerchantCaravan(
         caravan.travelerFacing = caravan.facing;
       }
       caravan.travelerWalkPhase = (caravan.travelerWalkPhase ?? 0) + step * 0.19;
+    } else {
+      // Todo trecho fora da tradeRoad (trecho final após parkIdx e todas as pernas routeIndex >= 1) usa ponte/desvio seguro
+      stepCaravanOffRoad(caravan, targetX, targetY, moveSpeed, dt, world);
+    }
+
+    stall.checkElapsed += dt;
+    if (stall.checkElapsed >= CARAVAN_STALL_CHECK_SEC) {
+      const moved = Math.hypot(caravan.x - stall.anchorX, caravan.y - stall.anchorY);
+      const currentDist = Math.hypot(targetX - caravan.x, targetY - caravan.y);
+      stall.anchorX = caravan.x;
+      stall.anchorY = caravan.y;
+      const madeProgress =
+        moved >= CARAVAN_STALL_MIN_MOVE_PX &&
+        (stall.totalStalled === 0 || currentDist <= stall.bestTargetDist - 24);
+      if (!madeProgress) {
+        stall.totalStalled += stall.checkElapsed;
+        stall.checkElapsed = 0;
+        if (stall.totalStalled > CARAVAN_STALL_SKIP_SEC) {
+          advanceCaravanToNextStopOrDepart(world, caravan, hasActiveEscort, emitEvent);
+          return;
+        }
+        stall.detourTimer = CARAVAN_STALL_DETOUR_SEC;
+        stall.detourSign = stall.detourSign === 1 ? -1 : 1;
+        stall.detourAngleRad =
+          stall.detourAngleRad < Math.PI * 0.4 ? Math.PI / 2 : Math.PI / 3;
+      } else {
+        stall.checkElapsed = 0;
+        stall.totalStalled = 0;
+        stall.bestTargetDist = Math.min(stall.bestTargetDist, currentDist);
+      }
     }
     return;
   }
 
   if (caravan.phase === 'parked') {
     if (world.time.totalDays >= caravan.departDay) {
-      caravan.phase = 'departing';
-      if (hasRoad && road) {
-        const parkIdx = findClosestTradeRoadIndex(world, caravan.anchorX, caravan.anchorY);
-        const dir = caravan.roadDirection ?? (parkIdx < road.length - 1 ? 1 : -1);
-        caravan.roadDirection = dir;
-        caravan.roadIndex = Math.max(0, Math.min(road.length - 1, parkIdx + dir));
-      }
-      emitEvent?.(
-        'trade',
-        `A Caravana de ${caravan.merchantName} levantou acampamento e segue viagem pela Estrada Comercial.`,
-        { x: caravan.x, y: caravan.y }
-      );
+      advanceCaravanToNextStopOrDepart(world, caravan, hasActiveEscort, emitEvent);
     }
     return;
   }
 
   if (caravan.phase === 'departing') {
     const dir = caravan.roadDirection ?? caravan.facing;
-    let targetX = caravan.anchorX + (caravan.facing >= 0 ? 280 : -280);
-    let targetY = caravan.anchorY;
-    let usingRoad = false;
+    const usingRoad = Boolean(
+      hasRoad && road && typeof caravan.roadIndex === 'number' && caravan.roadIndex >= 0
+    );
+    const edgeTarget = getCaravanEdgeExitTarget(world, caravan.anchorX, caravan.anchorY);
+    let targetX = edgeTarget.x;
+    let targetY = edgeTarget.y;
 
-    if (hasRoad && road && typeof caravan.roadIndex === 'number') {
+    if (usingRoad && road && typeof caravan.roadIndex === 'number') {
       const idx = Math.max(0, Math.min(road.length - 1, caravan.roadIndex));
       targetX = road[idx].x;
       targetY = road[idx].y;
-      usingRoad = true;
     }
 
     const dx = targetX - caravan.x;
     const dy = targetY - caravan.y;
     const dist = Math.hypot(dx, dy);
     const distFromAnchor = Math.hypot(caravan.x - caravan.anchorX, caravan.y - caravan.anchorY);
-
-    if (
-      distFromAnchor >= 720 ||
+    const atBorder =
       caravan.x < 100 ||
       caravan.x > world.map.width - 100 ||
-      (!usingRoad && dist <= 10)
+      caravan.y < MOUNTAIN_BAND_Y + 56 ||
+      caravan.y > world.map.height - 84;
+
+    if (
+      atBorder ||
+      (usingRoad && distFromAnchor >= 720) ||
+      (!usingRoad && (distFromAnchor >= 420 || dist <= 14))
     ) {
-      world.merchantCaravan = null;
+      finishCaravanTour(world, caravan);
       return;
     }
 
-    if (usingRoad && road && dist <= 12) {
+    if (usingRoad && road && dist <= 14) {
       const nextIdx = (caravan.roadIndex ?? 0) + dir;
       if (nextIdx < 0 || nextIdx >= road.length) {
-        world.merchantCaravan = null;
+        finishCaravanTour(world, caravan);
         return;
       }
       caravan.roadIndex = nextIdx;
+      caravanStallByRef.delete(caravan);
       return;
     }
 
-    if (!usingRoad) {
-      const proxy = {
-        x: caravan.x,
-        y: caravan.y,
-        vx: 0,
-        vy: 0,
-        facing: caravan.facing,
-        walkPhase: caravan.travelerWalkPhase ?? 0,
+    let stall = caravanStallByRef.get(caravan);
+    if (!stall) {
+      stall = {
+        anchorX: caravan.x,
+        anchorY: caravan.y,
+        bestTargetDist: dist,
+        checkElapsed: 0,
+        totalStalled: 0,
+        detourTimer: 0,
+        detourSign: 1,
+        detourAngleRad: Math.PI / 3,
       };
-      moveEntityTowardWithBridge(proxy, targetX, targetY, CARAVAN_MOVE_SPEED, dt, world);
-      caravan.x = proxy.x;
-      caravan.y = proxy.y;
-      caravan.facing = proxy.facing;
-      caravan.travelerFacing = proxy.facing;
-      caravan.travelerWalkPhase = proxy.walkPhase;
-      return;
+      caravanStallByRef.set(caravan, stall);
     }
 
-    const step = Math.min(dist, CARAVAN_MOVE_SPEED * dt);
-    caravan.x += (dx / Math.max(1, dist)) * step;
-    caravan.y += (dy / Math.max(1, dist)) * step;
-    if (Math.abs(dx) > 1) {
-      caravan.facing = dx >= 0 ? 1 : -1;
-      caravan.travelerFacing = caravan.facing;
+    const isInitialOffRoadHopToRoad =
+      usingRoad &&
+      road &&
+      typeof caravan.roadIndex === 'number' &&
+      caravan.roadIndex === findClosestTradeRoadIndex(world, caravan.anchorX, caravan.anchorY) &&
+      dist > 20;
+
+    if (stall.detourTimer > 0) {
+      stall.detourTimer = Math.max(0, stall.detourTimer - dt);
+      const baseAngle = Math.atan2(dy, dx);
+      const detourAngle = baseAngle + stall.detourSign * stall.detourAngleRad;
+      const detourX = Math.max(64, Math.min(world.map.width - 64, caravan.x + Math.cos(detourAngle) * 180));
+      const detourY = Math.max(
+        MOUNTAIN_BAND_Y + 32,
+        Math.min(world.map.height - 64, caravan.y + Math.sin(detourAngle) * 180)
+      );
+      stepCaravanOffRoad(caravan, detourX, detourY, CARAVAN_MOVE_SPEED, dt, world);
+    } else if (!usingRoad || isInitialOffRoadHopToRoad) {
+      stepCaravanOffRoad(caravan, targetX, targetY, CARAVAN_MOVE_SPEED, dt, world);
+    } else {
+      const step = Math.min(dist, CARAVAN_MOVE_SPEED * dt);
+      caravan.x += (dx / Math.max(1, dist)) * step;
+      caravan.y += (dy / Math.max(1, dist)) * step;
+      if (Math.abs(dx) > 1) {
+        caravan.facing = dx >= 0 ? 1 : -1;
+        caravan.travelerFacing = caravan.facing;
+      }
+      caravan.travelerWalkPhase = (caravan.travelerWalkPhase ?? 0) + step * 0.19;
     }
-    caravan.travelerWalkPhase = (caravan.travelerWalkPhase ?? 0) + step * 0.19;
+
+    stall.checkElapsed += dt;
+    if (stall.checkElapsed >= CARAVAN_STALL_CHECK_SEC) {
+      const moved = Math.hypot(caravan.x - stall.anchorX, caravan.y - stall.anchorY);
+      const currentDist = Math.hypot(targetX - caravan.x, targetY - caravan.y);
+      stall.anchorX = caravan.x;
+      stall.anchorY = caravan.y;
+      const madeProgress =
+        moved >= CARAVAN_STALL_MIN_MOVE_PX &&
+        (stall.totalStalled === 0 || currentDist <= stall.bestTargetDist - 24);
+      if (!madeProgress) {
+        stall.totalStalled += stall.checkElapsed;
+        stall.checkElapsed = 0;
+        if (stall.totalStalled > CARAVAN_STALL_SKIP_SEC) {
+          finishCaravanTour(world, caravan);
+          return;
+        }
+        stall.detourTimer = CARAVAN_STALL_DETOUR_SEC;
+        stall.detourSign = stall.detourSign === 1 ? -1 : 1;
+        stall.detourAngleRad =
+          stall.detourAngleRad < Math.PI * 0.4 ? Math.PI / 2 : Math.PI / 3;
+      } else {
+        stall.checkElapsed = 0;
+        stall.totalStalled = 0;
+        stall.bestTargetDist = Math.min(stall.bestTargetDist, currentDist);
+      }
+    }
   }
 }

@@ -1,4 +1,4 @@
-import type { ClanCrest } from '../types/world';
+import type { CivilizedRace, ClanCrest } from '../types/world';
 import { getLoadedSprite, type ProcessedSprite, type SpriteKey } from './spriteAssets';
 
 export type TintMode =
@@ -7,6 +7,7 @@ export type TintMode =
   | 'tunic_soft'
   | 'blade_material'
   | 'shield_crest'
+  | 'realm_crest'
   | 'cape_clan'
   | 'outfit_clan'
   | 'puddle_tint'
@@ -67,6 +68,8 @@ function finalizeGpuTintCanvas(
   out.height = h;
   const octx = out.getContext('2d');
   if (!octx) return null;
+  octx.imageSmoothingEnabled = true;
+  octx.imageSmoothingQuality = 'high';
   octx.drawImage(scratch, 0, 0, w, h, 0, 0, w, h);
   if (drawOverlay) drawOverlay(octx);
   return out;
@@ -636,6 +639,41 @@ function tintPetCoatPixels(data: Uint8ClampedArray, target: Rgb): void {
 }
 
 /**
+ * Tinge em cache O(1) exclusivamente o campo cinzento neutro (baixa saturação/croma)
+ * dos escudos raciais de reinos (`realm_crest_human` / `elf` / `dwarf` / `orc`),
+ * preservando intactos o contorno `#3b2f24` e todos os detalhes quentes de ouro,
+ * champanhe, bronze, couro e marfim.
+ */
+function tintRealmCrestPixels(data: Uint8ClampedArray, target: Rgb): void {
+  for (let p = 0; p < data.length; p += 4) {
+    if (data[p + 3] < 20) continue;
+
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    const chroma = maxC - minC;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+    if (chroma > 18 || lum < 75 || lum > 220) continue;
+
+    const chromaFade = chroma <= 12 ? 1 : (18 - chroma) / 6;
+    const lumFade = lum >= 92 ? 1 : (lum - 75) / 17;
+    const shade = Math.max(0.54, Math.min(1.18, lum / 172));
+    const mix = 0.90 * chromaFade * lumFade;
+
+    const tr = clampByte(target.r * shade);
+    const tg = clampByte(target.g * shade);
+    const tb = clampByte(target.b * shade);
+
+    data[p] = clampByte(r * (1 - mix) + tr * mix);
+    data[p + 1] = clampByte(g * (1 - mix) + tg * mix);
+    data[p + 2] = clampByte(b * (1 - mix) + tb * mix);
+  }
+}
+
+/**
  * Retorna a versão tintada em cache O(1) para um sprite do Paper Doll.
  * Caso o sprite ainda não tenha carregado ou o ambiente não tenha Canvas DOM, retorna null.
  */
@@ -689,6 +727,8 @@ export function getTintedAgentSprite(
       tintBladeMaterialPixels(raw, target);
     } else if (mode === 'shield_crest') {
       tintShieldCrestPixels(raw, base.width, base.height, target);
+    } else if (mode === 'realm_crest') {
+      tintRealmCrestPixels(raw, target);
     } else if (mode === 'cape_clan') {
       tintCapeClanPixels(raw, target);
     } else if (mode === 'outfit_clan') {
@@ -724,6 +764,25 @@ export function getTintedAgentSprite(
 
   setTintCacheEntry(cacheKey, processed);
   return processed;
+}
+
+const REALM_CREST_SPRITE_BY_RACE: Readonly<Record<CivilizedRace, SpriteKey>> = {
+  human: 'realm_crest_human',
+  elf: 'realm_crest_elf',
+  dwarf: 'realm_crest_dwarf',
+  orc: 'realm_crest_orc',
+};
+
+/**
+ * Retorna em cache O(1) o escudo pintado do reino já tingido na cor primária do reino,
+ * ou `null` enquanto o sprite lazy ainda carrega/decodifica.
+ */
+export function getRealmCrestSprite(
+  race: CivilizedRace,
+  primaryHex: string
+): ProcessedSprite | null {
+  const key = REALM_CREST_SPRITE_BY_RACE[race] ?? 'realm_crest_human';
+  return getTintedAgentSprite(key, 'realm_crest', primaryHex);
 }
 
 function buildClanShieldPath(ctx: CanvasRenderingContext2D, shield: ClanCrest['shield']): void {

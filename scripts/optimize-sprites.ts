@@ -106,6 +106,20 @@ const MAX_DIM_256_BASENAMES = new Set([
   'pet_cat',
   'pet_fox',
   'trade_cart',
+  'statue_lost_god_light',
+  'statue_lost_god_flame',
+  'statue_lost_god_nature',
+  'statue_lost_god_shadow',
+]);
+
+/**
+ * Sprites compactos que usam teto `maxDim = 128` (escudos raciais de reinos).
+ */
+const MAX_DIM_128_BASENAMES = new Set([
+  'realm_crest_human',
+  'realm_crest_elf',
+  'realm_crest_dwarf',
+  'realm_crest_orc',
 ]);
 
 /**
@@ -572,7 +586,11 @@ async function optimizeSingleSprite(filePath: string): Promise<OptimizeResult> {
   const relPosix = path.relative(SPRITES_ROOT, filePath).split(path.sep).join('/');
   const isAgentPaperDoll = relPosix.startsWith('agents/');
   const baseName = path.basename(filePath, path.extname(filePath));
-  const maxDim = isAgentPaperDoll || MAX_DIM_256_BASENAMES.has(baseName) ? 256 : 512;
+  const maxDim = MAX_DIM_128_BASENAMES.has(baseName)
+    ? 128
+    : isAgentPaperDoll || MAX_DIM_256_BASENAMES.has(baseName)
+      ? 256
+      : 512;
   // Auto-Trim LIGADO também em agents/ para maximizar nitidez dentro de 256px + tabela de âncoras
   const autoTrim = true;
 

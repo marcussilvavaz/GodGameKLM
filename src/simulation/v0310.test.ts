@@ -217,9 +217,10 @@ test('v0.31.0: save 5x5 no Dia 1 fica < 400 KB, faz round-trip completo e coexis
 
   // Medição limpa do Dia 1 antes de mutações extras
   const day1Serialized = serializeWorldSave(world5);
+  assert.equal(day1Serialized.bytes, day1Serialized.json.length * 2, 'bytes deve medir UTF-16 (json.length * 2)');
   assert.ok(
-    day1Serialized.bytes < 400 * 1024,
-    `save 5x5 do Dia 1 (${Math.round(day1Serialized.bytes / 1024)} KB) deve ficar abaixo de 400 KB`
+    day1Serialized.json.length < 400 * 1024,
+    `save 5x5 do Dia 1 (${Math.round(day1Serialized.json.length / 1024)}K chars / ${Math.round(day1Serialized.bytes / 1024)} KB UTF-16) deve ficar abaixo de 400K chars`
   );
 
   // Marca 11 chunks reivindicados incluindo (4,4) e revela névoa + trilha lá para validar round-trip

@@ -14,7 +14,7 @@ import {
   createRng,
   getChunkBiomeAt,
   isBridgeActive,
-  isPointInCentralChunk,
+  isPointInAnyVillageChunk,
   isPointInWater,
   isPointNearTradeRoad,
   moveEntityTowardWithBridge,
@@ -156,7 +156,7 @@ export function findDryBanditCampSite(
   const isSiteValid = (x: number, y: number, strictDist: boolean): boolean => {
     if (x < 220 || x > world.map.width - 220) return false;
     if (y < MOUNTAIN_BAND_Y + 160 || y > world.map.height - 220) return false;
-    if (isPointInCentralChunk(x, y, 120, world.map)) return false;
+    if (isPointInAnyVillageChunk(world, x, y, 120)) return false;
     const minDist = strictDist ? BANDIT_CAMP_MIN_VILLAGE_DIST : 740;
     if (getNearestVillageDist(world, x, y) < minDist) return false;
     if (isPointInWater(x, y, world.map, 95)) return false;

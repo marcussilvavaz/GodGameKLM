@@ -253,7 +253,7 @@ export function WorldMenuModal({
             type="button"
             onClick={onClose}
             aria-label="Fechar menu do mundo"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#6B5A49] transition-colors hover:bg-[#EFE4CC] hover:text-[#2D241E] cursor-pointer"
+            className="flex h-11 w-11 lg:h-8 lg:w-8 shrink-0 items-center justify-center rounded-lg text-[#6B5A49] transition-colors hover:bg-[#EFE4CC] hover:text-[#2D241E] cursor-pointer"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -264,7 +264,7 @@ export function WorldMenuModal({
           <button
             type="button"
             onClick={() => setActiveTab('visual')}
-            className={`min-h-[40px] rounded-md px-1 py-1.5 transition-colors cursor-pointer text-center ${
+            className={`min-h-[44px] lg:min-h-[40px] rounded-md px-1 py-1.5 transition-colors cursor-pointer text-center ${
               activeTab === 'visual'
                 ? 'bg-[#FAF5E8] text-[#8E4E14] shadow-xs'
                 : 'text-[#6B5A49] hover:text-[#2D241E]'
@@ -275,7 +275,7 @@ export function WorldMenuModal({
           <button
             type="button"
             onClick={() => setActiveTab('narrador')}
-            className={`min-h-[40px] rounded-md px-1 py-1.5 transition-colors cursor-pointer text-center ${
+            className={`min-h-[44px] lg:min-h-[40px] rounded-md px-1 py-1.5 transition-colors cursor-pointer text-center ${
               activeTab === 'narrador'
                 ? 'bg-[#FAF5E8] text-[#8E4E14] shadow-xs'
                 : 'text-[#6B5A49] hover:text-[#2D241E]'
@@ -286,7 +286,7 @@ export function WorldMenuModal({
           <button
             type="button"
             onClick={() => setActiveTab('regras')}
-            className={`min-h-[40px] rounded-md px-1 py-1.5 transition-colors cursor-pointer text-center ${
+            className={`min-h-[44px] lg:min-h-[40px] rounded-md px-1 py-1.5 transition-colors cursor-pointer text-center ${
               activeTab === 'regras'
                 ? 'bg-[#FAF5E8] text-[#8E4E14] shadow-xs'
                 : 'text-[#6B5A49] hover:text-[#2D241E]'
@@ -297,7 +297,7 @@ export function WorldMenuModal({
           <button
             type="button"
             onClick={() => setActiveTab('mundo')}
-            className={`min-h-[40px] rounded-md px-1 py-1.5 transition-colors cursor-pointer text-center ${
+            className={`min-h-[44px] lg:min-h-[40px] rounded-md px-1 py-1.5 transition-colors cursor-pointer text-center ${
               activeTab === 'mundo'
                 ? 'bg-[#FAF5E8] text-[#8E4E14] shadow-xs'
                 : 'text-[#6B5A49] hover:text-[#2D241E]'

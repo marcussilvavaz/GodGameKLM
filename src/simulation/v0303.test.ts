@@ -17,12 +17,13 @@ import type { ChronicleChapter, Clan } from '../types/world';
 
 test('v0.30.3: compactação de save reduz significativamente o JSON do Dia 1 e omite transitórios zerados', () => {
   const world = createWorldState(42, 'winding_river');
-  const rawBytes = JSON.stringify(world).length;
+  const rawChars = JSON.stringify(world).length;
   const { json, bytes } = serializeWorldSave(world);
 
+  assert.equal(bytes, json.length * 2, 'bytes deve medir UTF-16 (json.length * 2)');
   assert.ok(
-    bytes < rawBytes * 0.65,
-    `Save compactado (${bytes} B) deve ser < 65% do JSON cru (${rawBytes} B)`
+    json.length < rawChars * 0.65,
+    `Save compactado (${json.length} chars) deve ser < 65% do JSON cru (${rawChars} chars)`
   );
 
   const parsedEnvelope = JSON.parse(json);

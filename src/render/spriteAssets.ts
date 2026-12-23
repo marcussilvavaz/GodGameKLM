@@ -317,7 +317,21 @@ export type SpriteKey =
   | 'hat_elf_hood'
   | 'armor_elven_cloak_rigsheet'
   | 'armor_chainmail_rigsheet'
-  | 'armor_orc_hide_rigsheet';
+  | 'armor_orc_hide_rigsheet'
+  // v0.36.8b — Escudos raciais de reinos (carregamento lazy)
+  | 'realm_crest_human'
+  | 'realm_crest_elf'
+  | 'realm_crest_dwarf'
+  | 'realm_crest_orc'
+  // v0.36.10a — 4 estátuas do Deus Perdido e 4 vestes sacerdotais em rigsheet (carregamento lazy)
+  | 'statue_lost_god_light'
+  | 'statue_lost_god_flame'
+  | 'statue_lost_god_nature'
+  | 'statue_lost_god_shadow'
+  | 'robe_priest_light_rigsheet'
+  | 'robe_priest_flame_rigsheet'
+  | 'robe_priest_nature_rigsheet'
+  | 'robe_priest_shadow_rigsheet';
 
 export type ForageVisualPhase = 'full' | 'half' | 'empty';
 
@@ -646,6 +660,20 @@ export const LAZY_SPRITE_FALLBACK_PATHS: Partial<Record<SpriteKey, string>> = {
   armor_elven_cloak_rigsheet: '/assets/characters/armor_elven_cloak_rigsheet.webp',
   armor_chainmail_rigsheet: '/assets/characters/armor_chainmail_rigsheet.webp',
   armor_orc_hide_rigsheet: '/assets/characters/armor_orc_hide_rigsheet.webp',
+  // v0.36.8b — Escudos raciais de reinos (lazy)
+  realm_crest_human: '/sprites/realm_crest_human.webp',
+  realm_crest_elf: '/sprites/realm_crest_elf.webp',
+  realm_crest_dwarf: '/sprites/realm_crest_dwarf.webp',
+  realm_crest_orc: '/sprites/realm_crest_orc.webp',
+  // v0.36.10a — 4 estátuas do Deus Perdido e 4 vestes sacerdotais em rigsheet (lazy)
+  statue_lost_god_light: '/sprites/statue_lost_god_light.webp',
+  statue_lost_god_flame: '/sprites/statue_lost_god_flame.webp',
+  statue_lost_god_nature: '/sprites/statue_lost_god_nature.webp',
+  statue_lost_god_shadow: '/sprites/statue_lost_god_shadow.webp',
+  robe_priest_light_rigsheet: '/assets/characters/robe_priest_light_rigsheet.webp',
+  robe_priest_flame_rigsheet: '/assets/characters/robe_priest_flame_rigsheet.webp',
+  robe_priest_nature_rigsheet: '/assets/characters/robe_priest_nature_rigsheet.webp',
+  robe_priest_shadow_rigsheet: '/assets/characters/robe_priest_shadow_rigsheet.webp',
 };
 
 /**
@@ -733,7 +761,7 @@ export const INTERIOR_HOLE_SPRITES = new Set<SpriteKey>([
   'hat_elf_hood',
 ]);
 
-const MAX_LOADED_SPRITES = 285;
+const MAX_LOADED_SPRITES = 295;
 const loadedSprites = new Map<SpriteKey, ProcessedSprite>();
 const spriteUrls = new Map<SpriteKey, string>();
 const manifestUrls = new Map<SpriteKey, string>();
@@ -782,6 +810,10 @@ function getCutoutScratch(w: number, h: number): {
   }
   if (!cutoutScratchCtx) {
     cutoutScratchCtx = cutoutScratchCanvas.getContext('2d', { willReadFrequently: true });
+    if (cutoutScratchCtx) {
+      cutoutScratchCtx.imageSmoothingEnabled = true;
+      cutoutScratchCtx.imageSmoothingQuality = 'high';
+    }
   }
   if (!cutoutScratchCtx) return null;
   return { canvas: cutoutScratchCanvas, ctx: cutoutScratchCtx };

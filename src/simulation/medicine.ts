@@ -23,6 +23,10 @@ export const HERBALIST_HUT_MIN_POP = 7;
 export const MAX_HERBALIST_HERBS = 12;
 export const MAX_HERBALIST_MEDICINE = 8;
 export const HERBS_PER_MEDICINE = 2;
+export const MAX_HERBALIST_POTIONS = 6;
+export const HERBS_PER_POTION = 2;
+export const MIN_CLINIC_MEDICINE_RESERVE = 2;
+export const BOTICA_POTION_PRICE = 8;
 export const MAGIC_HEAL_COOLDOWN_MIN_SEC = 6;
 export const MAGIC_HEAL_COOLDOWN_MAX_SEC = 8;
 
@@ -155,6 +159,7 @@ export function startHerbalistHutConstruction(
     variant: 0,
     herbStock: 0,
     medicineStock: 2,
+    potionStock: 1,
   };
   world.structures.push(hut);
   return hut;
@@ -266,13 +271,35 @@ export function findNearestWildHerbPatch(
 }
 
 /**
- * Converte ervas depositadas na Botica em unguentos/antídotos prontos (`medicineStock`).
+ * Converte ervas depositadas na Botica em unguentos/antídotos (`medicineStock`) e
+ * poções de cura portáteis (`potionStock`), preservando reserva mínima da clínica (`medicineStock >= 2`).
  */
 export function brewMedicineAtHerbalistHut(hut: Structure): number {
   if (!hut.complete || hut.kind !== 'herbalist_hut') return 0;
   hut.herbStock = Math.max(0, hut.herbStock ?? 0);
   hut.medicineStock = Math.max(0, hut.medicineStock ?? 0);
+  hut.potionStock = Math.max(0, Math.min(MAX_HERBALIST_POTIONS, hut.potionStock ?? 0));
   let brewed = 0;
+
+  // 1. Garante primeiro a reserva mínima da clínica (`medicineStock >= 2`) para nunca secar o tratamento de doenças
+  while (hut.herbStock >= HERBS_PER_MEDICINE && hut.medicineStock < MIN_CLINIC_MEDICINE_RESERVE) {
+    hut.herbStock -= HERBS_PER_MEDICINE;
+    hut.medicineStock += 1;
+    brewed += 1;
+  }
+
+  // 2. Com a clínica resguardada, destila poções portáteis (`potionStock`) para expedições da Guilda
+  while (
+    hut.herbStock >= HERBS_PER_POTION &&
+    hut.medicineStock >= MIN_CLINIC_MEDICINE_RESERVE &&
+    hut.potionStock < MAX_HERBALIST_POTIONS
+  ) {
+    hut.herbStock -= HERBS_PER_POTION;
+    hut.potionStock += 1;
+    brewed += 1;
+  }
+
+  // 3. Completa o estoque clínico até o teto caso sobre ervas
   while (hut.herbStock >= HERBS_PER_MEDICINE && hut.medicineStock < MAX_HERBALIST_MEDICINE) {
     hut.herbStock -= HERBS_PER_MEDICINE;
     hut.medicineStock += 1;

@@ -42,6 +42,7 @@ import type {
   GoblinCamp,
   GuildQuest,
   LifeStage,
+  LostGodStatue,
   MerchantCaravanState,
   Monster,
   MonsterSpecies,
@@ -51,6 +52,7 @@ import type {
   Village,
   WorldState,
 } from '../types/world';
+import { isSacredProphet, LOST_GOD_STATUE_CATALOG } from '../simulation/lostGod';
 import type { WhisperPowerId } from '../simulation/divinePowers';
 import {
   getLoadedSpriteUrl,
@@ -66,11 +68,12 @@ import {
 } from '../simulation/traits';
 import { getBondMemoryLabel, getLifeGoalLabel } from '../simulation/lifeMilestones';
 import {
-  computeAgentArmorClass,
   formatEquipRequirements,
+  getAgentCombatBreakdown,
   getStatModifier,
   getXpForNextLevel,
 } from '../simulation/combat';
+import { getFrictionLabel } from '../simulation/social';
 import {
   EQUIPMENT_SET_DEFS,
   resolveIntactExplicitSetBonuses,
@@ -93,6 +96,12 @@ import { getVillageCouncilFocusLabel } from '../simulation/council';
 import { getOrCreateDiplomaticRelation, RACE_PROFILES } from '../simulation/diplomacy';
 import { getAgentRace, getRaceProfile } from '../simulation/races';
 import {
+  getRacialHouseLabel,
+  getRacialHouseTitle,
+  getVillageRealmIdentity,
+  isRealmOwnedStructureKind,
+} from '../render/realmIdentity';
+import {
   getAgentBagCapacity,
   getAgentBagDisplayItems,
   getAgentUsedBagSlots,
@@ -108,10 +117,12 @@ import {
   getConditionLabel,
   MAX_HERBALIST_HERBS,
   MAX_HERBALIST_MEDICINE,
+  MAX_HERBALIST_POTIONS,
 } from '../simulation/medicine';
 import { CARAVAN_FOG_MAP_BASE_PRICE } from '../simulation/caravan';
 import {
   DUNGEON_THEME_CATALOG,
+  getDungeonHighestVisitedFloor,
   getDungeonShortcutStartFloor,
 } from '../simulation/dungeons';
 import { ClanCrestSvg } from './ClanCrestSvg';
@@ -126,12 +137,23 @@ export interface RelatedAgentLink {
   detail?: string;
 }
 
+export interface KnownRelationLink {
+  id: string;
+  name: string;
+  alive: boolean;
+  affinity: number;
+  relation: string;
+  lastFriction?: { code: import('../types/world').FrictionCode; day: number };
+  isKin?: boolean;
+}
+
 export interface AgentRelationsSnapshot {
   parents: RelatedAgentLink[];
   partner: RelatedAgentLink | null;
   children: RelatedAgentLink[];
   bestFriend: RelatedAgentLink | null;
   rival: RelatedAgentLink | null;
+  knownLinks?: KnownRelationLink[];
 }
 
 export interface AgentClanSnapshot {
@@ -149,6 +171,20 @@ export interface RequestedInspectorTab {
   nonce: number;
 }
 
+export interface LostGodStatueProphetLink {
+  villageId: string;
+  villageName: string;
+  prophetId: string | null;
+  prophetName: string | null;
+  silenceDaysRemaining: number;
+}
+
+export interface LostGodStatueInspectorData {
+  statue: LostGodStatue;
+  biomeName: string;
+  discoveredVillages: LostGodStatueProphetLink[];
+}
+
 export interface InspectorPanelProps {
   agent: Agent | null;
   relations: AgentRelationsSnapshot | null;
@@ -158,6 +194,7 @@ export interface InspectorPanelProps {
   monster?: Monster | null;
   dungeon?: DungeonSite | null;
   caravan?: MerchantCaravanState | null;
+  lostGodStatue?: LostGodStatueInspectorData | null;
   dungeonGuardiansAlive?: number;
   dungeonBiomeName?: string | null;
   goblinCamp?: GoblinCamp | null;
@@ -186,6 +223,7 @@ export interface InspectorPanelProps {
   onSelectAgent: (agentId: string) => void;
   onSelectStructure?: (structureId: string) => void;
   onWatchDungeonRun?: (runId: string) => void;
+  onOpenGeopolitics?: () => void;
   onClose: () => void;
   world?: WorldState;
 }
@@ -271,9 +309,19 @@ export const AgentPortrait = memo(function AgentPortrait({
     if (customUrl && agent.species !== 'goblin') return;
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const cssSize = 96;
+    const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 3);
+    const backingSize = Math.round(cssSize * dpr);
+    if (canvas.width !== backingSize || canvas.height !== backingSize) {
+      canvas.width = backingSize;
+      canvas.height = backingSize;
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const drawn = drawAgentPortraitRig(ctx, agent, season, 96, isClanLeader, clanCrest);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    const drawn = drawAgentPortraitRig(ctx, agent, season, cssSize, isClanLeader, clanCrest);
     setPaperDollReady(drawn);
   }, [
     customUrl,
@@ -294,6 +342,8 @@ export const AgentPortrait = memo(function AgentPortrait({
     isResting,
     hasMagic,
     armorTier,
+    agent.prophet?.aspect,
+    agent.traits.length,
     agent.moodScore,
     agent.unconscious,
     agent.needs.hunger,
@@ -600,10 +650,10 @@ function NeedBar({
 }) {
   const clamped = Math.max(0, Math.min(100, Math.round(value)));
   return (
-    <div className="space-y-1">
-      <div className="flex items-baseline justify-between text-xs">
-        <span className="font-semibold text-[#3C2F26]">{label}</span>
-        <span className="text-[#6B5A49] tabular-nums">
+    <div className="min-w-0 space-y-1">
+      <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1.5 gap-y-0.5 text-xs">
+        <span className="shrink-0 font-semibold text-[#3C2F26]">{label}</span>
+        <span className="min-w-0 text-right break-words text-[#6B5A49] tabular-nums">
           {clamped}% · {statusText}
         </span>
       </div>
@@ -667,6 +717,7 @@ export function InspectorPanel({
   monster = null,
   dungeon = null,
   caravan = null,
+  lostGodStatue = null,
   dungeonGuardiansAlive = 0,
   dungeonBiomeName = null,
   goblinCamp = null,
@@ -695,10 +746,12 @@ export function InspectorPanel({
   onSelectAgent,
   onSelectStructure,
   onWatchDungeonRun,
+  onOpenGeopolitics,
   onClose,
   world,
 }: InspectorPanelProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>('ficha');
+  const [campfireTab, setCampfireTab] = useState<'reino' | 'diario'>('reino');
   const [inspectingItem, setInspectingItem] = useState<InspectableItem | CraftedItem | SpecialItem | null>(null);
   const [inspectingClan, setInspectingClan] = useState<Clan | null>(null);
 
@@ -716,7 +769,11 @@ export function InspectorPanel({
     setActiveTab('ficha');
   }, [agent?.id, requestedTab]);
 
-  if (!agent && !structure && !monster && !dungeon && !caravan) return null;
+  useEffect(() => {
+    setCampfireTab('reino');
+  }, [structure?.id]);
+
+  if (!agent && !structure && !monster && !dungeon && !caravan && !lostGodStatue) return null;
 
   const atProtagonistLimit = Boolean(
     agent && !agent.isProtagonist && protagonistCount >= maxProtagonists
@@ -729,7 +786,7 @@ export function InspectorPanel({
 
   return (
     <aside
-      className="inspector-sheet pointer-events-auto max-h-[46dvh] w-full overflow-y-auto rounded-xl border border-[#C9B390] bg-[#FAF5E8]/97 p-3 text-[#2D241E] shadow-[0_8px_24px_rgba(45,36,30,0.2)] sm:max-h-[calc(100dvh-110px)] sm:w-[294px] sm:overflow-y-auto sm:p-3.5"
+      className="inspector-sheet pointer-events-auto max-h-[46dvh] w-full overflow-y-auto overflow-x-hidden rounded-xl border border-[#C9B390] bg-[#FAF5E8]/97 p-3 text-[#2D241E] shadow-[0_8px_24px_rgba(45,36,30,0.2)] sm:max-h-[calc(100dvh-110px)] sm:w-[294px] lg:w-[560px] sm:overflow-y-auto sm:p-3.5"
       aria-label="Painel inspetor"
       data-testid="inspector-panel"
     >
@@ -921,7 +978,12 @@ export function InspectorPanel({
 
           {/* Conteúdo da Aba Ativa */}
           {activeTab === 'ficha' && (
-            <div className="space-y-2.5" role="tabpanel" aria-label="Ficha do habitante">
+            <div
+              className="space-y-2.5 lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] lg:gap-4 lg:space-y-0"
+              role="tabpanel"
+              aria-label="Ficha do habitante"
+            >
+              <div className="space-y-2.5 min-w-0">
               {/* Ação e Pensamento Vivo */}
               <div className="border-y border-[#E4D7BE] py-2">
                 <div
@@ -1050,13 +1112,8 @@ export function InspectorPanel({
                 const xpPct = level >= 10 ? 100 : Math.min(100, Math.round((xp / Math.max(1, nextXp)) * 100));
                 const maxHp = agent.maxHp ?? 20;
                 const curHp = Math.max(0, Math.min(maxHp, Math.ceil(agent.hp ?? (agent.needs.health / 100) * maxHp)));
-                const ac = computeAgentArmorClass({
-                  stats,
-                  profession: agent.profession,
-                  lifeStage: agent.lifeStage,
-                  equipment: agent.equipment,
-                  heldItem: agent.heldItem,
-                });
+                const breakdown = getAgentCombatBreakdown(agent);
+                const ac = breakdown.ac;
                 const coins = Math.max(0, Math.floor(agent.coins ?? 0));
                 const statItems: Array<{ code: string; value: number; title: string }> = [
                   { code: 'VIG', value: stats.vig, title: 'Vigor — saúde máxima e força corpo a corpo' },
@@ -1069,11 +1126,11 @@ export function InspectorPanel({
                     className="space-y-1 border-b border-[#E4D7BE] pb-2"
                     data-testid="inspector-rpg-stats"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="font-bold text-[#2D241E]">Nv. {level}</span>
+                    <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 font-bold text-[#2D241E]">Nv. {level}</span>
                         <div
-                          className="h-1.5 w-12 overflow-hidden rounded-full bg-[#E5DAC2]"
+                          className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-[#E5DAC2]"
                           title={level >= 10 ? 'Nível máximo' : `${xp}/${nextXp} XP`}
                         >
                           <div
@@ -1081,16 +1138,16 @@ export function InspectorPanel({
                             style={{ width: `${xpPct}%` }}
                           />
                         </div>
-                        <span className="text-[10px] text-[#7A6856]">
+                        <span className="text-[10px] text-[#7A6856] whitespace-nowrap">
                           {level >= 10 ? 'Máx' : `${xp}/${nextXp}`}
                         </span>
                       </div>
-                      <span className="flex shrink-0 items-center gap-1 font-semibold text-[#3C2F26]">
-                        <span>
+                      <span className="flex min-w-0 flex-wrap items-center gap-1 font-semibold text-[#3C2F26]">
+                        <span className="whitespace-nowrap">
                           CA {ac} · HP {curHp}/{maxHp}
                         </span>
                         <span
-                          className="inline-flex items-center gap-0.5 text-[#8E6214]"
+                          className="inline-flex items-center gap-0.5 text-[#8E6214] whitespace-nowrap"
                           title="Moedas pessoais"
                           data-testid="inspector-coins"
                         >
@@ -1106,18 +1163,47 @@ export function InspectorPanel({
                           <div
                             key={item.code}
                             title={item.title}
-                            className="flex items-baseline justify-between rounded-md border border-[#E2D4BA] bg-[#F2E9D6]/85 px-1.5 py-0.5 text-[10px] tabular-nums"
+                            className="flex min-w-0 flex-col items-center justify-center rounded-md border border-[#E2D4BA] bg-[#F2E9D6]/85 px-1 py-0.5 text-[10px] leading-tight tabular-nums"
                           >
-                            <span className="font-semibold text-[#7A6856]">{item.code}</span>
-                            <span className="font-bold text-[#2D241E]">
+                            <span className="text-[9px] font-semibold text-[#7A6856]">{item.code}</span>
+                            <span className="whitespace-nowrap font-bold text-[#2D241E]">
                               {item.value}
                               <span className="ml-0.5 text-[9px] font-medium text-[#8A4D2B]">
-                                (+{mod})
+                                ({mod >= 0 ? `+${mod}` : mod})
                               </span>
                             </span>
                           </div>
                         );
                       })}
+                    </div>
+                    {/* Detalhamento de Combate (apenas Desktop >= 1024px) */}
+                    <div
+                      className="hidden lg:block mt-1.5 min-w-0 overflow-hidden rounded-md border border-[#E0D2B8] bg-[#F4ECDC]/75 px-2 py-1.5 text-[10px] leading-snug text-[#4E3E30] tabular-nums"
+                      data-testid="inspector-combat-breakdown"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                        <span className="shrink-0 font-semibold text-[#3C2F26]">CA {breakdown.ac}</span>
+                        <span className="min-w-0 break-words text-[#6B5A49]">
+                          Base 10 + Arm {breakdown.armorAcBonus} + Esc {breakdown.shieldAcBonus} + AGI {breakdown.agiAcMod >= 0 ? `+${breakdown.agiAcMod}` : breakdown.agiAcMod}
+                          {breakdown.setAndRarityAcBonus > 0 ? ` + Conj/Rar +${breakdown.setAndRarityAcBonus}` : ''}
+                          {breakdown.acSoftCapApplied ? ' (teto)' : ''}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                        <span className="shrink-0 font-semibold text-[#3C2F26]">
+                          Ataque {breakdown.attackBonus >= 0 ? `+${breakdown.attackBonus}` : breakdown.attackBonus} ({breakdown.attackAttrCode})
+                        </span>
+                        <span className="min-w-0 break-words font-semibold text-[#6B4A24]">
+                          Dano {breakdown.damageFormula}
+                          {breakdown.isRanged ? ' · Dist.' : breakdown.isTwoHanded ? ' · 2M' : ''}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[9.5px] text-[#7A6856]">
+                        <span>Crítico {breakdown.critMinRoll}-20</span>
+                        {breakdown.armorPiercing > 0 && <span>Perfuração +{breakdown.armorPiercing}</span>}
+                        {breakdown.magicPowerPct > 0 && <span>Poder mágico +{breakdown.magicPowerPct}%</span>}
+                        {breakdown.sunbladeEquipped && <span className="font-semibold text-[#9C6512]">Lâmina Solar</span>}
+                      </div>
                     </div>
                   </div>
                 );
@@ -1208,8 +1294,35 @@ export function InspectorPanel({
               <div className="border-t border-[#E4D7BE] pt-2 space-y-1 text-[11px] text-[#6B5A49]">
                 <div>
                   <span className="font-semibold text-[#3C2F26]">Traços: </span>
-                  <span>{agent.traits.join(' · ')}</span>
+                  <span>
+                    {agent.traits.map((trait, idx) => (
+                      <span key={trait}>
+                        {idx > 0 ? ' · ' : ''}
+                        <span
+                          className={
+                            trait === 'Iluminado'
+                              ? 'font-bold text-[#9C6512]'
+                              : undefined
+                          }
+                        >
+                          {trait}
+                        </span>
+                      </span>
+                    ))}
+                  </span>
                 </div>
+                {isSacredProphet(agent) && agent.prophet && (() => {
+                  const meta = LOST_GOD_STATUE_CATALOG[agent.prophet.aspect];
+                  return (
+                    <div
+                      data-testid="inspector-prophet-blessing"
+                      className="rounded-md border border-[#DFC484] bg-[#FBF2DA] px-2 py-1 text-[10.5px] text-[#6E470B]"
+                    >
+                      <span className="font-bold">Profeta da {meta.aspectLabel}:</span>{' '}
+                      <span>{meta.blessingSummary}</span>
+                    </div>
+                  );
+                })()}
                 {agent.species === 'human' && (() => {
                   const raceProfile = getRaceProfile(getAgentRace(agent));
                   return (
@@ -1228,6 +1341,8 @@ export function InspectorPanel({
                 })()}
               </div>
 
+              </div>
+              <div className="space-y-2.5 min-w-0 lg:border-l lg:border-[#E4D7BE] lg:pl-4">
               {/* Bolsa Individual (v0.19.1) — humanos; oculta para goblins visando ergonomia mobile */}
               {agent.species === 'human' && (() => {
                 const usedSlots = getAgentUsedBagSlots(agent);
@@ -1255,7 +1370,7 @@ export function InspectorPanel({
                     {bagItems.length === 0 ? (
                       <div className="text-[11px] text-[#7D6C5B]">Bolsa vazia</div>
                     ) : (
-                      <div className="flex flex-wrap gap-1">
+                      <div className="flex flex-wrap gap-1 lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] lg:gap-1.5">
                         {bagItems.map((item) => (
                           <button
                             type="button"
@@ -1268,11 +1383,11 @@ export function InspectorPanel({
                                 quantity: item.quantityText ? parseInt(item.quantityText.replace(/\D/g, ''), 10) || 1 : 1,
                               })
                             }
-                            className="inline-flex items-center gap-1 rounded-md border border-[#E0D2B8] bg-[#F3EBD8] px-1.5 py-0.5 text-[10px] font-medium text-[#2D241E] tabular-nums hover:bg-[#EAE0C8] cursor-pointer transition-colors"
+                            className="inline-flex min-w-0 max-w-full items-center justify-between gap-1 rounded-md border border-[#E0D2B8] bg-[#F3EBD8] px-1.5 py-0.5 text-[10px] font-medium text-[#2D241E] tabular-nums hover:bg-[#EAE0C8] cursor-pointer transition-colors lg:w-full lg:px-2 lg:py-1"
                           >
-                            <span>{item.label}</span>
+                            <span className="truncate">{item.label}</span>
                             {item.quantityText && (
-                              <span className="text-[9px] text-[#7A6856]">
+                              <span className="shrink-0 text-[9px] font-semibold text-[#7A6856]">
                                 {item.quantityText}
                               </span>
                             )}
@@ -1303,10 +1418,10 @@ export function InspectorPanel({
                       onClick={() => onCastWhisper(agent.id, 'inspire')}
                       data-testid="whisper-inspire"
                       title="Inspirar Ideia (+22% na descoberta ativa ou +20 XP)"
-                      className="flex min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1 py-1 text-[10px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-50 cursor-pointer"
+                      className="flex min-h-[44px] min-w-0 lg:min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1 py-1 text-[10px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-50 cursor-pointer"
                     >
-                      <Lightbulb className="h-3.5 w-3.5 text-[#B66418]" aria-hidden="true" />
-                      <span className="whitespace-nowrap">Inspirar</span>
+                      <Lightbulb className="h-3.5 w-3.5 shrink-0 text-[#B66418]" aria-hidden="true" />
+                      <span className="max-w-full truncate">Inspirar</span>
                     </button>
                     <button
                       type="button"
@@ -1314,10 +1429,10 @@ export function InspectorPanel({
                       onClick={() => onCastWhisper(agent.id, 'comfort')}
                       data-testid="whisper-comfort"
                       title="Alento Divino (+35 saúde, +25 energia, -18 fome)"
-                      className="flex min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1 py-1 text-[10px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-50 cursor-pointer"
+                      className="flex min-h-[44px] min-w-0 lg:min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1 py-1 text-[10px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-50 cursor-pointer"
                     >
-                      <Sun className="h-3.5 w-3.5 text-[#558B4C]" aria-hidden="true" />
-                      <span className="whitespace-nowrap">Alento</span>
+                      <Sun className="h-3.5 w-3.5 shrink-0 text-[#558B4C]" aria-hidden="true" />
+                      <span className="max-w-full truncate">Alento</span>
                     </button>
                     <button
                       type="button"
@@ -1336,14 +1451,14 @@ export function InspectorPanel({
                               ? 'Recolher Afinidade Mágica'
                               : 'Despertar Afinidade Mágica'
                       }
-                      className={`flex min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border px-1 py-1 text-[10px] font-semibold transition-colors disabled:opacity-50 cursor-pointer ${
+                      className={`flex min-h-[44px] min-w-0 lg:min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border px-1 py-1 text-[10px] font-semibold transition-colors disabled:opacity-50 cursor-pointer ${
                         hasMagicAffinity(agent)
                           ? 'border-[#C89B40] bg-[#F5E7B8] text-[#6E470B] hover:bg-[#EEDF9F]'
                           : 'border-[#D8C9AE] bg-[#F2E9D6] text-[#2D241E] hover:bg-[#E7DBC0]'
                       }`}
                     >
-                      <Sparkles className="h-3.5 w-3.5 text-[#9B6B1E]" aria-hidden="true" />
-                      <span className="whitespace-nowrap">Dom</span>
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#9B6B1E]" aria-hidden="true" />
+                      <span className="max-w-full truncate">Dom</span>
                     </button>
                     <button
                       type="button"
@@ -1355,10 +1470,10 @@ export function InspectorPanel({
                           ? 'Induzir Encontro com outro goblin da mesma tribo'
                           : 'Induzir Encontro com companheiro compatível'
                       }
-                      className="flex min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1 py-1 text-[10px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-50 cursor-pointer"
+                      className="flex min-h-[44px] min-w-0 lg:min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1 py-1 text-[10px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-50 cursor-pointer"
                     >
-                      <HeartHandshake className="h-3.5 w-3.5 text-[#B44B42]" aria-hidden="true" />
-                      <span className="whitespace-nowrap">Encontro</span>
+                      <HeartHandshake className="h-3.5 w-3.5 shrink-0 text-[#B44B42]" aria-hidden="true" />
+                      <span className="max-w-full truncate">Encontro</span>
                     </button>
                   </div>
                   {whisperNotice && (
@@ -1498,12 +1613,22 @@ export function InspectorPanel({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-[82px_1fr] gap-x-1.5 gap-y-0.5">
+                    <div className="grid min-w-0 grid-cols-[72px_minmax(0,1fr)] gap-x-1.5 gap-y-0.5">
                       <span className="text-[#816E5B]">Cabeça</span>
                       <span className="break-words text-[#2D241E]">{headLabel}</span>
 
                       <span className="text-[#816E5B]">Peitoral</span>
-                      {hasCraftedArmor && agent.species !== 'goblin' ? (
+                      {isSacredProphet(agent) && agent.prophet ? (
+                        <span
+                          className="break-words font-semibold text-[#7A5114]"
+                          data-testid="inspector-sacred-robe"
+                        >
+                          {LOST_GOD_STATUE_CATALOG[agent.prophet.aspect].robeName}
+                          <span className="ml-1 text-[10px] font-medium text-[#8C6422]">
+                            (+3 CA · Frio no Inverno · Vinculado)
+                          </span>
+                        </span>
+                      ) : hasCraftedArmor && agent.species !== 'goblin' ? (
                         <button
                           type="button"
                           onClick={() =>
@@ -1531,6 +1656,11 @@ export function InspectorPanel({
                         >
                           {chestLabel}
                           {eq?.armorCraftedBy ? ` · Forjado por ${eq.armorCraftedBy}` : ''}
+                          {typeof eq?.armorDurability === 'number' && typeof eq?.armorMaxDurability === 'number' && eq.armorMaxDurability > 0 ? (
+                            <span className="hidden lg:inline ml-1 text-[9.5px] font-semibold tabular-nums text-[#7A6856]">
+                              ({Math.round((eq.armorDurability / eq.armorMaxDurability) * 100)}%)
+                            </span>
+                          ) : null}
                         </button>
                       ) : (
                         <span className="break-words text-[#2D241E]">{chestLabel}</span>
@@ -1580,6 +1710,11 @@ export function InspectorPanel({
                           {eq.weaponRarity ? ` [${eq.weaponRarity}]` : ''}
                           {twoHanded ? ' · 2 mãos' : ''}
                           {eq.weaponCraftedBy ? ` · Forjado por ${eq.weaponCraftedBy}` : ''}
+                          {typeof eq?.weaponDurability === 'number' && typeof eq?.weaponMaxDurability === 'number' && eq.weaponMaxDurability > 0 ? (
+                            <span className="hidden lg:inline ml-1 text-[9.5px] font-semibold tabular-nums text-[#7A6856]">
+                              ({Math.round((eq.weaponDurability / eq.weaponMaxDurability) * 100)}%)
+                            </span>
+                          ) : null}
                         </button>
                       ) : (
                         <span className="break-words text-[#2D241E]">
@@ -1623,6 +1758,14 @@ export function InspectorPanel({
                           className="text-left text-[10.5px] font-medium text-[#6B4A24] break-words cursor-pointer hover:underline transition-colors"
                         >
                           {offHandLabel}
+                          {eq.shieldCraftedBy ? (
+                            <span className="hidden lg:inline"> · Forjado por {eq.shieldCraftedBy}</span>
+                          ) : null}
+                          {typeof eq?.shieldDurability === 'number' && typeof eq?.shieldMaxDurability === 'number' && eq.shieldMaxDurability > 0 ? (
+                            <span className="hidden lg:inline ml-1 text-[9.5px] font-semibold tabular-nums text-[#7A6856]">
+                              ({Math.round((eq.shieldDurability / eq.shieldMaxDurability) * 100)}%)
+                            </span>
+                          ) : null}
                         </button>
                       ) : (
                         <span
@@ -1659,6 +1802,7 @@ export function InspectorPanel({
                   </div>
                 );
               })()}
+              </div>
             </div>
           )}
 
@@ -1778,6 +1922,90 @@ export function InspectorPanel({
                       );
                     })}
                   </ul>
+                </div>
+              )}
+              {(relations?.knownLinks?.length ?? 0) > 0 && (
+                <div
+                  className="py-2 space-y-1.5"
+                  data-testid="inspector-desktop-relations"
+                >
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-[#7A6856]">
+                    Afinidades Conhecidas ({relations!.knownLinks!.length})
+                  </div>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-x-3 gap-y-1.5 max-h-48 overflow-y-auto lg:max-h-none lg:overflow-visible pr-0.5 lg:pr-0">
+                    {relations!.knownLinks!.map((link) => {
+                      const clamped = Math.max(-100, Math.min(100, link.affinity));
+                      const pct = Math.round(Math.abs(clamped) / 2);
+                      const isPositive = clamped >= 0;
+                      return (
+                        <div
+                          key={link.id}
+                          className="rounded-md border border-[#E4D7BE] bg-[#F5EFE0]/70 px-2 py-1 text-[10.5px]"
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onSelectAgent(link.id)}
+                              className={`truncate font-semibold hover:underline cursor-pointer ${
+                                link.alive ? 'text-[#2D241E]' : 'text-[#85725F] line-through'
+                              }`}
+                            >
+                              {link.name}
+                            </button>
+                            <span
+                              className={`shrink-0 font-bold tabular-nums ${
+                                clamped <= -20
+                                  ? 'text-[#A63D2F]'
+                                  : clamped >= 20
+                                    ? 'text-[#3F7A48]'
+                                    : 'text-[#6B5A49]'
+                              }`}
+                            >
+                              {clamped > 0 ? `+${Math.round(clamped)}` : Math.round(clamped)}
+                            </span>
+                          </div>
+                          <div className="relative mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[#E3D7C0]">
+                            <div className="absolute left-1/2 top-0 h-full w-px bg-[#9C8B74]" />
+                            {clamped !== 0 && (
+                              <div
+                                className={`absolute top-0 h-full ${
+                                  isPositive ? 'bg-[#4E8B52]' : 'bg-[#B84638]'
+                                }`}
+                                style={
+                                  isPositive
+                                    ? { left: '50%', width: `${pct}%` }
+                                    : { right: '50%', width: `${pct}%` }
+                                }
+                              />
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between gap-1 text-[9.5px] text-[#7A6856]">
+                            <span className="truncate capitalize">
+                              {link.relation === 'stranger'
+                                ? 'Conhecido'
+                                : link.relation === 'friend'
+                                  ? 'Amigo'
+                                  : link.relation === 'rival'
+                                    ? 'Rival'
+                                    : link.relation === 'partner'
+                                      ? 'Parceiro(a)'
+                                      : link.relation === 'family'
+                                        ? 'Família'
+                                        : link.relation}
+                            </span>
+                            {link.lastFriction ? (
+                              <span
+                                className="shrink-0 font-medium text-[#9A3A2C]"
+                                title={`Último atrito no dia ${link.lastFriction.day}`}
+                              >
+                                {getFrictionLabel(link.lastFriction.code)} · D{link.lastFriction.day}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
@@ -1934,7 +2162,9 @@ export function InspectorPanel({
                   className="font-display truncate text-lg font-bold leading-tight text-[#2D241E]"
                   data-testid="inspector-name"
                 >
-                  {structure.name}
+                  {structure.kind === 'house'
+                    ? getRacialHouseTitle(village?.race, structure.level, structure.name)
+                    : structure.name}
                 </h2>
                 <p className="mt-0.5 text-xs text-[#6B5A49]">
                   {structure.kind === 'campfire'
@@ -1992,15 +2222,30 @@ export function InspectorPanel({
                                     : structure.kind === 'clan_banner'
                                       ? 'Marco heráldico de clã · Praça da aldeia'
                                       : structure.complete
-                                        ? structure.level >= 3
-                                          ? 'Casa de Pedra · Nível 3'
-                                          : structure.level === 2
-                                            ? 'Casa de Madeira · Nível 2'
-                                            : 'Abrigo Primitivo · Nível 1'
+                                        ? getRacialHouseLabel(village?.race, structure.level)
                                         : structure.upgrading
                                           ? `Reforma para Nível ${structure.targetLevel} · ${Math.round(structure.buildProgress)}%`
                                           : `Em construção (${structure.targetLevel === 1 ? 'Nível 1' : `Nível ${structure.targetLevel}`}) · ${Math.round(structure.buildProgress)}%`}
                 </p>
+                {village && isRealmOwnedStructureKind(structure.kind) && (() => {
+                  const realmIdentity = getVillageRealmIdentity(village, world?.villages);
+                  return (
+                    <p
+                      className="mt-0.5 flex items-center gap-1.5 text-[11px] font-medium text-[#5C4B3C]"
+                      data-testid="structure-realm-owner"
+                    >
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full border"
+                        style={{
+                          backgroundColor: realmIdentity.primaryHex,
+                          borderColor: realmIdentity.borderHex,
+                        }}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{village.name}</span>
+                    </p>
+                  );
+                })()}
               </div>
             </div>
             <button
@@ -2024,6 +2269,72 @@ export function InspectorPanel({
 
           {structure.kind === 'campfire' && village && (
             <div className="border-y border-[#E4D7BE] py-2.5 text-xs text-[#5C4B3C] space-y-2.5">
+              {/* v0.36.11: 2 mini-abas compactas (Reino | Diário) alinhadas ao padrão da ficha de agente */}
+              <div
+                role="tablist"
+                aria-label="Seções do reino"
+                className="grid grid-cols-2 gap-1 rounded-lg border border-[#DECFAF] bg-[#EFE6D2] p-0.5"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={campfireTab === 'reino'}
+                  data-testid="campfire-tab-reino"
+                  onClick={() => setCampfireTab('reino')}
+                  className={`flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    campfireTab === 'reino'
+                      ? 'bg-[#FAF5E8] text-[#2D241E] shadow-xs'
+                      : 'text-[#6B5A49] hover:text-[#2D241E]'
+                  }`}
+                >
+                  <Crown className="h-3 w-3" aria-hidden="true" />
+                  <span>Reino</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={campfireTab === 'diario'}
+                  data-testid="campfire-tab-diario"
+                  onClick={() => setCampfireTab('diario')}
+                  className={`flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    campfireTab === 'diario'
+                      ? 'bg-[#FAF5E8] text-[#2D241E] shadow-xs'
+                      : 'text-[#6B5A49] hover:text-[#2D241E]'
+                  }`}
+                >
+                  <BookOpen className="h-3 w-3" aria-hidden="true" />
+                  <span>Diário ({village.history?.length ?? 0})</span>
+                </button>
+              </div>
+
+              {campfireTab === 'diario' ? (
+                <div className="space-y-2" data-testid="campfire-kingdom-diary">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#2D241E]">{village.name}</span>
+                    <span className="text-[10px] font-medium text-[#7A6248]">
+                      Fundada no Ano {village.foundedYear ?? 1}
+                    </span>
+                  </div>
+                  <div className="max-h-52 overflow-y-auto warm-scroll rounded-lg border border-[#DECFA9] bg-[#FDFBF7] p-2 space-y-1.5">
+                    {(!village.history || village.history.length === 0) ? (
+                      <p className="text-[11px] italic text-[#8C7A6B]">
+                        Nenhum marco histórico registrado ainda para {village.name}.
+                      </p>
+                    ) : (
+                      [...village.history].reverse().map((entry, idx) => (
+                        <div
+                          key={idx}
+                          className="flex items-start gap-1.5 text-[11px] leading-snug text-[#3C2F26]"
+                        >
+                          <span className="shrink-0 font-bold text-[#A27228]">•</span>
+                          <span>{entry}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-bold text-[#2D241E]">{village.name}</span>
@@ -2293,6 +2604,8 @@ export function InspectorPanel({
                   </div>
                 );
               })()}
+                </>
+              )}
             </div>
           )}
 
@@ -2323,8 +2636,8 @@ export function InspectorPanel({
               className="border-y border-[#E4D7BE] py-2.5 text-xs text-[#5C4B3C] space-y-1.5"
               data-testid="inspector-herbalist"
             >
-              <p>Produz remédios naturais a partir de ervas selvagens para curar doenças sazonais e ferimentos graves.</p>
-              <div className="grid grid-cols-2 gap-1.5 tabular-nums">
+              <p>Produz remédios naturais e poções de expedição a partir de ervas selvagens (preserva ≥2 remédios clínicos).</p>
+              <div className="grid grid-cols-3 gap-1.5 tabular-nums">
                 <div className="rounded-md border border-[#E4D7BE] bg-[#F7EFE0] px-2 py-1">
                   <div className="text-[10px] font-medium uppercase text-[#786655]">Ervas</div>
                   <div className="text-xs font-bold text-[#2D241E]">
@@ -2335,6 +2648,12 @@ export function InspectorPanel({
                   <div className="text-[10px] font-medium uppercase text-[#786655]">Remédios</div>
                   <div className="text-xs font-bold text-[#2D241E]">
                     {structure.medicineStock ?? 0}/{MAX_HERBALIST_MEDICINE}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[#E4D7BE] bg-[#F7EFE0] px-2 py-1">
+                  <div className="text-[10px] font-medium uppercase text-[#786655]">Poções</div>
+                  <div className="text-xs font-bold text-[#1F5E34]">
+                    {structure.potionStock ?? 0}/{MAX_HERBALIST_POTIONS}
                   </div>
                 </div>
               </div>
@@ -2930,10 +3249,22 @@ export function InspectorPanel({
             dungeon.theme && world?.deepestFloorByTheme
               ? Math.max(0, Math.floor(world.deepestFloorByTheme[dungeon.theme] ?? 0))
               : 0;
+          const reachedFloor =
+            dungeon.theme && world
+              ? getDungeonHighestVisitedFloor(world, dungeon.theme, dungeon)
+              : Math.max(0, Math.floor(dungeon.deepestReachedFloor ?? 0));
           const shortcutFloor =
             dungeon.theme && world
               ? getDungeonShortcutStartFloor(world, dungeon.theme)
               : 1;
+          const portalRecordLabel =
+            deepestFloor >= 5 && reachedFloor > deepestFloor
+              ? `Recorde: Andar ${reachedFloor} · Atalho: Andar ${shortcutFloor}`
+              : deepestFloor >= 5
+                ? `Andar ${deepestFloor} (Atalho ${shortcutFloor})`
+                : reachedFloor > 0
+                  ? `Explorada · Andar ${reachedFloor} (Sem atalho)`
+                  : 'Inexplorada';
           return (
             <div className="space-y-2.5" data-testid="inspector-dungeon">
               <div className="flex items-start justify-between gap-2">
@@ -2994,9 +3325,7 @@ export function InspectorPanel({
                   </div>
                   <div className="text-xs font-bold text-[#2D241E]">
                     {dungeon.isInfinitePortal
-                      ? deepestFloor > 0
-                        ? `Andar ${deepestFloor} (Atalho ${shortcutFloor})`
-                        : 'Inexplorado'
+                      ? portalRecordLabel
                       : dungeon.chest.opened
                         ? 'Saqueado'
                         : `${dungeon.chest.coins} moedas${dungeon.chest.specialItem ? ' + Relíquia' : ''}`}
@@ -3051,12 +3380,39 @@ export function InspectorPanel({
           const materialEntries = Object.entries(caravan.materialsOffer ?? {}).filter(
             ([, qty]) => typeof qty === 'number' && qty > 0
           );
+          const allVillages = world?.villages ?? (village ? [village] : []);
+          const routeIds = caravan.routeVillageIds ?? [];
+          const routeIdx = Math.max(0, caravan.routeIndex ?? 0);
+          const targetStopId = caravan.targetVillageId ?? routeIds[routeIdx];
+          const targetStopVillage = allVillages.find((v) => v.id === targetStopId) ?? village;
+          const isVillageAliveForUi = (vId: string): boolean => {
+            if (!allVillages.some((v) => v.id === vId)) return false;
+            const hasAnyHuman = world?.agents?.some((a) => a.species === 'human') ?? false;
+            if (!hasAnyHuman) return true;
+            return world!.agents.some(
+              (a) => a.alive && a.species === 'human' && (a.villageId || allVillages[0]?.id) === vId
+            );
+          };
+          const nextRouteId = routeIds.slice(routeIdx + 1).find((id) => isVillageAliveForUi(id));
+          const nextStopVillage = nextRouteId
+            ? allVillages.find((v) => v.id === nextRouteId) ?? null
+            : null;
           const phaseLabel =
             caravan.phase === 'arriving'
-              ? 'Chegando à aldeia'
+              ? routeIdx > 0
+                ? `Viajando para ${targetStopVillage?.name ?? 'próxima vila'}`
+                : 'Chegando à aldeia'
               : caravan.phase === 'departing'
                 ? 'Partindo do vale'
                 : `Acampada · Parte no Dia ${caravan.departDay}`;
+          const routeSummaryLine =
+            routeIds.length > 1
+              ? `Rota: Parada ${Math.min(routeIdx + 1, routeIds.length)}/${routeIds.length} · ${
+                  nextStopVillage
+                    ? `Próxima: ${nextStopVillage.name}`
+                    : 'Última parada antes de partir'
+                }`
+              : null;
           return (
             <div className="space-y-2.5" data-testid="inspector-caravan">
               <div className="flex items-start justify-between gap-2">
@@ -3078,6 +3434,11 @@ export function InspectorPanel({
                     <p className="mt-0.5 truncate text-[11px] font-medium text-[#6B5A49]">
                       {caravan.merchantName} · {phaseLabel}
                     </p>
+                    {routeSummaryLine && (
+                      <p className="mt-0.5 truncate text-[11px] font-medium text-[#7A6248]">
+                        {routeSummaryLine}
+                      </p>
+                    )}
                   </div>
                 </div>
                 <button
@@ -3177,6 +3538,127 @@ export function InspectorPanel({
             </div>
           );
         })()
+      ) : lostGodStatue ? (
+        (() => {
+          const { statue, biomeName, discoveredVillages } = lostGodStatue;
+          const meta = LOST_GOD_STATUE_CATALOG[statue.aspect];
+          const desecratorVillageName = statue.desecratedByVillageId
+            ? world?.villages.find((v) => v.id === statue.desecratedByVillageId)?.name ??
+              'reino rival'
+            : null;
+          const desecrationDaysLeft = statue.desecratedByVillageId
+            ? Math.max(
+                0,
+                Math.ceil((statue.desecratedUntilDay ?? 0) - (world?.time.totalDays ?? 0))
+              )
+            : 0;
+          return (
+            <div className="space-y-2.5" data-testid="inspector-lost-god-statue">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#C9B390] bg-[#EDE5D2] p-1">
+                    <img
+                      src={`/sprites/statue_lost_god_${statue.aspect}.webp`}
+                      alt={statue.name}
+                      className="h-full w-full object-contain"
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#9B6B1E]" aria-hidden="true" />
+                      <h2 className="font-display truncate text-base font-bold leading-tight text-[#2D241E]">
+                        {statue.name}
+                      </h2>
+                    </div>
+                    <p className="mt-0.5 truncate text-[11px] font-medium text-[#6B5A49]">
+                      Deus Perdido · {meta.aspectLabel} · {biomeName}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="Fechar inspetor"
+                  className="flex h-11 w-11 sm:h-7 sm:w-7 -my-2 -mr-2 sm:m-0 shrink-0 items-center justify-center rounded-md text-[#7A6856] transition-colors hover:bg-[#EDE3CE] hover:text-[#2D241E] cursor-pointer"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              {desecratorVillageName && (
+                <div
+                  data-testid="statue-desecrated-badge"
+                  className="rounded-lg border border-[#A86262] bg-[#F7E5E5] px-2.5 py-1.5 text-[11px] font-semibold leading-snug text-[#6E1F25]"
+                >
+                  Profanada por {desecratorVillageName} · Purificação pendente ({desecrationDaysLeft}d)
+                </div>
+              )}
+
+              <div className="rounded-lg border border-[#E4D7BE] bg-[#F4ECDC]/85 px-2.5 py-2 space-y-1.5 text-[11px] text-[#4A3B2F]">
+                <p className="leading-snug text-[#5C4B3C]">{meta.loreSummary}</p>
+                <div className="border-t border-[#E4D7BE] pt-1.5 text-[#6E470B]">
+                  <span className="font-semibold">Bênção do Profeta:</span> {meta.blessingSummary}
+                </div>
+              </div>
+
+              <div className="space-y-1.5 text-[11px] text-[#4A3B2F]">
+                <div className="flex items-center justify-between gap-2 text-[#6B5A49]">
+                  <span className="font-semibold text-[#3C2F26]">Primeiro a descobrir</span>
+                  <span>{statue.firstDiscovererName ?? 'Desconhecido'}</span>
+                </div>
+
+                {discoveredVillages.length > 0 ? (
+                  <div className="space-y-1">
+                    <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[#786655]">
+                      Vilas que veneram esta estátua
+                    </div>
+                    {discoveredVillages.map((entry) => (
+                      <div
+                        key={entry.villageId}
+                        className="flex items-center justify-between gap-2 rounded-md border border-[#E4D7BE] bg-[#F7EFE0] px-2 py-1"
+                      >
+                        <span className="truncate font-semibold text-[#2D241E]">
+                          {entry.villageName}
+                        </span>
+                        {entry.prophetId && entry.prophetName ? (
+                          <button
+                            type="button"
+                            onClick={() => onSelectAgent(entry.prophetId!)}
+                            className="shrink-0 rounded border border-[#D4B36A] bg-[#FBF1D6] px-1.5 py-0.5 text-[10.5px] font-semibold text-[#7A5114] hover:bg-[#F5E4B8] cursor-pointer"
+                          >
+                            Profeta: {entry.prophetName}
+                          </button>
+                        ) : entry.silenceDaysRemaining > 0 ? (
+                          <span className="shrink-0 text-[10.5px] font-medium text-[#8C5B24]">
+                            Silêncio sagrado ({entry.silenceDaysRemaining}d)
+                          </span>
+                        ) : (
+                          <span className="shrink-0 text-[10.5px] text-[#7A6856]">
+                            Santuário descoberto
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[#7A6856]">Nenhuma vila alcançou este santuário ainda.</p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onFocusStructure(statue.x, statue.y);
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#D4C3A3] bg-[#F1E8D5] px-3 py-2 text-xs font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] cursor-pointer"
+              >
+                <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Centralizar na Estátua</span>
+              </button>
+            </div>
+          );
+        })()
       ) : null}
 
       {inspectingItem && (
@@ -3190,6 +3672,7 @@ export function InspectorPanel({
           onSelectAgent={onSelectAgent}
           onSelectStructure={onSelectStructure}
           onCenterPos={onFocusStructure}
+          onOpenGeopolitics={onOpenGeopolitics}
         />
       )}
     </aside>

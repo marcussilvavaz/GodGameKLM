@@ -4,6 +4,8 @@ import type {
   ClanCrest,
   ClanCrestPattern,
   ClanCrestSymbol,
+  ClanRelationEntry,
+  ClanRelationReason,
   ClanShieldShape,
   Structure,
   Village,
@@ -20,9 +22,11 @@ import {
 } from './placement';
 import { addDiaryEntry, hasAcquiredTrait, hasInnateTrait, hasMagicAffinity } from './traits';
 import { notifyProtagonistEvent } from './protagonists';
-import { getAgentVillage } from './villages';
+import { getAgentVillage, MAX_HISTORY_LINE_CHARS, pushVillageHistory } from './villages';
+import { createDailyLifeRng } from './lifeMilestones';
 
 export const MAX_ACTIVE_CLANS = 4;
+export const MAX_CLAN_HISTORY = 12;
 export const CLAN_FAMILY_MIN_DAY = 4;
 export const CLAN_RENOWN_MIN_DAY = 6;
 export const CLAN_REBELLION_MIN_DAY = 7;
@@ -80,6 +84,127 @@ export function getClanById(world: Pick<WorldState, 'clans'>, clanId: string | n
   return world.clans.find((c) => c.id === clanId) ?? null;
 }
 
+export function getClanRelationKey(idA: string, idB: string): string {
+  return idA < idB ? `${idA}::${idB}` : `${idB}::${idA}`;
+}
+
+export const CLAN_RELATION_REASON_LABELS: Record<ClanRelationReason, string> = {
+  marriage: 'Casamento',
+  brawl: 'Briga',
+  sabotage: 'Sabotagem',
+  duel: 'Duelo',
+  exile: 'Exílio',
+  blood_feud: 'Rixa de sangue',
+  rebellion: 'Cisão',
+  coup: 'Golpe',
+  rivalry: 'Rivalidade',
+  peace: 'Reconciliação',
+};
+
+export function getClanRelationLabel(score: number): string {
+  if (score >= 50) return 'Aliado';
+  if (score >= 15) return 'Cordial';
+  if (score > -15) return 'Neutro';
+  if (score > -45) return 'Tenso';
+  if (score > -75) return 'Rival';
+  return 'Rixa de Sangue';
+}
+
+export function getClanRelationEntry(
+  world: Pick<WorldState, 'clanRelations'>,
+  idA: string,
+  idB: string
+): ClanRelationEntry | null {
+  if (!idA || !idB || idA === idB || !world.clanRelations) return null;
+  return world.clanRelations[getClanRelationKey(idA, idB)] ?? null;
+}
+
+export function adjustClanRelation(
+  world: WorldState,
+  idA: string | null | undefined,
+  idB: string | null | undefined,
+  delta: number,
+  reason?: ClanRelationReason
+): ClanRelationEntry | null {
+  if (!idA || !idB || idA === idB || !Number.isFinite(delta) || delta === 0) return null;
+  const clanA = getClanById(world, idA);
+  const clanB = getClanById(world, idB);
+  if (!clanA || !clanB || clanA.extinct || clanB.extinct) return null;
+
+  if (!world.clanRelations) {
+    world.clanRelations = {};
+  }
+  const key = getClanRelationKey(idA, idB);
+  const prev = world.clanRelations[key]?.score ?? 0;
+  const next = Math.round(Math.max(-100, Math.min(100, prev + delta)) * 10) / 10;
+
+  if (Math.abs(next) < 0.1) {
+    delete world.clanRelations[key];
+    if (Object.keys(world.clanRelations).length === 0) {
+      delete world.clanRelations;
+    }
+    return null;
+  }
+
+  const entry: ClanRelationEntry = {
+    score: next,
+    ...(reason
+      ? { lastReason: reason, lastDay: world.time.totalDays }
+      : world.clanRelations[key]?.lastReason
+        ? {
+            lastReason: world.clanRelations[key].lastReason,
+            lastDay: world.clanRelations[key].lastDay,
+          }
+        : {}),
+  };
+  world.clanRelations[key] = entry;
+  return entry;
+}
+
+export function pruneClanRelations(world: WorldState): void {
+  if (!world.clanRelations) return;
+  const activeIds = new Set(world.clans.filter((c) => !c.extinct).map((c) => c.id));
+  for (const [key, entry] of Object.entries(world.clanRelations)) {
+    const parts = key.split('::');
+    if (
+      parts.length !== 2 ||
+      parts[0] === parts[1] ||
+      !activeIds.has(parts[0]) ||
+      !activeIds.has(parts[1]) ||
+      !entry ||
+      !Number.isFinite(entry.score) ||
+      Math.abs(entry.score) < 0.1
+    ) {
+      delete world.clanRelations[key];
+    } else {
+      entry.score = Math.round(Math.max(-100, Math.min(100, entry.score)) * 10) / 10;
+    }
+  }
+  if (Object.keys(world.clanRelations).length === 0) {
+    delete world.clanRelations;
+  }
+}
+
+export function getClanCohesion(
+  world: Pick<WorldState, 'agents'>,
+  clan: Pick<Clan, 'id' | 'leaderId'>
+): number {
+  const members = getLivingClanMembers(world, clan.id);
+  if (members.length <= 1) return 65;
+  const leader = members.find((m) => m.id === clan.leaderId);
+  if (!leader) return 40;
+  let sum = 0;
+  let count = 0;
+  for (const m of members) {
+    if (m.id === leader.id) continue;
+    sum += m.relationships[leader.id]?.affinity ?? 0;
+    count++;
+  }
+  if (count === 0) return 65;
+  const avg = sum / count;
+  return Math.round(Math.max(0, Math.min(100, 50 + avg * 0.5)));
+}
+
 export function getActiveClans(world: Pick<WorldState, 'clans'>, villageId?: string): Clan[] {
   return world.clans.filter((c) => {
     if (c.extinct) return false;
@@ -110,17 +235,22 @@ export function getLivingClanMembers(world: Pick<WorldState, 'agents'>, clanId: 
 }
 
 /**
- * Registra um marco relevante no histórico do clã (teto 8 marcos, preservando o primeiro marco de fundação).
+ * Registra um marco relevante no histórico do clã (teto 12 marcos, preservando o primeiro marco de fundação, <= 120 chars).
  */
 export function addClanHistoryMilestone(clan: Clan, milestone: string): void {
+  const clean = milestone.trim().slice(0, MAX_HISTORY_LINE_CHARS);
+  if (!clean) return;
   if (!clan.history) {
     clan.history = [];
   }
-  if (clan.history[clan.history.length - 1] === milestone) return;
-  clan.history.push(milestone);
-  if (clan.history.length > 8) {
+  if (clan.history[clan.history.length - 1] === clean) return;
+  clan.history.push(clean);
+  if (clan.history.length > MAX_CLAN_HISTORY) {
     const first = clan.history[0];
-    clan.history = [first, ...clan.history.slice(clan.history.length - 7)];
+    clan.history = [
+      first,
+      ...clan.history.slice(clan.history.length - (MAX_CLAN_HISTORY - 1)),
+    ];
   }
 }
 
@@ -255,6 +385,9 @@ export function resolveCoupleClanMerge(a: Agent, b: Agent, world: WorldState): v
     return;
   }
   if (!clanA || !clanB || clanA.id === clanB.id) return;
+
+  // Casamento entre casas distintas fortalece a aliança política Clã × Clã
+  adjustClanRelation(world, clanA.id, clanB.id, 18, 'marriage');
 
   const aIsLeader = clanA.leaderId === a.id;
   const bIsLeader = clanB.leaderId === b.id;
@@ -664,6 +797,11 @@ export function applyIntraClanAmbitionFriction(
   relC.affinity = Math.max(-100, Math.min(100, relC.affinity + delta));
   relL.affinity = Math.max(-100, Math.min(100, relL.affinity + delta));
 
+  if (relC.affinity <= -10 && (!relC.lastFriction || world.time.totalDays - relC.lastFriction.day >= 3)) {
+    relC.lastFriction = { code: 'ambition_clash', day: world.time.totalDays };
+    relL.lastFriction = { code: 'ambition_clash', day: world.time.totalDays };
+  }
+
   if (relC.affinity <= -24) relC.relation = 'rival';
   if (relL.affinity <= -24) relL.relation = 'rival';
 }
@@ -783,6 +921,15 @@ export function tryTriggerClanRebellion(
       });
 
       if (dissident) {
+        adjustClanRelation(world, clan.id, dissident.id, -35, 'rebellion');
+        addClanHistoryMilestone(
+          clan,
+          `Rebelião de ${member.name} originou ${dissident.name} no Ano ${world.time.year}`
+        );
+        pushVillageHistory(
+          clanVillage,
+          `Ano ${world.time.year}: Rebelião interna na ${clan.name} originou ${dissident.name}.`
+        );
         if (clanVillage) {
           clanVillage.lastRebellionDay = world.time.totalDays;
         }
@@ -816,6 +963,7 @@ export function handleClanSuccession(
 
   if (livingMembers.length === 0) {
     clan.extinct = true;
+    pruneClanRelations(world);
     addClanHistoryMilestone(clan, `Linhagem extinta com a partida de ${deceased.name} no Ano ${world.time.year}`);
     if (Array.isArray(world.structures)) {
       world.structures = world.structures.filter(
@@ -999,9 +1147,162 @@ export function updateClansDaily(
     }
   }
 
-  // 3. Rebelião Interna (Clã Dissidente) — sempre avaliada mesmo se houve fundação hoje
+  // 3a. Golpe de liderança (mesmo com teto de 4 clãs) ou expulsão segura (sub-RNG isolado)
+  tryTriggerClanCoupOrExpulsion(world, emitEvent);
+
+  // 3b. Rebelião Interna (Clã Dissidente) — avaliada quando ainda há vaga para cisão
   tryTriggerClanRebellion(world, rng, emitEvent);
+
+  // 3c. Poda esparsa de relações Clã × Clã órfãs ou neutras
+  pruneClanRelations(world);
 
   // 4. Sincroniza estandartes de clãs ativos na praça de cada aldeia
   syncClanBanners(world, rng);
+}
+
+/**
+ * Avalia golpes internos de liderança (quando coesão cai ou o teto de clãs da vila impede cisão)
+ * e expulsão segura de dissidentes isolados para `clanId = null`, usando sub-RNG isolado.
+ */
+export function tryTriggerClanCoupOrExpulsion(
+  world: WorldState,
+  emitEvent?: ClanEventEmitter,
+  forceRoll = false
+): 'coup' | 'expulsion' | null {
+  if (world.time.totalDays < CLAN_REBELLION_MIN_DAY) return null;
+  const subRng = createDailyLifeRng(world, 'clans_coup', 731);
+  const villages = world.villages ?? [];
+  const defaultVid = villages[0]?.id;
+
+  for (const clan of getActiveClans(world)) {
+    const clanVillageId = clan.villageId ?? defaultVid;
+    const clanVillage = clanVillageId ? villages.find((v) => v.id === clanVillageId) : undefined;
+    const lastDay =
+      villages.length <= 1
+        ? world.lastRebellionDay
+        : (clanVillage?.lastRebellionDay ??
+          (clanVillageId === defaultVid ? world.lastRebellionDay : -999));
+    if (!forceRoll && world.time.totalDays - lastDay < CLAN_REBELLION_COOLDOWN_DAYS) {
+      continue;
+    }
+    if (world.time.totalDays - clan.foundedDay < CLAN_REBELLION_MIN_AGE_DAYS) continue;
+
+    const members = getLivingClanMembers(world, clan.id);
+    if (members.length < CLAN_REBELLION_MIN_MEMBERS) continue;
+
+    const leader = members.find((m) => m.id === clan.leaderId);
+    if (!leader) continue;
+
+    const villageClanCount = clanVillageId
+      ? world.clans.filter((c) => !c.extinct && (c.villageId ?? defaultVid) === clanVillageId).length
+      : getActiveClans(world).length;
+    const cohesion = getClanCohesion(world, clan);
+
+    const challengers = members
+      .filter((m) => {
+        if (m.id === leader.id || m.lifeStage === 'child' || m.partnerId === leader.id) return false;
+        const aff = m.relationships[leader.id]?.affinity ?? 0;
+        return aff <= -28;
+      })
+      .sort(
+        (a, b) =>
+          (a.relationships[leader.id]?.affinity ?? 0) -
+          (b.relationships[leader.id]?.affinity ?? 0)
+      );
+
+    const challenger = challengers[0];
+    if (!challenger) continue;
+
+    const supporters = members.filter((m) => {
+      if (m.id === leader.id || m.id === challenger.id || m.lifeStage === 'child') return false;
+      const affC = m.relationships[challenger.id]?.affinity ?? 0;
+      const affL = m.relationships[leader.id]?.affinity ?? 0;
+      return affC > affL + 8 || affL <= -15;
+    });
+
+    const canAttemptCoup =
+      (cohesion < 45 && supporters.length >= 2) ||
+      (villageClanCount >= MAX_ACTIVE_CLANS && supporters.length >= 2);
+
+    if (canAttemptCoup) {
+      if (!forceRoll && subRng() >= 0.45) continue;
+      const oldLeaderName = leader.name;
+      clan.leaderId = challenger.id;
+      addClanHistoryMilestone(
+        clan,
+        `${challenger.name} tomou a liderança de ${oldLeaderName} por golpe interno no Ano ${world.time.year}`
+      );
+      addDiaryEntry(
+        challenger,
+        world.time,
+        `Assumiu a liderança da ${clan.name} após contestar ${oldLeaderName}.`,
+        'clan'
+      );
+      addDiaryEntry(
+        leader,
+        world.time,
+        `Perdeu a liderança da ${clan.name} para ${challenger.name} em disputa interna.`,
+        'clan'
+      );
+      notifyProtagonistEvent(
+        world,
+        challenger,
+        'clan',
+        `${challenger.name} tomou a liderança da ${clan.name}!`
+      );
+      if (clanVillage) {
+        clanVillage.lastRebellionDay = world.time.totalDays;
+        pushVillageHistory(
+          clanVillage,
+          `Ano ${world.time.year}: Golpe na ${clan.name} — ${challenger.name} depôs ${oldLeaderName}.`
+        );
+      }
+      world.lastRebellionDay = world.time.totalDays;
+      if (emitEvent) {
+        emitEvent(
+          'clan',
+          `${challenger.name} liderou um golpe interno na ${clan.name} e destituiu ${oldLeaderName}.`,
+          { agentId: challenger.id, x: challenger.x, y: challenger.y },
+          clan.crest
+        );
+      }
+      return 'coup';
+    }
+
+    const affWithLeader = challenger.relationships[leader.id]?.affinity ?? 0;
+    const isProtagonist =
+      challenger.isProtagonist || (world.protagonistIds ?? []).includes(challenger.id);
+    if (
+      villageClanCount >= MAX_ACTIVE_CLANS &&
+      affWithLeader <= -40 &&
+      !isProtagonist &&
+      supporters.length === 0
+    ) {
+      if (!forceRoll && subRng() >= 0.35) continue;
+      challenger.clanId = null;
+      addClanHistoryMilestone(
+        clan,
+        `${challenger.name} foi expulso da casa por ${leader.name} no Ano ${world.time.year}`
+      );
+      addDiaryEntry(
+        challenger,
+        world.time,
+        `Foi expulso da ${clan.name} após romper com ${leader.name}.`,
+        'clan'
+      );
+      if (clanVillage) clanVillage.lastRebellionDay = world.time.totalDays;
+      world.lastRebellionDay = world.time.totalDays;
+      if (emitEvent) {
+        emitEvent(
+          'clan',
+          `${challenger.name} foi expulso da ${clan.name} após grave rixa com ${leader.name}.`,
+          { agentId: challenger.id, x: challenger.x, y: challenger.y },
+          clan.crest
+        );
+      }
+      return 'expulsion';
+    }
+  }
+
+  return null;
 }

@@ -22,7 +22,11 @@ import {
   syncClanBanners,
 } from './clans';
 import { addDiaryEntry, hasAcquiredTrait } from './traits';
-import { getChunkKeyFromPosition } from './villages';
+import {
+  buildLegacyVillageFoundingEntry,
+  getChunkKeyFromPosition,
+  pushVillageHistory,
+} from './villages';
 import { addMoodMemory } from './mood';
 import { addWorldRumor } from './dialogue';
 import {
@@ -466,6 +470,28 @@ export function runVillageCouncilElection(
       `Venceu o Conselho de ${village.name} no Ano ${world.time.year} (${getVillageCouncilFocusLabel(rulingFocus)})`
     );
   }
+  if (marshal?.clanId && marshal.clanId !== winnerClan?.id) {
+    const marshalClan = getClanById(world, marshal.clanId);
+    if (marshalClan) {
+      addClanHistoryMilestone(
+        marshalClan,
+        `${marshal.name} assumiu como Marechal de ${village.name} no Ano ${world.time.year}`
+      );
+    }
+  }
+  if (treasurer?.clanId && treasurer.clanId !== winnerClan?.id && treasurer.clanId !== marshal?.clanId) {
+    const treasClan = getClanById(world, treasurer.clanId);
+    if (treasClan) {
+      addClanHistoryMilestone(
+        treasClan,
+        `${treasurer.name} assumiu como Tesoureiro de ${village.name} no Ano ${world.time.year}`
+      );
+    }
+  }
+  pushVillageHistory(
+    village,
+    `Ano ${world.time.year}: Conselho eleito — Chefe ${chief.name} (${getVillageCouncilFocusLabel(rulingFocus)}).`
+  );
 
   // Atualiza rivalidade entre clãs derrotados e o clã vencedor na mesma vila
   if (winnerClan && rankedClans.length >= 2) {
@@ -608,6 +634,19 @@ export function handleCouncilSuccessionForVillage(
       taken.add(successor.id);
       council.rulingFocus = deriveCouncilRulingFocus(successor, world, village);
       changed = true;
+      pushVillageHistory(
+        village,
+        `Ano ${world.time.year}: ${successor.name} assumiu como novo Chefe do Conselho.`
+      );
+      if (successor.clanId) {
+        const succClan = getClanById(world, successor.clanId);
+        if (succClan) {
+          addClanHistoryMilestone(
+            succClan,
+            `${successor.name} assumiu a chefia do Conselho de ${village.name} no Ano ${world.time.year}`
+          );
+        }
+      }
       emitEvent?.(
         'clan',
         `Sucessão no Conselho de ${village.name}: ${successor.name} assumiu como novo Chefe.`,
@@ -740,6 +779,28 @@ export function updateClanRivalriesDaily(world: WorldState): void {
         if (ruling) {
           clan.rivalClanId = ruling.id;
           clan.rivalryScore = Math.min(100, (clan.rivalryScore ?? 0) + 12);
+        }
+      }
+
+      // Sincroniza a pior relação negativa da matriz Clã × Clã com os campos legados
+      if (world.clanRelations) {
+        let worstOtherId: string | null = null;
+        let worstAbsScore = 0;
+        for (const other of clans) {
+          if (other.id === clan.id) continue;
+          const key = clan.id < other.id ? `${clan.id}::${other.id}` : `${other.id}::${clan.id}`;
+          const entry = world.clanRelations[key];
+          if (entry && entry.score <= -15) {
+            const abs = Math.min(100, Math.round(Math.abs(entry.score)));
+            if (abs > worstAbsScore) {
+              worstAbsScore = abs;
+              worstOtherId = other.id;
+            }
+          }
+        }
+        if (worstOtherId && worstAbsScore > (clan.rivalryScore ?? 0)) {
+          clan.rivalClanId = worstOtherId;
+          clan.rivalryScore = worstAbsScore;
         }
       }
     }
@@ -1043,13 +1104,31 @@ export function tryTriggerOrganicVillageSplit(
     materials: {},
     nextHouseNumber: 1,
     race: motherVillage.race ?? 'human',
+    settlementOrigin: 'split',
     parentVillageId: motherVillage.id,
     foundedYear: world.time.year,
     foundedDay: world.time.totalDays,
     influence: 0,
     claimedChunks: [site.chunkKey],
+    history: [
+      buildLegacyVillageFoundingEntry(
+        {
+          name: villageName,
+          foundedYear: world.time.year,
+          settlementOrigin: 'split',
+          race: motherVillage.race ?? 'human',
+          parentVillageId: motherVillage.id,
+        },
+        motherVillage.name
+      ),
+    ],
     council: createDefaultVillageCouncil(world.time.year + 2),
   };
+
+  pushVillageHistory(
+    motherVillage,
+    `Ano ${world.time.year}: Cisão orgânica — ${dissidents.length} dissidentes fundaram ${villageName}.`
+  );
 
   // Libera o chunk da nova vila de reivindicações antigas (se houver)
   for (const existingV of world.villages) {

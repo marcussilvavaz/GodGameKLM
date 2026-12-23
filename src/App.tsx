@@ -5,6 +5,7 @@ import type {
   AdventurerParty,
   CameraState,
   ChronicleChapter,
+  Clan,
   DayPhase,
   DivineWeatherState,
   DungeonSite,
@@ -30,6 +31,7 @@ import type {
   WorldState,
 } from './types/world';
 import { getChunkBiomeAt } from './simulation/mapGenerator';
+import { getVillageLivingProphet } from './simulation/lostGod';
 import {
   createWorldState,
   pushWorldEvent,
@@ -73,12 +75,24 @@ import { SoundEngine, type AudioWeatherKind } from './audio/soundEngine';
 import {
   AUTOSAVE_INTERVAL_MS,
   buildExportFilename,
+  buildWorldSaveEnvelope,
+  clearAutoSave,
   loadWorldFromLocalStorage,
   parseWorldSaveJson,
   saveWorldToLocalStorage,
   serializeWorldSave,
   type SavedCameraSnapshot,
 } from './storage/saveManager';
+import {
+  clearAutoSaveFromIndexedDB,
+  clearIdbPointer,
+  createSaveEpochGuard,
+  hasIdbPointer,
+  IDB_MIRROR_THRESHOLD_BYTES,
+  readAutoSaveFromIndexedDB,
+  setIdbPointer,
+  writeAutoSaveToIndexedDB,
+} from './storage/indexedDbSave';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { getClanById } from './simulation/clans';
 import {
@@ -91,12 +105,17 @@ import {
   toggleProtagonist,
 } from './simulation/protagonists';
 import { TopBar } from './ui/TopBar';
-import { ProtagonistsBar, type ProtagonistSummary } from './ui/ProtagonistsBar';
+import {
+  ProtagonistsBar,
+  type ActiveDungeonRunSummary,
+  type ProtagonistSummary,
+} from './ui/ProtagonistsBar';
 import { DivineToolbar } from './ui/DivineToolbar';
 import {
   InspectorPanel,
   type AgentClanSnapshot,
   type AgentRelationsSnapshot,
+  type LostGodStatueInspectorData,
   type RelatedAgentLink,
   type RequestedInspectorTab,
 } from './ui/InspectorPanel';
@@ -106,9 +125,14 @@ import { WorldMenuModal } from './ui/WorldMenuModal';
 import { ChronicleBookModal } from './ui/ChronicleBookModal';
 import { DungeonWatchModal } from './ui/DungeonWatchModal';
 import { PrayerModal } from './ui/PrayerModal';
+import { GeopoliticsModal } from './ui/GeopoliticsModal';
+import { ClanSheet } from './ui/ClanSheet';
 import { applyPrayerReply } from './simulation/prayers';
 import { requestPrayerReplyAsync } from './services/prayerService';
-import type { DungeonDivinePowerResult } from './simulation/dungeons';
+import {
+  resolveWatchedDungeonRun,
+  type DungeonDivinePowerResult,
+} from './simulation/dungeons';
 import {
   applyMacroDirective,
   clearMacroDirectiveBackoffForManualRetry,
@@ -174,6 +198,7 @@ interface HudSnapshot {
   freeFaithMode: boolean;
   events: WorldEvent[];
   protagonists: ProtagonistSummary[];
+  activeDungeonRuns: ActiveDungeonRunSummary[];
   selectedAgent: Agent | null;
   selectedAgentRelations: AgentRelationsSnapshot | null;
   selectedAgentClan: AgentClanSnapshot | null;
@@ -181,6 +206,7 @@ interface HudSnapshot {
   selectedMonster: Monster | null;
   selectedDungeon: DungeonSite | null;
   selectedCaravan: MerchantCaravanState | null;
+  selectedLostGodStatue: LostGodStatueInspectorData | null;
   selectedDungeonGuardiansAlive: number;
   selectedDungeonBiomeName: string | null;
   selectedGoblinCamp: GoblinCamp | null;
@@ -253,7 +279,37 @@ function resolveAgentRelations(world: WorldState, agent: Agent): AgentRelationsS
     }
   }
 
-  return { parents, partner, children, bestFriend, rival };
+  const knownLinks = Object.values(agent.relationships)
+    .map((rel) => {
+      const found = byId.get(rel.targetId);
+      if (!found) return null;
+      return {
+        id: found.id,
+        name: found.name,
+        alive: found.alive,
+        affinity: Math.round(rel.affinity * 10) / 10,
+        relation: rel.relation,
+        ...(rel.lastFriction ? { lastFriction: rel.lastFriction } : {}),
+        isKin: kinIds.has(rel.targetId),
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null)
+    .sort((a, b) => {
+      const score = (entry: typeof a) => {
+        if (entry.id === agent.partnerId) return 10_000;
+        let s = 0;
+        if (entry.isKin) s += 2_000;
+        if (entry.relation === 'rival') s += 1_200;
+        if (entry.lastFriction) s += 600;
+        if (entry.alive) s += 150;
+        s += Math.abs(entry.affinity) * 5;
+        return s;
+      };
+      return score(b) - score(a);
+    })
+    .slice(0, 16);
+
+  return { parents, partner, children, bestFriend, rival, knownLinks };
 }
 
 function resolveAgentClan(world: WorldState, agent: Agent): AgentClanSnapshot | null {
@@ -332,6 +388,7 @@ function buildHudSnapshot(
   let selectedMonster: Monster | null = null;
   let selectedDungeon: DungeonSite | null = null;
   let selectedCaravan: MerchantCaravanState | null = null;
+  let selectedLostGodStatue: LostGodStatueInspectorData | null = null;
   let selectedDungeonGuardiansAlive = 0;
   let selectedDungeonBiomeName: string | null = null;
   let selectedGoblinCamp: GoblinCamp | null = null;
@@ -462,6 +519,37 @@ function buildHudSnapshot(
         specialItem: found.specialItem ? { ...found.specialItem } : null,
       };
     }
+  } else if (selection?.type === 'lost_god_statue') {
+    const found = (world.lostGodStatues ?? []).find((s) => s.id === selection.id);
+    if (found) {
+      const discoveredVillages = found.discoveredByVillageIds.map((villageId) => {
+        const v = world.villages.find((vil) => vil.id === villageId);
+        const livingProphet = getVillageLivingProphet(world, villageId);
+        const matchingProphet =
+          livingProphet && livingProphet.prophet?.aspect === found.aspect ? livingProphet : null;
+        const silentUntilDay = found.silentUntilDayByVillage?.[villageId] ?? -1;
+        const silenceDaysRemaining =
+          silentUntilDay > world.time.totalDays ? silentUntilDay - world.time.totalDays : 0;
+        return {
+          villageId,
+          villageName: v?.name ?? 'Vila',
+          prophetId: matchingProphet?.id ?? null,
+          prophetName: matchingProphet?.name ?? null,
+          silenceDaysRemaining,
+        };
+      });
+      selectedLostGodStatue = {
+        statue: {
+          ...found,
+          discoveredByVillageIds: [...found.discoveredByVillageIds],
+          silentUntilDayByVillage: found.silentUntilDayByVillage
+            ? { ...found.silentUntilDayByVillage }
+            : undefined,
+        },
+        biomeName: getChunkBiomeAt(found.x, found.y, world.map)?.name ?? 'Terras Selvagens',
+        discoveredVillages,
+      };
+    }
   }
 
   const protagonists: ProtagonistSummary[] = getProtagonists(world).map((p) => {
@@ -480,6 +568,33 @@ function buildHudSnapshot(
       latestAlertMessage: unread[0]?.message ?? null,
     };
   });
+
+  const activeDungeonRuns: ActiveDungeonRunSummary[] = [];
+  const rawDungeonRuns = world.dungeonRuns ?? [];
+  if (rawDungeonRuns.length > 0) {
+    const agentById = new Map(world.agents.map((a) => [a.id, a]));
+    for (let i = 0; i < rawDungeonRuns.length; i++) {
+      const r = rawDungeonRuns[i];
+      let hasAlive = false;
+      let hasDowned = false;
+      for (let j = 0; j < r.memberIds.length; j++) {
+        const member = agentById.get(r.memberIds[j]);
+        if (!member || !member.alive || member.inDungeonId !== r.dungeonId) continue;
+        hasAlive = true;
+        if (member.unconscious) hasDowned = true;
+      }
+      if (!hasAlive) continue;
+      activeDungeonRuns.push({
+        id: r.id,
+        dungeonId: r.dungeonId,
+        theme: r.theme,
+        floor: r.floor,
+        roomIndex: r.roomIndex,
+        totalRooms: r.totalRooms,
+        hasDowned,
+      });
+    }
+  }
 
   const inspectedVillage =
     (selectedStructure
@@ -511,6 +626,7 @@ function buildHudSnapshot(
     freeFaithMode: world.freeFaithMode ?? false,
     events: world.events.slice(0, 10),
     protagonists,
+    activeDungeonRuns,
     selectedAgent,
     selectedAgentRelations,
     selectedAgentClan,
@@ -518,6 +634,7 @@ function buildHudSnapshot(
     selectedMonster,
     selectedDungeon,
     selectedCaravan,
+    selectedLostGodStatue,
     selectedDungeonGuardiansAlive,
     selectedDungeonBiomeName,
     selectedGoblinCamp,
@@ -562,12 +679,18 @@ export default function App() {
   const cameraRef = useRef<CameraState | null>(null);
   const initialBootSavedAtRef = useRef<string | null>(null);
 
+  const bootIdbCanceledRef = useRef(false);
+  const idbSaveEpochRef = useRef(createSaveEpochGuard());
+  const bootIdbAttemptedRef = useRef(false);
+
   if (!worldRef.current) {
     let restored: ReturnType<typeof loadWorldFromLocalStorage> = null;
-    try {
-      restored = loadWorldFromLocalStorage();
-    } catch {
-      restored = null;
+    if (!hasIdbPointer()) {
+      try {
+        restored = loadWorldFromLocalStorage();
+      } catch {
+        restored = null;
+      }
     }
     if (restored && restored.ok) {
       worldRef.current = restored.envelope.world;
@@ -678,6 +801,8 @@ export default function App() {
   const prayerModalOpenRef = useRef(false);
   const [prayerSubmitting, setPrayerSubmitting] = useState(false);
   const prayerSubmittingRef = useRef(false);
+  const [geopoliticsOpen, setGeopoliticsOpen] = useState(false);
+  const [geoClanSheet, setGeoClanSheet] = useState<Clan | null>(null);
   const macroInFlightRef = useRef(false);
   const chatterInFlightRef = useRef(false);
   const chronicleInFlightRef = useRef(false);
@@ -735,6 +860,7 @@ export default function App() {
     const latestEvent = world.events[0];
     if (
       latestEvent &&
+      latestEvent.type !== 'dungeon' &&
       (latestEvent.type === 'raid' ||
         latestEvent.message.includes('raptad') ||
         latestEvent.message.includes('Invasão') ||
@@ -766,13 +892,38 @@ export default function App() {
       if (!force && world.elapsedRealSeconds === lastSavedElapsedRef.current) {
         return { ok: true };
       }
-      const res = saveWorldToLocalStorage(
-        world,
-        cam ? { x: cam.targetX, y: cam.targetY, zoom: cam.targetZoom } : null
-      );
+      const epoch = idbSaveEpochRef.current.current();
+      const camPayload = cam ? { x: cam.targetX, y: cam.targetY, zoom: cam.targetZoom } : null;
+      const res = saveWorldToLocalStorage(world, camPayload);
       if (res.ok) {
         lastSavedElapsedRef.current = world.elapsedRealSeconds;
         setLastSavedAt(res.savedAt);
+        if (res.bytes < IDB_MIRROR_THRESHOLD_BYTES) {
+          // Trava (b): remove ponteiro IDB sempre que save mais novo couber com folga no localStorage
+          clearIdbPointer();
+        } else if (idbSaveEpochRef.current.isCurrent(epoch)) {
+          const mirrorJson =
+            res.json ?? JSON.stringify(buildWorldSaveEnvelope(world, camPayload, res.savedAt));
+          void writeAutoSaveToIndexedDB(mirrorJson, res.savedAt, () =>
+            idbSaveEpochRef.current.isCurrent(epoch)
+          );
+        }
+      } else {
+        // Fallback assíncrono em IndexedDB quando localStorage atingir cota
+        const savedAt = new Date().toISOString();
+        const compactJson = JSON.stringify(
+          buildWorldSaveEnvelope(world, camPayload, savedAt, true)
+        );
+        void writeAutoSaveToIndexedDB(compactJson, savedAt, () =>
+          idbSaveEpochRef.current.isCurrent(epoch)
+        ).then((ok) => {
+          if (ok && idbSaveEpochRef.current.isCurrent(epoch)) {
+            setIdbPointer();
+            clearAutoSave();
+            lastSavedElapsedRef.current = world.elapsedRealSeconds;
+            setLastSavedAt(savedAt);
+          }
+        });
       }
       return { ok: res.ok, error: res.error };
     },
@@ -781,6 +932,8 @@ export default function App() {
 
   const applyLoadedWorld = useCallback(
     (nextWorld: WorldState, savedCamera?: SavedCameraSnapshot) => {
+      bootIdbCanceledRef.current = true;
+      idbSaveEpochRef.current.invalidate();
       nextWorld.pendingSounds.length = 0;
       nextWorld.pendingVoices.length = 0;
       nextWorld.pendingEffects.length = 0;
@@ -912,13 +1065,36 @@ export default function App() {
         mapSize,
         startingMode,
       });
+      bootIdbCanceledRef.current = true;
+      const clearEpoch = idbSaveEpochRef.current.invalidate();
+      // Trava (a): limpa ponteiro e registro latest no IndexedDB ao gerar novo mundo
+      clearIdbPointer();
+      setGeopoliticsOpen(false);
+      setGeoClanSheet(null);
       chronicleAttemptedRef.current.clear();
       protagonistDiaryAttemptedRef.current.clear();
       applyLoadedWorld(nextWorld);
-      performAutoSave(true);
+      void clearAutoSaveFromIndexedDB().finally(() => {
+        if (!idbSaveEpochRef.current.isCurrent(clearEpoch)) return;
+        performAutoSave(true);
+      });
     },
     [applyLoadedWorld, performAutoSave, unlockAudio]
   );
+
+  useEffect(() => {
+    if (bootIdbAttemptedRef.current) return;
+    bootIdbAttemptedRef.current = true;
+    if (!hasIdbPointer() && initialBootSavedAtRef.current) return;
+    void readAutoSaveFromIndexedDB().then((record) => {
+      if (!record || bootIdbCanceledRef.current) return;
+      const parsed = parseWorldSaveJson(record.json);
+      if (!parsed.ok || bootIdbCanceledRef.current) return;
+      applyLoadedWorld(parsed.envelope.world, parsed.envelope.camera);
+      setLastSavedAt(parsed.envelope.savedAt);
+      lastSavedElapsedRef.current = parsed.envelope.world.elapsedRealSeconds;
+    });
+  }, [applyLoadedWorld]);
 
   const handleChangeStoryteller = useCallback(
     (nextId: StorytellerId) => {
@@ -1499,6 +1675,19 @@ export default function App() {
       setRequestedTab(null);
       const isMobile = viewportRef.current.width < 640;
 
+      // v0.36.13: Se o evento for de dungeon e houver expedição ativa naquela masmorra,
+      // abre diretamente o DungeonWatchModal (priorizando dungeonId ativo antes de target.agentId).
+      if (event.type === 'dungeon' && target.dungeonId) {
+        const candidateRun = (world.dungeonRuns ?? []).find(
+          (r) => r.dungeonId === target.dungeonId
+        );
+        const liveRun = candidateRun ? resolveWatchedDungeonRun(world, candidateRun.id) : null;
+        if (liveRun) {
+          handleWatchDungeonRun(liveRun.id);
+          return;
+        }
+      }
+
       if (target.agentId) {
         const agent = world.agents.find(
           (a) => a.id === target.agentId && (a.alive || world.protagonistIds.includes(a.id))
@@ -1561,7 +1750,7 @@ export default function App() {
       cam.targetY = target.y;
       cam.targetZoom = Math.max(cam.targetZoom, isMobile ? 1.65 : 1.9);
     },
-    [clearTargetingState, syncHudNow, unlockAudio]
+    [clearTargetingState, handleWatchDungeonRun, syncHudNow, unlockAudio]
   );
 
   const handleCloseInspector = useCallback(() => {
@@ -1806,17 +1995,14 @@ export default function App() {
       const rect = container.getBoundingClientRect();
       const width = Math.max(1, Math.floor(rect.width));
       const height = Math.max(1, Math.floor(rect.height));
-      const isMobileDevice =
-        Math.min(window.innerWidth, window.innerHeight) < 768 ||
-        Math.min(rect.width, rect.height) < 768 ||
-        Boolean(window.matchMedia?.('(pointer: coarse)').matches);
-      const maxDpr = isMobileDevice ? 1.5 : 2;
-      const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.floor(width * dpr);
       canvas.height = Math.floor(height * dpr);
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       viewportRef.current = { width, height };
     };
 
@@ -2754,12 +2940,19 @@ export default function App() {
                 onRecenter={handleRecenter}
                 pendingPrayerCount={hud.pendingPrayers.length}
                 onOpenPrayerModal={handleOpenPrayerModal}
+                showGeopoliticsButton={
+                  (worldRef.current?.clans.some((c) => !c.extinct) ?? false) ||
+                  hud.villages.length > 1
+                }
+                onOpenGeopolitics={() => setGeopoliticsOpen(true)}
               />
               <ProtagonistsBar
                 protagonists={hud.protagonists}
+                activeDungeonRuns={hud.activeDungeonRuns}
                 selectedAgentId={hud.selectedAgent?.id ?? null}
                 onSelectProtagonist={handleSelectProtagonist}
                 onDismissMemorial={handleDismissMemorial}
+                onWatchDungeonRun={handleWatchDungeonRun}
               />
               {urgentAlert && (
                 <div
@@ -2793,6 +2986,7 @@ export default function App() {
                 monster={hud.selectedMonster}
                 dungeon={hud.selectedDungeon}
                 caravan={hud.selectedCaravan}
+                lostGodStatue={hud.selectedLostGodStatue}
                 dungeonGuardiansAlive={hud.selectedDungeonGuardiansAlive}
                 dungeonBiomeName={hud.selectedDungeonBiomeName}
                 goblinCamp={hud.selectedGoblinCamp}
@@ -2821,6 +3015,7 @@ export default function App() {
                 onSelectAgent={handleSelectAgentById}
                 onSelectStructure={handleSelectStructureById}
                 onWatchDungeonRun={handleWatchDungeonRun}
+                onOpenGeopolitics={() => setGeopoliticsOpen(true)}
                 onClose={handleCloseInspector}
                 world={worldRef.current ?? undefined}
               />
@@ -2833,7 +3028,8 @@ export default function App() {
                 hud.selectedStructure ||
                 hud.selectedMonster ||
                 hud.selectedDungeon ||
-                hud.selectedCaravan
+                hud.selectedCaravan ||
+                hud.selectedLostGodStatue
                   ? 'hidden sm:flex'
                   : 'flex'
               } items-end justify-between gap-2.5`}
@@ -2841,6 +3037,11 @@ export default function App() {
               <WorldLog
                 events={hud.events}
                 chroniclesCount={hud.chronicles.length}
+                activeDungeonIds={
+                  hud.activeDungeonRuns.length > 0
+                    ? new Set(hud.activeDungeonRuns.map((r) => r.dungeonId))
+                    : undefined
+                }
                 onOpenChronicleBook={handleOpenChronicleBook}
                 onSelectEvent={handleSelectWorldEvent}
                 onInteract={clearTargetingState}
@@ -3005,6 +3206,33 @@ export default function App() {
         onFocusAgent={handleFocusPrayingAgent}
         onClose={handleClosePrayerModal}
       />
+
+      <GeopoliticsModal
+        isOpen={geopoliticsOpen}
+        world={worldRef.current}
+        onClose={() => setGeopoliticsOpen(false)}
+        onSelectClan={(clan) => {
+          setGeopoliticsOpen(false);
+          setGeoClanSheet(clan);
+        }}
+        onSelectAgent={handleSelectAgentById}
+        onFocusPos={handleFocusStructure}
+      />
+
+      {geoClanSheet && worldRef.current && (
+        <ClanSheet
+          clan={geoClanSheet}
+          world={worldRef.current}
+          onClose={() => setGeoClanSheet(null)}
+          onSelectAgent={handleSelectAgentById}
+          onSelectStructure={handleSelectStructureById}
+          onCenterPos={handleFocusStructure}
+          onOpenGeopolitics={() => {
+            setGeoClanSheet(null);
+            setGeopoliticsOpen(true);
+          }}
+        />
+      )}
     </main>
   );
 }

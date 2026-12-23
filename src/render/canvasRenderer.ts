@@ -14,6 +14,7 @@ import {
   type DungeonSite,
   type InterVillageCaravan,
   type LootPouch,
+  type LostGodStatue,
   type MerchantCaravanState,
   type Monster,
   type ResourceNode,
@@ -48,6 +49,7 @@ import {
   drawHouseBackyardProp,
   drawInterVillageCaravan,
   drawLootPouch,
+  drawLostGodStatue,
   drawMerchantCaravan,
   drawPaintedRock,
   drawResourceNode,
@@ -59,8 +61,10 @@ import {
   type FarmBlockLayout,
   type VillagePropKind,
 } from './drawStructures';
+import { getVillageRealmIdentity } from './realmIdentity';
 import { drawAgent, drawAgentSpeechOverlays, drawAnimal } from './drawAgents';
 import { drawDungeonSite, drawMonster } from './drawMonsters';
+import { isSacredProphet } from '../simulation/lostGod';
 import { drawPetQuadrupedRig } from './quadrupedRig';
 import { drawVillagerRig } from './villagerRig';
 import { base64ToUint8Array, isWorldPointExplored } from '../simulation/fogOfWar';
@@ -269,6 +273,7 @@ interface FloatingCombatText {
 
 type RenderEntry =
   | { sortY: number; kind: 'structure'; item: Structure }
+  | { sortY: number; kind: 'lost_god_statue'; item: LostGodStatue }
   | { sortY: number; kind: 'dungeon'; item: DungeonSite }
   | { sortY: number; kind: 'resource'; item: ResourceNode }
   | { sortY: number; kind: 'rock'; item: DecorProp }
@@ -1155,6 +1160,20 @@ export function pickEntityAtWorldPos(
     return { type: 'structure', id: bestStructure.id };
   }
 
+  // 2b. Estátuas do Deus Perdido visíveis (fora de névoa ou sob Olho Divino)
+  const statues = world.lostGodStatues ?? [];
+  for (let i = 0; i < statues.length; i++) {
+    const st = statues[i];
+    if (!isVisiblePos(st.x, st.y)) continue;
+    const rx = 40 + extraHitRadius * 0.5;
+    const ry = 48 + extraHitRadius * 0.5;
+    const nx = (wx - st.x) / rx;
+    const ny = (wy - (st.y - 26)) / ry;
+    if (nx * nx + ny * ny <= 1) {
+      return { type: 'lost_god_statue', id: st.id };
+    }
+  }
+
   // 3. Monstros vivos e visíveis (respeitando Névoa de Guerra / Olho Divino e sortY)
   const monsters = world.monsters ?? [];
   let bestMonster: Monster | null = null;
@@ -1200,46 +1219,56 @@ export function pickEntityAtWorldPos(
  */
 export function computeDaylightAtmosphere(dayProgress: number): {
   tintColor: string;
+  tintAlpha: number;
   nightStrength: number;
 } {
   const p = ((dayProgress % 1) + 1) % 1;
 
   if (p < 0.17) {
-    return { tintColor: 'rgba(20, 32, 64, 0.44)', nightStrength: 1 };
+    return { tintColor: 'rgba(20, 32, 64, 0.44)', tintAlpha: 0.44, nightStrength: 1 };
   }
   if (p < 0.25) {
     const t = (p - 0.17) / 0.08;
-    const r = Math.round(20 + (246 - 20) * t);
-    const g = Math.round(32 + (182 - 32) * t);
-    const b = Math.round(64 + (94 - 64) * t);
-    const a = 0.44 * (1 - t) + 0.16 * t;
-    return { tintColor: `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`, nightStrength: 1 - t };
+    const r = Math.round(20 + (244 - 20) * t);
+    const g = Math.round(32 + (174 - 32) * t);
+    const b = Math.round(64 + (82 - 64) * t);
+    const a = 0.44 * (1 - t) + 0.09 * t;
+    return { tintColor: `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`, tintAlpha: a, nightStrength: 1 - t };
   }
   if (p < 0.34) {
     const t = (p - 0.25) / 0.09;
-    const a = 0.16 * (1 - t);
-    return { tintColor: `rgba(250, 202, 114, ${a.toFixed(3)})`, nightStrength: 0 };
+    const a = 0.09 * (1 - t);
+    return {
+      tintColor: a > 0.001 ? `rgba(248, 192, 98, ${a.toFixed(3)})` : 'rgba(0, 0, 0, 0)',
+      tintAlpha: a,
+      nightStrength: 0,
+    };
   }
   if (p < 0.68) {
-    return { tintColor: 'rgba(255, 244, 210, 0.03)', nightStrength: 0 };
+    return { tintColor: 'rgba(0, 0, 0, 0)', tintAlpha: 0, nightStrength: 0 };
   }
   if (p < 0.76) {
     const t = (p - 0.68) / 0.08;
-    const a = 0.03 + t * 0.21;
-    return { tintColor: `rgba(238, 126, 56, ${a.toFixed(3)})`, nightStrength: t * 0.25 };
+    const a = t * 0.22;
+    return {
+      tintColor: a > 0.001 ? `rgba(238, 126, 56, ${a.toFixed(3)})` : 'rgba(0, 0, 0, 0)',
+      tintAlpha: a,
+      nightStrength: t * 0.25,
+    };
   }
   if (p < 0.86) {
     const t = (p - 0.76) / 0.1;
     const r = Math.round(238 + (20 - 238) * t);
     const g = Math.round(126 + (32 - 126) * t);
     const b = Math.round(56 + (64 - 56) * t);
-    const a = 0.24 + t * 0.2;
+    const a = 0.22 + t * 0.22;
     return {
       tintColor: `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`,
+      tintAlpha: a,
       nightStrength: 0.25 + t * 0.75,
     };
   }
-  return { tintColor: 'rgba(20, 32, 64, 0.44)', nightStrength: 1 };
+  return { tintColor: 'rgba(20, 32, 64, 0.44)', tintAlpha: 0.44, nightStrength: 1 };
 }
 
 const GOLDEN_BURST_COOLDOWN_SEC = 0.45;
@@ -2171,6 +2200,9 @@ export function renderWorld(
 
   const atmosphere = computeDaylightAtmosphere(world.time.dayProgress);
 
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
   ctx.fillStyle = '#334131';
   ctx.fillRect(0, 0, viewportW, viewportH);
 
@@ -2484,6 +2516,16 @@ export function renderWorld(
     list.push({ sortY: d.y + 12, kind: 'dungeon', item: d });
   }
 
+  const statues = world.lostGodStatues ?? [];
+  for (let i = 0; i < statues.length; i++) {
+    const st = statues[i];
+    if (st.x < viewLeft - 90 || st.x > viewRight + 90 || st.y < viewTop - 90 || st.y > viewBottom + 90) {
+      continue;
+    }
+    if (!isPointRevealed(st.x, st.y)) continue;
+    list.push({ sortY: st.y + 12, kind: 'lost_god_statue', item: st });
+  }
+
   for (let i = 0; i < world.animals.length; i++) {
     const a = world.animals[i];
     if (a.x < viewLeft || a.x > viewRight || a.y < viewTop || a.y > viewBottom) continue;
@@ -2707,10 +2749,20 @@ export function renderWorld(
           bannerCrest,
           v?.race,
           captiveAgent,
-          captiveSelected
+          captiveSelected,
+          v ? getVillageRealmIdentity(v, world.villages) : null
         );
         break;
       }
+      case 'lost_god_statue':
+        drawLostGodStatue(
+          ctx,
+          entry.item,
+          renderer.animTime,
+          world.time.season,
+          selection?.type === 'lost_god_statue' && selection.id === entry.item.id
+        );
+        break;
       case 'dungeon':
         drawDungeonSite(
           ctx,
@@ -2963,7 +3015,11 @@ export function renderWorld(
             }
           }
         }
-        bl.isColdOutdoors = isWinterFrame && !entry.item.activeCamp && !nearWarmth;
+        bl.isColdOutdoors =
+          isWinterFrame &&
+          !entry.item.activeCamp &&
+          !nearWarmth &&
+          !isSacredProphet(entry.item);
         bl.isHeavyStorm = isHeavyStormFrame;
         bl.isIntenseHeat =
           (isHeatwaveFrame || isSummerFrame) &&
@@ -3089,8 +3145,10 @@ export function renderWorld(
 
   // 6. Camada de iluminação contínua Dia/Noite + clima (sem overdraw duplo chuva/tempestade) + halos quentes
   ctx.save();
-  ctx.fillStyle = atmosphere.tintColor;
-  ctx.fillRect(0, 0, viewportW, viewportH);
+  if (atmosphere.tintAlpha > 0.001) {
+    ctx.fillStyle = atmosphere.tintColor;
+    ctx.fillRect(0, 0, viewportW, viewportH);
+  }
 
   // Escolhe no máximo 1 overlay de precipitação (o mais intenso) evitando duplicar fillRect + 88 streaks
   let precipKind: 'none' | 'rain' | 'storm' | 'hurricane' = 'none';

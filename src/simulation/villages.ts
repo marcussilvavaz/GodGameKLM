@@ -47,6 +47,66 @@ export const HOUSE_CAPACITY = 4;
 export const STONE_HOUSE_CAPACITY = 5;
 export const MAX_VILLAGE_HOUSES = 8;
 export const FOUNDER_COUNT = 5;
+export const MAX_VILLAGE_HISTORY = 16;
+export const MAX_HISTORY_LINE_CHARS = 120;
+
+const LEGACY_RACE_LABEL: Record<CivilizedRace, string> = {
+  human: 'Humanos',
+  elf: 'Elfos',
+  dwarf: 'Anões',
+  orc: 'Orcs',
+};
+
+/**
+ * Sintetiza deterministicamente a entrada inicial [0] do Diário do Reino (sem consumir RNG).
+ */
+export function buildLegacyVillageFoundingEntry(
+  village: Pick<Village, 'name' | 'foundedYear' | 'settlementOrigin' | 'race' | 'parentVillageId'>,
+  parentVillageName?: string | null
+): string {
+  const year = Math.max(1, Math.floor(village.foundedYear ?? 1));
+  let line: string;
+  if (village.settlementOrigin === 'split' || village.parentVillageId) {
+    line = parentVillageName
+      ? `Ano ${year}: Fundação de ${village.name} por cisão de ${parentVillageName}.`
+      : `Ano ${year}: Fundação de ${village.name} por cisão orgânica.`;
+  } else if (
+    village.settlementOrigin === 'racial' ||
+    (village.race && village.race !== 'human')
+  ) {
+    const raceLabel = LEGACY_RACE_LABEL[village.race ?? 'human'] ?? 'Povo Livre';
+    line = `Ano ${year}: Fundação de ${village.name} (${raceLabel}).`;
+  } else {
+    line = `Ano ${year}: Fundação de ${village.name}.`;
+  }
+  return line.slice(0, MAX_HISTORY_LINE_CHARS);
+}
+
+/**
+ * Registra um marco cívico/político no Diário do Reino (`village.history`):
+ * - Teto FIFO de `MAX_VILLAGE_HISTORY` (16), preservando sempre o índice `[0]` de fundação.
+ * - Deduplicação consecutiva de linha idêntica e truncamento em `<= 120` chars.
+ */
+export function pushVillageHistory(
+  village: Village | undefined | null,
+  text: string
+): void {
+  if (!village) return;
+  const clean = text.trim().slice(0, MAX_HISTORY_LINE_CHARS);
+  if (!clean) return;
+  if (!Array.isArray(village.history)) {
+    village.history = [];
+  }
+  if (village.history[village.history.length - 1] === clean) return;
+  village.history.push(clean);
+  if (village.history.length > MAX_VILLAGE_HISTORY) {
+    const first = village.history[0];
+    village.history = [
+      first,
+      ...village.history.slice(village.history.length - (MAX_VILLAGE_HISTORY - 1)),
+    ];
+  }
+}
 
 const VILLAGE_NAMES = [
   'Aldeia da Clareira',
@@ -268,11 +328,13 @@ export function createInitialVillage(
     pelts: 0,
     nextHouseNumber: 1,
     race: 'human',
+    settlementOrigin: 'founding',
     parentVillageId: null,
     foundedYear: 1,
     foundedDay: 1,
     influence: 0,
     claimedChunks: [getChunkKeyFromPosition(center.x, center.y, map)],
+    history: [`Ano 1: Fundação de ${villageName}.`],
     council: {
       chiefAgentId: null,
       marshalAgentId: null,
