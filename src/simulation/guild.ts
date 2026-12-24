@@ -34,11 +34,14 @@ import {
   isWorldCooldownTickManaged,
   pushCombatTextCue,
   recoverFromUnconscious,
+  resolveArcherWeaponStance,
   scoreCraftedItemForAgent,
   scoreEquippedSlotForAgent,
+  stepRangedKiting,
   syncAgentHpFromHealthPct,
   tryCastClericHealingPrayer,
   tryConsumeHealingPotion,
+  tryWarriorGapCloserCharge,
 } from './combat';
 import {
   applyCraftedItemToAgent,
@@ -46,7 +49,7 @@ import {
   resolveAgentAttackMonster,
   spawnLootPouch,
 } from './monsters';
-import { resolveAgentVsAgentAttack, stepRangedKiting } from './goblins';
+import { resolveAgentVsAgentAttack } from './goblins';
 import { ensureAgentEquipment } from './economy';
 import { ensureAgentBag, MAX_AGENT_POTIONS } from './inventory';
 import { syncAgentEquipmentSlots } from './equipmentSets';
@@ -2712,29 +2715,52 @@ export function stepAdventurerParties(
           m.actionLabel = `Enfrentando ${nearbyMonster.name}`;
           m.facing = nearbyMonster.x >= m.x ? 1 : -1;
           if (isRangedAttacker) {
-            const moveState = stepRangedKiting(
-              m,
-              nearbyMonster.x,
-              nearbyMonster.y,
-              attackRange,
-              simDt,
-              world,
-              { kiteDist: 56, kiteSpeed: 54, chaseSpeed: 62 }
-            );
-            const postMoveDist = Math.hypot(nearbyMonster.x - m.x, nearbyMonster.y - m.y);
-            if (
-              (moveState === 'hold' || moveState === 'kiting' || postMoveDist <= attackRange) &&
-              (m.combatCooldown ?? 0) <= 0
-            ) {
-              resolveAgentAttackMonster(
+            const isPhysicalRanged = m.guildClass !== 'Mago' && (weapon === 'bow' || weapon === 'crossbow' || m.guildClass === 'Arqueiro');
+            const stance = isPhysicalRanged
+              ? resolveArcherWeaponStance(m, world, { extraTarget: nearbyMonster })
+              : 'bow';
+            const useDagger = isPhysicalRanged && stance === 'dagger';
+            if (useDagger) {
+              if (dMon > 36) {
+                moveEntityTowardWithBridge(m, nearbyMonster.x, nearbyMonster.y, 62, simDt, world);
+              } else {
+                m.vx = 0;
+                m.vy = 0;
+              }
+              if (dMon <= 36 && (m.combatCooldown ?? 0) <= 0) {
+                resolveAgentAttackMonster(m, nearbyMonster, weapon, world, rng, emitEvent, {
+                  implicitDagger: true,
+                });
+                m.combatCooldown = 1.4;
+              }
+            } else {
+              const moveState = stepRangedKiting(
                 m,
-                nearbyMonster,
-                isRangedClass && m.guildClass === 'Arqueiro' && weapon !== 'crossbow' ? 'bow' : weapon,
+                nearbyMonster.x,
+                nearbyMonster.y,
+                attackRange,
+                simDt,
                 world,
-                rng,
-                emitEvent
+                { kiteDist: 56, kiteSpeed: 54, chaseSpeed: 62 }
               );
-              m.combatCooldown = 1.4;
+              const postMoveDist = Math.hypot(nearbyMonster.x - m.x, nearbyMonster.y - m.y);
+              if (
+                (moveState === 'hold' ||
+                  moveState === 'kiting' ||
+                  moveState === 'paused' ||
+                  postMoveDist <= attackRange) &&
+                (m.combatCooldown ?? 0) <= 0
+              ) {
+                resolveAgentAttackMonster(
+                  m,
+                  nearbyMonster,
+                  isRangedClass && m.guildClass === 'Arqueiro' && weapon !== 'crossbow' ? 'bow' : weapon,
+                  world,
+                  rng,
+                  emitEvent
+                );
+                m.combatCooldown = 1.4;
+              }
             }
           } else if (dMon > attackRange) {
             moveEntityTowardWithBridge(m, nearbyMonster.x, nearbyMonster.y, 62, simDt, world);
@@ -2812,30 +2838,59 @@ export function stepAdventurerParties(
           m.actionLabel = `Enfrentando ${nearbyGoblin.name}`;
           m.facing = nearbyGoblin.x >= m.x ? 1 : -1;
           if (isRangedAttacker) {
-            const moveState = stepRangedKiting(
-              m,
-              nearbyGoblin.x,
-              nearbyGoblin.y,
-              attackRange,
-              simDt,
-              world,
-              { kiteDist: 56, kiteSpeed: 54, chaseSpeed: 62 }
-            );
-            if ((moveState === 'hold' || moveState === 'kiting') && (m.combatCooldown ?? 0) <= 0) {
-              resolveAgentVsAgentAttack(
+            const isPhysicalRanged = m.guildClass !== 'Mago' && (m.guildClass === 'Arqueiro' || isRangedWeapon);
+            const stance = isPhysicalRanged
+              ? resolveArcherWeaponStance(m, world, { extraTarget: nearbyGoblin })
+              : 'bow';
+            const useDagger = isPhysicalRanged && stance === 'dagger';
+            if (useDagger) {
+              if (dGob > 36) {
+                moveEntityTowardWithBridge(m, nearbyGoblin.x, nearbyGoblin.y, 62, simDt, world);
+              } else {
+                m.vx = 0;
+                m.vy = 0;
+              }
+              if (dGob <= 36 && (m.combatCooldown ?? 0) <= 0) {
+                resolveAgentVsAgentAttack(
+                  m,
+                  nearbyGoblin,
+                  world,
+                  rng,
+                  { isMagic: false, isRanged: false, implicitDagger: true },
+                  emitEvent
+                );
+                m.combatCooldown = 1.45;
+              }
+            } else {
+              const moveState = stepRangedKiting(
                 m,
-                nearbyGoblin,
+                nearbyGoblin.x,
+                nearbyGoblin.y,
+                attackRange,
+                simDt,
                 world,
-                rng,
-                {
-                  isMagic: m.guildClass === 'Mago',
-                  isRanged: m.guildClass === 'Arqueiro' || isRangedWeapon,
-                },
-                emitEvent
+                { kiteDist: 56, kiteSpeed: 54, chaseSpeed: 62 }
               );
-              m.combatCooldown = 1.45;
+              if (
+                (moveState === 'hold' || moveState === 'kiting' || moveState === 'paused') &&
+                (m.combatCooldown ?? 0) <= 0
+              ) {
+                resolveAgentVsAgentAttack(
+                  m,
+                  nearbyGoblin,
+                  world,
+                  rng,
+                  {
+                    isMagic: m.guildClass === 'Mago',
+                    isRanged: m.guildClass === 'Arqueiro' || isRangedWeapon,
+                  },
+                  emitEvent
+                );
+                m.combatCooldown = 1.45;
+              }
             }
           } else if (dGob > attackRange) {
+            tryWarriorGapCloserCharge(m, nearbyGoblin, world, simDt);
             moveEntityTowardWithBridge(m, nearbyGoblin.x, nearbyGoblin.y, 62, simDt, world);
           } else {
             m.vx = 0;

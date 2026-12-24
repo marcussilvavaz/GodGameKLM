@@ -90,6 +90,7 @@ import {
 import {
   createFootstepDustPool,
   createSurfaceVfxPool,
+  drawSurfaceSkillTag,
   drawSurfaceVfxPool,
   emitFootstepDustOrSplash,
   getEntityVisualRecoil,
@@ -99,6 +100,7 @@ import {
   stepAndDrawFootstepDust,
   stepSurfaceVfxPool,
   type FootstepDustPoolState,
+  type SurfaceSkillTagSlot,
   type SurfaceVfxPoolState,
 } from './surfaceCombatVfx';
 
@@ -111,8 +113,9 @@ export const SPEECH_TEXT_MIN_ZOOM = 1.25;
 
 /**
  * Seleciona até 2 habitantes simultâneos para exibir balões de fala em texto:
- * - O habitante selecionado SEMPRE exibe sua fala ativa (mesmo em zoom mais aberto).
- * - Com zoom >= 1.25, preenche até 2 balões priorizando selecionado e diálogos na fogueira.
+ * - O habitante selecionado tem bônus de prioridade, mas NÃO sobrepõe falas urgentes/de crise.
+ * - Com zoom >= 1.25 (ou >= 0.72 para selecionado, cativos e falas urgentes priority >= 6),
+ *   preenche até 2 balões ordenados por pontuação unificada.
  */
 export function selectActiveTextSpeechIds(
   world: WorldState,
@@ -135,40 +138,12 @@ export function selectActiveTextSpeechIds(
   const isInBounds = (ag: Agent) =>
     !bounds ||
     (ag.x >= bounds.left && ag.x <= bounds.right && ag.y >= bounds.top && ag.y <= bounds.bottom);
-
-  // 1. O habitante selecionado sempre exibe seu balão de texto ativo, mesmo com zoom mais aberto
-  if (selection?.type === 'agent') {
-    let selected: Agent | undefined;
-    for (let i = 0; i < world.agents.length; i++) {
-      if (world.agents[i].id === selection.id) {
-        selected = world.agents[i];
-        break;
-      }
-    }
-    if (
-      selected &&
-      selected.alive &&
-      !selected.isInsideHouse &&
-      !selected.activeCamp &&
-      !selected.inDungeonId &&
-      selected.speech &&
-      selected.speech.timer > 0 &&
-      isInBounds(selected)
-    ) {
-      result.add(selected.id);
-    }
-  }
-
-  // 2. A partir de zoom >= 1.25 (ou >= 0.72 para cativos pedindo socorro), completa até no máximo 2 balões simultâneos
-  if (camera.zoom < 0.72 || result.size >= 2) {
-    return result;
-  }
+  const selectedId = selection?.type === 'agent' ? selection.id : null;
 
   const candidates = candidatesScratch ?? [];
   candidates.length = 0;
   for (let i = 0; i < world.agents.length; i++) {
     const ag = world.agents[i];
-    if (result.has(ag.id)) continue;
     if (
       !ag.alive ||
       ag.isInsideHouse ||
@@ -179,7 +154,12 @@ export function selectActiveTextSpeechIds(
     ) {
       continue;
     }
-    if (camera.zoom < SPEECH_TEXT_MIN_ZOOM && ag.action !== 'captive') continue;
+    const isSelected = ag.id === selectedId;
+    const isUrgent = ag.speech.priority >= 6;
+    if (!isSelected && camera.zoom < 0.72) continue;
+    if (!isSelected && camera.zoom < SPEECH_TEXT_MIN_ZOOM && ag.action !== 'captive' && !isUrgent) {
+      continue;
+    }
     if (!isInBounds(ag)) continue;
 
     let nearFire = 0;
@@ -189,12 +169,20 @@ export function selectActiveTextSpeechIds(
       if (fdx * fdx + fdy * fdy < 140 * 140) nearFire = 180;
     }
     const isCaptiveCry = ag.action === 'captive' ? 260 : 0;
+    const urgentBonus = isUrgent ? 220 : 0;
+    const selectedBonus = isSelected ? 120 : 0;
     const isSocializing = ag.action === 'socializing' ? 95 : 0;
     const cdx = ag.x - camera.x;
     const cdy = ag.y - camera.y;
     const distCam = Math.sqrt(cdx * cdx + cdy * cdy);
     const score =
-      isCaptiveCry + nearFire + isSocializing + ag.speech.priority * 20 - distCam * 0.08;
+      isCaptiveCry +
+      urgentBonus +
+      nearFire +
+      selectedBonus +
+      isSocializing +
+      ag.speech.priority * 20 -
+      distCam * 0.08;
     candidates.push({ id: ag.id, score });
   }
 
@@ -206,6 +194,116 @@ export function selectActiveTextSpeechIds(
   }
 
   return result;
+}
+
+/**
+ * Seletor unificado (v0.40.5) que faz falas (`agent.speech`) e etiquetas de habilidade da superfície
+ * (`skillTags`) competirem dentro do MESMO teto global de 2 elementos simultâneos.
+ * - Falas urgentes (`priority >= 6`) e gritos de cativo vencem etiquetas de habilidade e falas comuns.
+ * - O agente selecionado não tem reserva garantida acima de falas urgentes.
+ * - Se 2 falas urgentes ocuparem os 2 slots, a etiqueta excedente é omitida mantendo o VFX.
+ */
+export function selectActiveSurfaceBubbles(
+  world: WorldState,
+  camera: Pick<CameraState, 'x' | 'y' | 'zoom'>,
+  selection: SelectionTarget,
+  skillTags: readonly SurfaceSkillTagSlot[],
+  bounds?: { left: number; right: number; top: number; bottom: number },
+  outSpeechIds?: Set<string>,
+  outSkillTagIndices?: number[]
+): { speechIds: Set<string>; skillTagIndices: number[] } {
+  const speechIds = outSpeechIds ?? new Set<string>();
+  speechIds.clear();
+  const skillTagIndices = outSkillTagIndices ?? [];
+  skillTagIndices.length = 0;
+
+  let campfire: Structure | undefined;
+  for (let i = 0; i < world.structures.length; i++) {
+    if (world.structures[i].kind === 'campfire') {
+      campfire = world.structures[i];
+      break;
+    }
+  }
+
+  const isInBounds = (x: number, y: number) =>
+    !bounds || (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom);
+  const selectedId = selection?.type === 'agent' ? selection.id : null;
+
+  const combined: Array<{ kind: 'speech' | 'skill'; id: string; tagIdx: number; score: number }> = [];
+
+  for (let i = 0; i < world.agents.length; i++) {
+    const ag = world.agents[i];
+    if (
+      !ag.alive ||
+      ag.isInsideHouse ||
+      ag.activeCamp ||
+      ag.inDungeonId ||
+      !ag.speech ||
+      ag.speech.timer <= 0
+    ) {
+      continue;
+    }
+    const isSelected = ag.id === selectedId;
+    const isUrgent = ag.speech.priority >= 6;
+    if (!isSelected && camera.zoom < 0.72) continue;
+    if (!isSelected && camera.zoom < SPEECH_TEXT_MIN_ZOOM && ag.action !== 'captive' && !isUrgent) {
+      continue;
+    }
+    if (!isInBounds(ag.x, ag.y)) continue;
+
+    let nearFire = 0;
+    if (campfire) {
+      const fdx = ag.x - campfire.x;
+      const fdy = ag.y - campfire.y;
+      if (fdx * fdx + fdy * fdy < 140 * 140) nearFire = 180;
+    }
+    const isCaptiveCry = ag.action === 'captive' ? 260 : 0;
+    const urgentBonus = isUrgent ? 220 : 0;
+    const selectedBonus = isSelected ? 120 : 0;
+    const isSocializing = ag.action === 'socializing' ? 95 : 0;
+    const cdx = ag.x - camera.x;
+    const cdy = ag.y - camera.y;
+    const distCam = Math.sqrt(cdx * cdx + cdy * cdy);
+    const score =
+      isCaptiveCry +
+      urgentBonus +
+      nearFire +
+      selectedBonus +
+      isSocializing +
+      ag.speech.priority * 20 -
+      distCam * 0.08;
+    combined.push({ kind: 'speech', id: ag.id, tagIdx: -1, score });
+  }
+
+  for (let i = 0; i < skillTags.length; i++) {
+    const tag = skillTags[i];
+    if (!tag.active || !tag.label) continue;
+    if (camera.zoom < 0.65) continue;
+    if (!isInBounds(tag.x, tag.y)) continue;
+    const cdx = tag.x - camera.x;
+    const cdy = tag.y - camera.y;
+    const distCam = Math.sqrt(cdx * cdx + cdy * cdy);
+    // Pontuação 210: vence falas comuns (~40-160), perde para falas urgentes (>= 340) e gritos de cativo (>= 460)
+    const score = 210 - distCam * 0.08 - tag.age * 4;
+    combined.push({ kind: 'skill', id: '', tagIdx: i, score });
+  }
+
+  if (combined.length > 1) {
+    combined.sort((a, b) => b.score - a.score);
+  }
+  const maxTotal = 2;
+  let count = 0;
+  for (let i = 0; i < combined.length && count < maxTotal; i++) {
+    const item = combined[i];
+    if (item.kind === 'speech') {
+      speechIds.add(item.id);
+    } else {
+      skillTagIndices.push(item.tagIdx);
+    }
+    count++;
+  }
+
+  return { speechIds, skillTagIndices };
 }
 
 let cachedSoftwareRenderer: boolean | null = null;
@@ -262,6 +360,7 @@ interface FlyingArrowProjectile {
   toY: number;
   life: number;
   maxLife: number;
+  color?: string;
 }
 
 interface FloatingCombatText {
@@ -1569,9 +1668,11 @@ function spawnParticlesFromCue(
         toY: cue.toY,
         life: 0,
         maxLife: 0.22,
+        color: cue.color,
       });
     }
   } else if (cue.kind === 'magic_bolt' && cue.toX !== undefined && cue.toY !== undefined) {
+    const isArcane = cue.color === '#A855F7';
     if (renderer.projectiles.length < 24) {
       renderer.projectiles.push({
         kind: 'magic_bolt',
@@ -1581,6 +1682,7 @@ function spawnParticlesFromCue(
         toY: cue.toY,
         life: 0,
         maxLife: 0.28,
+        color: cue.color,
       });
     }
     for (let i = 0; i < 4; i++) {
@@ -1595,7 +1697,13 @@ function spawnParticlesFromCue(
         size: 2.6 + Math.random() * 1.4,
         rot: Math.random() * Math.PI,
         vrot: 4,
-        color: i % 2 === 0 ? '#4ADE80' : '#BBF7D0',
+        color: isArcane
+          ? i % 2 === 0
+            ? '#A855F7'
+            : '#22D3EE'
+          : i % 2 === 0
+            ? '#4ADE80'
+            : '#BBF7D0',
         shape: 'sparkle',
       });
     }
@@ -1877,33 +1985,56 @@ function updateAndDrawProjectiles(
     ctx.translate(x, y);
     ctx.rotate(angle);
     if (p.kind === 'magic_bolt') {
-      // Orbe/dardo esmeralda arcano do Xamã Goblin
-      ctx.fillStyle = 'rgba(74, 222, 128, 0.34)';
-      ctx.beginPath();
-      ctx.ellipse(-2, 0, 11, 5.2, 0, 0, Math.PI * 2);
-      ctx.fill();
+      const isArcaneBolt = p.color === '#A855F7';
+      if (isArcaneBolt) {
+        // Dardo Arcano violeta/ciano do Mago (distinto do dardo verde do Xamã Goblin)
+        ctx.fillStyle = 'rgba(168, 85, 247, 0.36)';
+        ctx.beginPath();
+        ctx.ellipse(-2, 0, 12, 5.4, 0, 0, Math.PI * 2);
+        ctx.fill();
 
-      ctx.fillStyle = '#4ADE80';
-      ctx.strokeStyle = '#1E5B3A';
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.ellipse(2, 0, 5.6, 3.1, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+        ctx.fillStyle = '#A855F7';
+        ctx.strokeStyle = '#3B0764';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.ellipse(2, 0, 6.0, 3.0, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
 
-      ctx.fillStyle = '#E6FFE9';
-      ctx.beginPath();
-      ctx.arc(3.2, 0, 1.8, 0, Math.PI * 2);
-      ctx.fill();
+        ctx.fillStyle = '#67E8F9';
+        ctx.beginPath();
+        ctx.arc(3.4, 0, 1.9, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Orbe/dardo esmeralda arcano do Xamã Goblin
+        ctx.fillStyle = 'rgba(74, 222, 128, 0.34)';
+        ctx.beginPath();
+        ctx.ellipse(-2, 0, 11, 5.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#4ADE80';
+        ctx.strokeStyle = '#1E5B3A';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.ellipse(2, 0, 5.6, 3.1, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#E6FFE9';
+        ctx.beginPath();
+        ctx.arc(3.2, 0, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
     } else {
-      ctx.strokeStyle = '#6E4528';
-      ctx.lineWidth = 1.6;
+      const isGoldenArrow = p.color === '#FBBF24';
+      ctx.strokeStyle = isGoldenArrow ? '#F59E0B' : '#6E4528';
+      ctx.lineWidth = isGoldenArrow ? 2.0 : 1.6;
       ctx.beginPath();
       ctx.moveTo(-8, 0);
       ctx.lineTo(7, 0);
       ctx.stroke();
 
-      ctx.fillStyle = '#C6CFD6';
+      ctx.fillStyle = isGoldenArrow ? '#FEF08A' : '#C6CFD6';
       ctx.beginPath();
       ctx.moveTo(10, 0);
       ctx.lineTo(5.5, -2.2);
@@ -1911,7 +2042,7 @@ function updateAndDrawProjectiles(
       ctx.closePath();
       ctx.fill();
 
-      ctx.strokeStyle = '#F2E7CF';
+      ctx.strokeStyle = isGoldenArrow ? '#FDE68A' : '#F2E7CF';
       ctx.lineWidth = 1.1;
       ctx.beginPath();
       ctx.moveTo(-8, 0);
@@ -2476,21 +2607,23 @@ export function renderWorld(
     world.time.season
   );
 
-  // Seleciona no máximo 2 habitantes simultâneos para exibir balão de texto:
-  // sempre exibe o selecionado e, com zoom >= 1.25, prioriza diálogos na fogueira.
-  const activeTextSpeechIds = selectActiveTextSpeechIds(
+  // Seleciona no máximo 2 elementos simultâneos compartilhados entre balões de fala e etiquetas de habilidade:
+  // falas urgentes vencem etiquetas de habilidade e falas comuns do agente selecionado.
+  const activeBubbleSelection = selectActiveSurfaceBubbles(
     world,
     camera,
     selection,
+    renderer.surfaceVfxPool.skillTags,
     {
       left: viewLeft,
       right: viewRight,
       top: viewTop,
       bottom: viewBottom,
     },
-    renderer.activeSpeechIds,
-    renderer.speechCandidatesScratch
+    renderer.activeSpeechIds
   );
+  const activeTextSpeechIds = activeBubbleSelection.speechIds;
+  const activeSkillTagIndices = activeBubbleSelection.skillTagIndices;
 
   // Conta quantos moradores estão dormindo dentro de cada casa
   const sleepingMap = renderer.sleepingByHouse;
@@ -3208,12 +3341,28 @@ export function renderWorld(
     });
   }
 
-  // 4. Poeira de passos/água rasa, VFX de combate na superfície, flechas e textos flutuantes (com gate de névoa)
+  // 4. Poeira de passos/água rasa, VFX de combate na superfície, flechas, textos flutuantes e etiquetas de habilidade (com gate de névoa)
   stepAndDrawFootstepDust(ctx, renderer.footstepDustPool, world.speed > 0 ? dt : 0, viewBounds, isPointRevealed);
   drawSurfaceVfxPool(ctx, renderer.surfaceVfxPool, viewBounds, isPointRevealed);
   updateAndDrawEffectParticles(ctx, renderer, dt, isPointRevealed);
   updateAndDrawProjectiles(ctx, renderer, dt, isPointRevealed);
   updateAndDrawFloatingCombatTexts(ctx, renderer, dt, isPointRevealed);
+  if (activeSkillTagIndices.length > 0 && world.showActionBubbles !== false) {
+    const halfViewW = viewportW / (2 * camera.zoom);
+    const halfViewH = viewportH / (2 * camera.zoom);
+    const edgePad = 10 / Math.max(0.5, camera.zoom);
+    const clampBounds = {
+      minX: camera.x - halfViewW + edgePad,
+      maxX: camera.x + halfViewW - edgePad,
+      minY: camera.y - halfViewH + edgePad,
+    };
+    for (let i = 0; i < activeSkillTagIndices.length; i++) {
+      const tag = renderer.surfaceVfxPool.skillTags[activeSkillTagIndices[i]];
+      if (tag && tag.active && isPointRevealed(tag.x, tag.y + 42)) {
+        drawSurfaceSkillTag(ctx, tag, clampBounds);
+      }
+    }
+  }
 
   // 4b. Micro-vida ambiental em pools fixos pré-alocados (zero GC por frame)
   updateAmbientLife(

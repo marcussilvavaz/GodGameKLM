@@ -175,6 +175,7 @@ import { checkProtagonistDanger, notifyProtagonistEvent } from './protagonists';
 import {
   BOW_HUNTER_RANGE,
   HUNTER_RETREAT_HEALTH_PCT,
+  RANGED_KITE_DISTANCE,
   SPEAR_HUNTER_RANGE,
   applyAgentHpDelta,
   beginWorldCooldownTick,
@@ -190,9 +191,13 @@ import {
   recoverFromUnconscious,
   resolveAgentWeaponAttack,
   resolveAnimalRetaliationAttack,
+  resolveArcherWeaponStance,
+  stepRangedKiting,
   stepUnconsciousAgent,
   syncAgentHealthPct,
   syncAgentHpFromHealthPct,
+  tickRangedShotMovePause,
+  tickWarriorChargeCooldown,
   tryCastClericHealingPrayer,
 } from './combat';
 import {
@@ -3705,6 +3710,8 @@ function updateAgent(
   if ((agent.combatCooldown ?? 0) > 0) {
     agent.combatCooldown = Math.max(0, (agent.combatCooldown ?? 0) - simDt);
   }
+  tickRangedShotMovePause(agent, simDt);
+  tickWarriorChargeCooldown(agent, simDt);
   if ((agent.potionCooldownSec ?? 0) > 0) {
     agent.potionCooldownSec = Math.max(0, (agent.potionCooldownSec ?? 0) - simDt);
   }
@@ -4802,24 +4809,41 @@ function updateAgent(
       }
 
       const weapon = getHunterWeapon(agent);
+      const isRangedHunt = weapon === 'bow' || weapon === 'crossbow';
+      const huntStance = isRangedHunt
+        ? resolveArcherWeaponStance(agent, world, { extraTarget: prey })
+        : 'bow';
+      const useHuntDagger = isRangedHunt && huntStance === 'dagger';
       agent.heldItem = weapon;
-      const attackRange =
-        weapon === 'bow' || weapon === 'crossbow' ? BOW_HUNTER_RANGE : SPEAR_HUNTER_RANGE;
-      const currentDist = Math.hypot(prey.x - agent.x, prey.y - agent.y);
+      const attackRange = useHuntDagger
+        ? SPEAR_HUNTER_RANGE
+        : isRangedHunt
+          ? BOW_HUNTER_RANGE
+          : SPEAR_HUNTER_RANGE;
 
-      if (currentDist > attackRange * 0.88) {
-        moveTowardWithBridge(
-          agent,
-          prey.x,
-          prey.y,
-          moveSpeed,
-          simDt,
-          world
-        );
+      if (isRangedHunt && !useHuntDagger) {
+        stepRangedKiting(agent, prey.x, prey.y, attackRange, simDt, world, {
+          kiteDist: RANGED_KITE_DISTANCE,
+          kiteSpeed: Math.max(50, moveSpeed * 0.92),
+          chaseSpeed: moveSpeed,
+          stopDist: attackRange * 0.88,
+        });
       } else {
-        agent.vx = 0;
-        agent.vy = 0;
-        agent.facing = prey.x >= agent.x ? 1 : -1;
+        const currentDist = Math.hypot(prey.x - agent.x, prey.y - agent.y);
+        if (currentDist > attackRange * 0.88) {
+          moveTowardWithBridge(
+            agent,
+            prey.x,
+            prey.y,
+            moveSpeed,
+            simDt,
+            world
+          );
+        } else {
+          agent.vx = 0;
+          agent.vy = 0;
+          agent.facing = prey.x >= agent.x ? 1 : -1;
+        }
       }
 
       const distAfterMove = Math.hypot(prey.x - agent.x, prey.y - agent.y);
@@ -4832,7 +4856,9 @@ function updateAgent(
         agent.combatCooldown =
           agent.equipment?.specialItem?.effect === 'swift' ? baseCd * 0.82 : baseCd;
 
-        const atkRes = resolveAgentWeaponAttack(agent, prey, weapon, world, rng);
+        const atkRes = resolveAgentWeaponAttack(agent, prey, weapon, world, rng, {
+          implicitDagger: useHuntDagger,
+        });
         const stats = getAnimalSpeciesStats(prey.species);
 
         if (atkRes.damage > 0) {
@@ -5066,24 +5092,41 @@ function updateAgent(
 
       if (targetMonster) {
         const weapon = getHunterWeapon(agent);
+        const isRangedMon = weapon === 'bow' || weapon === 'crossbow';
+        const monStance = isRangedMon
+          ? resolveArcherWeaponStance(agent, world, { extraTarget: targetMonster })
+          : 'bow';
+        const useMonDagger = isRangedMon && monStance === 'dagger';
         agent.heldItem = weapon;
-        const attackRange =
-          weapon === 'bow' || weapon === 'crossbow' ? BOW_HUNTER_RANGE : SPEAR_HUNTER_RANGE + 8;
-        const distToMonster = Math.hypot(targetMonster.x - agent.x, targetMonster.y - agent.y);
+        const attackRange = useMonDagger
+          ? SPEAR_HUNTER_RANGE + 8
+          : isRangedMon
+            ? BOW_HUNTER_RANGE
+            : SPEAR_HUNTER_RANGE + 8;
 
-        if (distToMonster > attackRange * 0.88) {
-          moveTowardWithBridge(
-            agent,
-            targetMonster.x,
-            targetMonster.y,
-            moveSpeed,
-            simDt,
-            world
-          );
+        if (isRangedMon && !useMonDagger) {
+          stepRangedKiting(agent, targetMonster.x, targetMonster.y, attackRange, simDt, world, {
+            kiteDist: RANGED_KITE_DISTANCE,
+            kiteSpeed: Math.max(50, moveSpeed * 0.92),
+            chaseSpeed: moveSpeed,
+            stopDist: attackRange * 0.88,
+          });
         } else {
-          agent.vx = 0;
-          agent.vy = 0;
-          agent.facing = targetMonster.x >= agent.x ? 1 : -1;
+          const distToMonster = Math.hypot(targetMonster.x - agent.x, targetMonster.y - agent.y);
+          if (distToMonster > attackRange * 0.88) {
+            moveTowardWithBridge(
+              agent,
+              targetMonster.x,
+              targetMonster.y,
+              moveSpeed,
+              simDt,
+              world
+            );
+          } else {
+            agent.vx = 0;
+            agent.vy = 0;
+            agent.facing = targetMonster.x >= agent.x ? 1 : -1;
+          }
         }
 
         const distAfter = Math.hypot(targetMonster.x - agent.x, targetMonster.y - agent.y);
@@ -5095,7 +5138,9 @@ function updateAgent(
           agent.combatCooldown =
             agent.equipment?.specialItem?.effect === 'swift' ? baseCd * 0.82 : baseCd;
 
-          resolveAgentAttackMonster(agent, targetMonster, weapon, world, rng, emitEvent);
+          resolveAgentAttackMonster(agent, targetMonster, weapon, world, rng, emitEvent, {
+            implicitDagger: useMonDagger,
+          });
 
           if (targetMonster.hp <= 0) {
             // Se caiu um saquinho de loot físico próximo, pivota para coletá-lo
@@ -7868,16 +7913,42 @@ function updateHumanDefenseVsMonsters(
       }
 
       const weapon = getHunterWeapon(h);
-      const isRangedDefender =
-        weapon === 'bow' || weapon === 'crossbow' || h.guildClass === 'Mago';
+      const isPhysicalRangedDef = weapon === 'bow' || weapon === 'crossbow';
+      const isRangedDefender = isPhysicalRangedDef || h.guildClass === 'Mago';
+      const defStance = isPhysicalRangedDef
+        ? resolveArcherWeaponStance(h, world, { extraTarget: targetMonster })
+        : 'bow';
+      const useDefDagger = isPhysicalRangedDef && defStance === 'dagger';
       h.heldItem = getDefenseHeldItem(h);
       h.actionLabel = 'Defendendo a aldeia';
-      const attackRange = isRangedDefender ? BOW_HUNTER_RANGE : SPEAR_HUNTER_RANGE + 12;
+      const attackRange = useDefDagger
+        ? SPEAR_HUNTER_RANGE + 12
+        : isRangedDefender
+          ? BOW_HUNTER_RANGE
+          : SPEAR_HUNTER_RANGE + 12;
       if (!isWorldCooldownTickManaged(world)) {
         h.combatCooldown = Math.max(0, (h.combatCooldown ?? 0) - simDt);
       }
 
-      if (dist > attackRange) {
+      if (isRangedDefender && !useDefDagger) {
+        const moveState = stepRangedKiting(h, targetMonster.x, targetMonster.y, attackRange, simDt, world, {
+          kiteDist: RANGED_KITE_DISTANCE,
+          kiteSpeed: Math.max(52, getAgentSpeed(h, world) * 0.96),
+          chaseSpeed: getAgentSpeed(h, world) * 1.15,
+        });
+        const distAfter = Math.hypot(targetMonster.x - h.x, targetMonster.y - h.y);
+        if (
+          (moveState === 'hold' || moveState === 'kiting' || moveState === 'paused' || distAfter <= attackRange) &&
+          (h.combatCooldown ?? 0) <= 0
+        ) {
+          defenderChaseStallByRef.delete(h);
+          h.combatCooldown = 1.15;
+          h.actionProgress += 2.6;
+          resolveAgentAttackMonster(h, targetMonster, weapon, world, rng, (type, msg, tgt) =>
+            pushWorldEvent(world, type, msg, tgt)
+          );
+        }
+      } else if (dist > attackRange) {
         moveTowardWithBridge(
           h,
           targetMonster.x,
@@ -7898,10 +7969,16 @@ function updateHumanDefenseVsMonsters(
           h.vy = 0;
           h.facing = targetMonster.x >= h.x ? 1 : -1;
           if ((h.combatCooldown ?? 0) <= 0) {
-            h.combatCooldown = isRangedDefender ? 1.15 : 0.95;
+            h.combatCooldown = isRangedDefender && !useDefDagger ? 1.15 : 0.95;
             h.actionProgress += 2.6;
-            resolveAgentAttackMonster(h, targetMonster, weapon, world, rng, (type, msg, tgt) =>
-              pushWorldEvent(world, type, msg, tgt)
+            resolveAgentAttackMonster(
+              h,
+              targetMonster,
+              weapon,
+              world,
+              rng,
+              (type, msg, tgt) => pushWorldEvent(world, type, msg, tgt),
+              { implicitDagger: useDefDagger }
             );
           }
         } else if (madeProgress) {
@@ -7950,10 +8027,16 @@ function updateHumanDefenseVsMonsters(
         h.vy = 0;
         h.facing = targetMonster.x >= h.x ? 1 : -1;
         if ((h.combatCooldown ?? 0) <= 0) {
-          h.combatCooldown = isRangedDefender ? 1.15 : 0.95;
+          h.combatCooldown = isRangedDefender && !useDefDagger ? 1.15 : 0.95;
           h.actionProgress += 2.6;
-          resolveAgentAttackMonster(h, targetMonster, weapon, world, rng, (type, msg, tgt) =>
-            pushWorldEvent(world, type, msg, tgt)
+          resolveAgentAttackMonster(
+            h,
+            targetMonster,
+            weapon,
+            world,
+            rng,
+            (type, msg, tgt) => pushWorldEvent(world, type, msg, tgt),
+            { implicitDagger: useDefDagger }
           );
         }
       }
@@ -8006,12 +8089,78 @@ function updateHumanDefenseVsMonsters(
       }
 
       const weapon = getHunterWeapon(h);
+      const isRangedAnimalDef = weapon === 'bow' || weapon === 'crossbow';
+      const animalStance = isRangedAnimalDef
+        ? resolveArcherWeaponStance(h, world, { extraTarget: targetAnimal })
+        : 'bow';
+      const useAnimalDagger = isRangedAnimalDef && animalStance === 'dagger';
       h.heldItem = getDefenseHeldItem(h);
       h.actionLabel = 'Defendendo aliado';
-      const attackRange =
-        weapon === 'bow' || weapon === 'crossbow' ? BOW_HUNTER_RANGE : SPEAR_HUNTER_RANGE + 10;
+      const attackRange = useAnimalDagger
+        ? SPEAR_HUNTER_RANGE + 10
+        : isRangedAnimalDef
+          ? BOW_HUNTER_RANGE
+          : SPEAR_HUNTER_RANGE + 10;
       const dist = Math.hypot(targetAnimal.x - h.x, targetAnimal.y - h.y);
-      if (dist > attackRange) {
+      if (isRangedAnimalDef && !useAnimalDagger) {
+        const moveState = stepRangedKiting(h, targetAnimal.x, targetAnimal.y, attackRange, simDt, world, {
+          kiteDist: RANGED_KITE_DISTANCE,
+          kiteSpeed: Math.max(52, getAgentSpeed(h, world) * 0.96),
+          chaseSpeed: getAgentSpeed(h, world) * 1.18,
+        });
+        if (!isWorldCooldownTickManaged(world)) {
+          h.combatCooldown = Math.max(0, (h.combatCooldown ?? 0) - simDt);
+        }
+        if (
+          (moveState === 'hold' || moveState === 'kiting' || moveState === 'paused') &&
+          (h.combatCooldown ?? 0) <= 0
+        ) {
+          h.combatCooldown = 1.15;
+          h.actionProgress += 2.6;
+          const atkRes = resolveAgentWeaponAttack(h, targetAnimal, weapon, world, rng);
+          if (atkRes.damage > 0 && targetAnimal.species === 'boar' && targetAnimal.health > 0) {
+            const currentAggro = targetAnimal.aggroTargetId
+              ? world.agents.find((a) => a.id === targetAnimal.aggroTargetId)
+              : null;
+            if (
+              !currentAggro ||
+              !currentAggro.alive ||
+              currentAggro.unconscious ||
+              currentAggro.isInsideHouse ||
+              currentAggro.action === 'fleeing' ||
+              Math.hypot(currentAggro.x - targetAnimal.x, currentAggro.y - targetAnimal.y) >
+                dist + 28
+            ) {
+              targetAnimal.aggroTargetId = h.id;
+              targetAnimal.state = 'fighting';
+              targetAnimal.stateTimer = 4.5;
+            }
+          }
+          if (targetAnimal.health <= 0) {
+            targetAnimal.health = 0;
+            targetAnimal.state = 'dead';
+            targetAnimal.fadeTimer = 2.6;
+            targetAnimal.aggroTargetId = null;
+            targetAnimal.chargeTimer = 0;
+            registerWorldCorpse(world, {
+              entityId: targetAnimal.id,
+              kind: 'animal',
+              subKind: targetAnimal.species,
+              x: targetAnimal.x,
+              y: targetAnimal.y,
+            });
+            const huntBonus = getRaceGatherBonus(h, 'hunting');
+            const meatYield = getSeasonalMeatYield(targetAnimal.species, world.time.season) + huntBonus;
+            const peltYield = (targetAnimal.species === 'rabbit' ? 1 : 2) + huntBonus;
+            h.carryingFood += meatYield;
+            h.carryingPelts = (h.carryingPelts ?? 0) + peltYield;
+            h.carryingMeat = true;
+            h.action = 'wandering';
+            h.targetId = null;
+            h.targetPos = null;
+          }
+        }
+      } else if (dist > attackRange) {
         moveTowardWithBridge(
           h,
           targetAnimal.x,
@@ -8028,9 +8177,11 @@ function updateHumanDefenseVsMonsters(
           h.combatCooldown = Math.max(0, (h.combatCooldown ?? 0) - simDt);
         }
         if ((h.combatCooldown ?? 0) <= 0) {
-          h.combatCooldown = weapon === 'bow' || weapon === 'crossbow' ? 1.15 : 0.95;
+          h.combatCooldown = isRangedAnimalDef && !useAnimalDagger ? 1.15 : 0.95;
           h.actionProgress += 2.6;
-          const atkRes = resolveAgentWeaponAttack(h, targetAnimal, weapon, world, rng);
+          const atkRes = resolveAgentWeaponAttack(h, targetAnimal, weapon, world, rng, {
+            implicitDagger: useAnimalDagger,
+          });
           if (atkRes.damage > 0 && targetAnimal.species === 'boar' && targetAnimal.health > 0) {
             const currentAggro = targetAnimal.aggroTargetId
               ? world.agents.find((a) => a.id === targetAnimal.aggroTargetId)

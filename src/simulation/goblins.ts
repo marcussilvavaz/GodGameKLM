@@ -48,6 +48,7 @@ import {
 import {
   applyAgentHpDelta,
   applyHitToUnconsciousAgent,
+  applyPointBlankDisadvantage,
   computeAgentArmorClass,
   computeAgentMaxHp,
   computeEffectiveTargetAc,
@@ -55,27 +56,40 @@ import {
   getAgentDamageReduction,
   getAgentEquipmentDefense,
   getStatModifier,
+  GOBLIN_ARCHER_KITE_DISTANCE,
   grantCharacterXp,
   HUNTER_RETREAT_HEALTH_PCT,
   isAgentHoldingSunblade,
   isEquipmentSlotIntact,
+  isPointBlankHostileNearby,
   isValidHealingAlly,
   isWorldCooldownTickManaged,
   LOW_POP_PROTECTION_MAX_ALIVE,
   LOW_POP_SAFE_HP_FLOOR_PCT,
+  POINT_BLANK_RANGED_DIST,
   prepareGuildClassSkillOnAttack,
   pushCombatTextCue,
   pushSurfaceCombatVfxCue,
   pushVisualEffectCue,
+  RANGED_KITE_DISTANCE,
+  RANGED_SHOT_MOVE_PAUSE_SEC,
+  resolveArcherWeaponStance,
   resolveAttackRoll,
+  resolveGuildSkillSurfaceVfx,
   resolveHeroAttackMetrics,
   resolveWeaponVfxKind,
   reviveOrHealAgent,
   rollDie,
+  stepRangedKiting,
   syncAgentHpFromHealthPct,
+  tickRangedShotMovePause,
+  tickWarriorChargeCooldown,
+  triggerRangedShotMovePause,
   tryCastClericHealingPrayer,
+  tryWarriorGapCloserCharge,
   wearEquipmentDurability,
 } from './combat';
+export { RANGED_KITE_DISTANCE, stepRangedKiting };
 import { areVillagesAllied, getHolyWarCombatBonus } from './diplomacy';
 import { detachAgentFromParty } from './guild';
 import { createDefaultBag, addDungeonLootToBag } from './inventory';
@@ -1299,6 +1313,7 @@ export function resolveAgentVsAgentAttack(
   options?: {
     isMagic?: boolean;
     isRanged?: boolean;
+    implicitDagger?: boolean;
     isCivilianTool?: boolean;
     isDuel?: boolean;
     sameFactionOnly?: boolean;
@@ -1309,8 +1324,9 @@ export function resolveAgentVsAgentAttack(
   },
   emitEvent?: GoblinEventEmitter
 ): { hit: boolean; damage: number; died: boolean } {
-  const isMagic = Boolean(options?.isMagic);
-  const isRanged = Boolean(options?.isRanged);
+  const implicitDagger = Boolean(options?.implicitDagger);
+  const isMagic = implicitDagger ? false : Boolean(options?.isMagic);
+  const isRanged = implicitDagger ? false : Boolean(options?.isRanged);
   const isCivilianTool = Boolean(options?.isCivilianTool);
   const isDuel = Boolean(options?.isDuel);
   const sameFactionOnly = options?.sameFactionOnly ?? true;
@@ -1320,22 +1336,24 @@ export function resolveAgentVsAgentAttack(
     goblinDevourChannelMap.delete(defender);
   }
 
-  const sunbladeEquipped = isAgentHoldingSunblade(attacker);
+  const sunbladeEquipped = implicitDagger ? false : isAgentHoldingSunblade(attacker);
   const weaponTier = attacker.equipment?.weaponTier ?? 'wood';
-  const weaponDie = isMagic
-    ? 6
-    : sunbladeEquipped
-      ? 10
-      : isCivilianTool
-        ? 4
-        : weaponTier === 'iron'
-          ? 8
-          : weaponTier === 'stone'
-            ? 6
-            : 4;
+  const weaponDie = implicitDagger
+    ? 4
+    : isMagic
+      ? 6
+      : sunbladeEquipped
+        ? 10
+        : isCivilianTool
+          ? 4
+          : weaponTier === 'iron'
+            ? 8
+            : weaponTier === 'stone'
+              ? 6
+              : 4;
   const statMod = isMagic
     ? getStatModifier(attacker.stats.ast)
-    : isRanged
+    : isRanged || implicitDagger
       ? getStatModifier(attacker.stats.agi)
       : getStatModifier(attacker.stats.vig);
 
@@ -1371,15 +1389,21 @@ export function resolveAgentVsAgentAttack(
   const heroMetrics = isHeroMetricsAttacker
     ? resolveHeroAttackMetrics(attacker, {
         isDarkCombat,
-        weaponOverride:
-          attacker.equipment?.weaponKind ??
-          (isRanged ? (attacker.heldItem === 'crossbow' ? 'crossbow' : 'bow') : undefined),
+        implicitDagger,
+        weaponOverride: implicitDagger
+          ? undefined
+          : attacker.equipment?.weaponKind ??
+            (isRanged ? (attacker.heldItem === 'crossbow' ? 'crossbow' : 'bow') : undefined),
       })
     : null;
   const banditLeaderBonus =
     attacker.species === 'bandit' && attacker.banditRole === 'leader' ? 1 : 0;
-  const effectiveRanged = isRanged || Boolean(heroMetrics?.isRanged);
-  const isBowAttack = heroMetrics ? heroMetrics.isBowAttack : effectiveRanged && attacker.equipment?.weaponKind === 'bow';
+  const effectiveRanged = implicitDagger ? false : isRanged || Boolean(heroMetrics?.isRanged);
+  const isBowAttack = implicitDagger
+    ? false
+    : heroMetrics
+      ? heroMetrics.isBowAttack
+      : effectiveRanged && attacker.equipment?.weaponKind === 'bow';
   const raceDarkAtk = heroMetrics ? 0 : getDarknessCombatAttackDelta(attacker, isDarkCombat);
   const raceBowAtk = heroMetrics ? 0 : isBowAttack ? getRaceBowAttackBonus(attacker) : 0;
   const raceWeaponDmg = heroMetrics
@@ -1445,15 +1469,26 @@ export function resolveAgentVsAgentAttack(
     (heroMetrics ? 0 : raceDarkAtk + raceBowAtk) +
     flankingAttackBonus +
     extraAttackBonus;
-  const baseAdvantage =
+  const willCastArcane =
+    !implicitDagger &&
+    attacker.species === 'human' &&
+    attacker.guildClass === 'Mago' &&
+    (attacker.classSkillCooldown ?? 0) <= 0;
+  const isPointBlankShot =
+    (effectiveRanged || isMagic || willCastArcane) &&
+    isPointBlankHostileNearby(attacker, world, POINT_BLANK_RANGED_DIST, defender);
+  const rawBaseAdvantage =
     (attacker.disadvantageTimer ?? 0) > 0
       ? ('disadvantage' as const)
       : flankingAllies >= 1
         ? ('advantage' as const)
         : ('normal' as const);
+  const baseAdvantage = isPointBlankShot
+    ? applyPointBlankDisadvantage(rawBaseAdvantage)
+    : rawBaseAdvantage;
 
   const skill =
-    attacker.species === 'human'
+    attacker.species === 'human' && !implicitDagger
       ? prepareGuildClassSkillOnAttack({
           attacker,
           hasFlankingAlly: flankingAllies >= 1,
@@ -1477,6 +1512,10 @@ export function resolveAgentVsAgentAttack(
     capPhysicalPiercingAtAc15: true,
   });
 
+  if (effectiveRanged || isMagic || isArcaneSkill || skill?.emitArrowShot) {
+    triggerRangedShotMovePause(attacker, RANGED_SHOT_MOVE_PAUSE_SEC);
+  }
+
   if (isMagic || skill?.emitMagicBolt) {
     pushVisualEffectCue(world, {
       kind: 'magic_bolt',
@@ -1493,7 +1532,11 @@ export function resolveAgentVsAgentAttack(
       y: attacker.y - 22,
       toX: defender.x,
       toY: defender.y - 22,
-      color: attacker.species === 'goblin' ? '#5C7A42' : '#7C5430',
+      color: skill?.emitArrowShot
+        ? '#FBBF24'
+        : attacker.species === 'goblin'
+          ? '#5C7A42'
+          : '#7C5430',
     });
   }
 
@@ -1517,7 +1560,7 @@ export function resolveAgentVsAgentAttack(
     },
     rng
   );
-  if ((attacker.species === 'human' || attacker.species === 'bandit') && !isCivilianTool) {
+  if ((attacker.species === 'human' || attacker.species === 'bandit') && !isCivilianTool && !implicitDagger) {
     wearEquipmentDurability(attacker, 'weapon', 1, world);
   }
 
@@ -1559,17 +1602,20 @@ export function resolveAgentVsAgentAttack(
 
   if (!attacker.inDungeonId && !defender.inDungeonId) {
     const isSpellStrike = isMagic || Boolean(skill?.emitMagicBolt) || isArcaneSkill;
-    const weaponKind = heroMetrics?.weapon ?? attacker.equipment?.weaponKind;
+    const weaponKind = implicitDagger ? 'dagger' : heroMetrics?.weapon ?? attacker.equipment?.weaponKind;
+    const skillVfx = skill ? resolveGuildSkillSurfaceVfx(skill.skillUsed) : null;
     pushSurfaceCombatVfxCue(world, {
-      kind: resolveWeaponVfxKind(weaponKind, effectiveRanged, isSpellStrike),
+      kind: skillVfx ? skillVfx.kind : resolveWeaponVfxKind(weaponKind, effectiveRanged, isSpellStrike),
       x: attacker.x,
       y: attacker.y,
       targetX: defender.x,
       targetY: defender.y,
       facing: defender.x >= attacker.x ? 1 : -1,
       isCrit: res.outcome === 'crit',
-      element: isSpellStrike ? (isArcaneSkill ? 'arcane' : 'poison') : undefined,
+      element: skillVfx?.element ?? (isSpellStrike ? (isArcaneSkill ? 'arcane' : 'poison') : undefined),
+      color: skillVfx?.color,
       targetEntityId: defender.id,
+      skillLabel: skillVfx?.label,
     });
   }
 
@@ -1890,8 +1936,12 @@ export function resolveAgentVsAgentAttack(
       );
     }
 
-    // Morte de um Hobgoblin Chefe de Guerra gera desordem/recuo temporário nos subordinados do acampamento
+    // Morte de um Hobgoblin Chefe de Guerra gera desordem/recuo temporário e registra dia para sucessão (cooldown 3 dias)
     if (defender.species === 'goblin' && defender.goblinRole === 'hobgoblin' && defender.goblinCampId) {
+      const fallenCamp = world.goblinCamps?.find((c) => c.id === defender.goblinCampId);
+      if (fallenCamp) {
+        fallenCamp.lastHobgoblinDeathDay = world.time.totalDays;
+      }
       for (const ally of world.agents) {
         if (
           ally.alive &&
@@ -2243,26 +2293,29 @@ function stepGoblinRaid(
             a.id !== raider.id &&
             (a.goblinRole === 'warrior' || a.goblinRole === 'archer' || a.goblinRole === 'scavenger')
         );
-        // Se inimigo colou (< 100px), Xamã recua para trás da linha de frente ou direção do acampamento
-        if (dist < 100) {
+        // Se inimigo colou (< 100px), Xamã recua atrás da linha via helper unificado
+        const shamanMove = stepRangedKiting(raider, foe.x, foe.y, 155, dt, world, {
+          kiteDist: 95,
+          kiteSpeed: 62,
+          chaseSpeed: 56,
+        });
+        if (shamanMove === 'kiting') {
           raider.actionLabel = 'Recuando atrás da linha';
-          const awayDx = raider.x - foe.x;
-          const awayDy = raider.y - foe.y;
-          const awayLen = Math.hypot(awayDx, awayDy) || 1;
-          const fallbackX = frontlineAlly
-            ? frontlineAlly.x + (awayDx / awayLen) * 55
-            : raider.x + (awayDx / awayLen) * 85;
-          const fallbackY = frontlineAlly
-            ? frontlineAlly.y + (awayDy / awayLen) * 55
-            : raider.y + (awayDy / awayLen) * 85;
-          moveGoblinToward(raider, fallbackX, fallbackY, 62, dt, world);
-        } else if (dist <= 155) {
-          raider.vx = 0;
-          raider.vy = 0;
-          raider.facing = foe.x >= raider.x ? 1 : -1;
+          if (frontlineAlly) {
+            const awayDx = raider.x - foe.x;
+            const awayDy = raider.y - foe.y;
+            const awayLen = Math.hypot(awayDx, awayDy) || 1;
+            moveGoblinToward(
+              raider,
+              frontlineAlly.x + (awayDx / awayLen) * 55,
+              frontlineAlly.y + (awayDy / awayLen) * 55,
+              62,
+              dt * 0.35,
+              world
+            );
+          }
+        } else if (shamanMove === 'hold' || shamanMove === 'paused') {
           raider.actionLabel = 'Lançando magia tribal';
-        } else {
-          moveGoblinToward(raider, foe.x, foe.y, 56, dt, world);
         }
 
         if (dist <= 155 && (raider.combatCooldown ?? 0) <= 0) {
@@ -2287,44 +2340,57 @@ function stepGoblinRaid(
 
     const foe = findNearestCombatableHuman(raider, world, 240);
 
-    // Arqueiro goblin mantém distância tática (110–170px) com kiting ativo
+    // Arqueiro goblin mantém distância tática (110–170px) com kiting unificado e adaga secundária implícita (<=32 / <52px)
     if (raider.goblinRole === 'archer' && foe) {
-      raider.actionLabel = 'Fustigando à distância';
       const dist = Math.hypot(foe.x - raider.x, foe.y - raider.y);
-      if (dist < 110) {
-        const awayDx = raider.x - foe.x;
-        const awayDy = raider.y - foe.y;
-        const awayLen = Math.hypot(awayDx, awayDy) || 1;
-        moveGoblinToward(
-          raider,
-          raider.x + (awayDx / awayLen) * 85,
-          raider.y + (awayDy / awayLen) * 85,
-          64,
-          dt,
-          world
-        );
-      } else if (dist <= 170) {
-        raider.vx = 0;
-        raider.vy = 0;
-        raider.facing = foe.x >= raider.x ? 1 : -1;
+      const stance = resolveArcherWeaponStance(raider, world, { extraTarget: foe });
+      const useDagger = stance === 'dagger';
+      raider.actionLabel = useDagger ? 'Esgrima defensiva (adaga)' : 'Fustigando à distância';
+      if (useDagger) {
+        if (dist > 40) {
+          moveGoblinToward(raider, foe.x, foe.y, 64, dt, world);
+        } else {
+          raider.vx = 0;
+          raider.vy = 0;
+          raider.facing = foe.x >= raider.x ? 1 : -1;
+        }
+        if (dist <= 40 && (raider.combatCooldown ?? 0) <= 0) {
+          raider.combatCooldown = 1.45;
+          resolveAgentVsAgentAttack(
+            raider,
+            foe,
+            world,
+            rng,
+            {
+              implicitDagger: true,
+              onHumanDamaged,
+              onHumanKilled,
+            },
+            emitEvent
+          );
+        }
       } else {
-        moveGoblinToward(raider, foe.x, foe.y, 64, dt, world);
-      }
-      if (dist <= 170 && (raider.combatCooldown ?? 0) <= 0) {
-        raider.combatCooldown = 1.8;
-        raider.facing = foe.x >= raider.x ? 1 : -1;
-        resolveAgentVsAgentAttack(
-          raider,
-          foe,
-          world,
-          rng,
-          {
-            isRanged: true,
-            onHumanDamaged,
-            onHumanKilled,
-          },
-          emitEvent
-        );
+        stepRangedKiting(raider, foe.x, foe.y, 170, dt, world, {
+          kiteDist: GOBLIN_ARCHER_KITE_DISTANCE,
+          kiteSpeed: 64,
+          chaseSpeed: 64,
+        });
+        if (dist <= 170 && (raider.combatCooldown ?? 0) <= 0) {
+          raider.combatCooldown = 1.8;
+          raider.facing = foe.x >= raider.x ? 1 : -1;
+          resolveAgentVsAgentAttack(
+            raider,
+            foe,
+            world,
+            rng,
+            {
+              isRanged: true,
+              onHumanDamaged,
+              onHumanKilled,
+            },
+            emitEvent
+          );
+        }
       }
       continue;
     }
@@ -2374,6 +2440,9 @@ function stepGoblinRaid(
           );
         }
       } else {
+        if (raider.goblinRole === 'warrior' || raider.goblinRole === 'hobgoblin') {
+          tryWarriorGapCloserCharge(raider, foe, world, dt);
+        }
         moveGoblinToward(raider, foe.x, foe.y, 64, dt, world);
       }
     } else if (raidSquadView && raidSquadView.phase === 'rallying') {
@@ -2514,48 +2583,7 @@ function tryHumanHealerRaidSupport(
   return true;
 }
 
-export const RANGED_KITE_DISTANCE = 56;
-
-/**
- * Posicionamento enxuto de combatentes à distância (Arqueiro/Mago da Guilda e defensores ranged):
- * recua via `moveEntityTowardWithBridge` se `dist < kiteDist` (56px), aproxima se `dist > attackRange`
- * e mantém posição no intervalo `[kiteDist, attackRange]`.
- */
-export function stepRangedKiting(
-  entity: { x: number; y: number; vx: number; vy: number; facing: 1 | -1; walkPhase: number },
-  targetX: number,
-  targetY: number,
-  attackRange: number,
-  dt: number,
-  world: WorldState,
-  options?: { kiteDist?: number; kiteSpeed?: number; chaseSpeed?: number }
-): 'kiting' | 'closing' | 'hold' {
-  const kiteDist = Math.min(options?.kiteDist ?? RANGED_KITE_DISTANCE, attackRange * 0.72);
-  const kiteSpeed = options?.kiteSpeed ?? 54;
-  const chaseSpeed = options?.chaseSpeed ?? 62;
-  const dx = entity.x - targetX;
-  const dy = entity.y - targetY;
-  const dist = Math.hypot(dx, dy);
-  entity.facing = targetX >= entity.x ? 1 : -1;
-
-  if (dist < kiteDist) {
-    const inv = dist > 0.001 ? 1 / dist : 1;
-    const ux = dist > 0.001 ? dx * inv : -entity.facing;
-    const uy = dist > 0.001 ? dy * inv : 0;
-    const awayX = Math.max(60, Math.min(world.map.width - 60, entity.x + ux * 96));
-    const awayY = Math.max(60, Math.min(world.map.height - 60, entity.y + uy * 96));
-    moveEntityTowardWithBridge(entity, awayX, awayY, kiteSpeed, dt, world);
-    entity.facing = targetX >= entity.x ? 1 : -1;
-    return 'kiting';
-  }
-  if (dist > attackRange) {
-    moveEntityTowardWithBridge(entity, targetX, targetY, chaseSpeed, dt, world);
-    return 'closing';
-  }
-  entity.vx = 0;
-  entity.vy = 0;
-  return 'hold';
-}
+// RANGED_KITE_DISTANCE e stepRangedKiting agora são re-exportados de ./combat (v0.40.5).
 
 // classifyVillageDefenderRole agora é compartilhado a partir de ./squads (Corte 4C).
 
@@ -3160,39 +3188,73 @@ export function updateHumanDefenseVsGoblins(
         : { attack: 0, damage: 0 };
 
     if (usesRanged || isMageDefender) {
-      const moveState = isDefender
-        ? stepRangedKiting(human, targetEnemy.x, targetEnemy.y, range, dt, world, {
-            kiteDist: RANGED_KITE_DISTANCE,
-            kiteSpeed: 54,
-            chaseSpeed: 64,
-          })
-        : dist <= range
-          ? 'hold'
-          : 'closing';
-      if ((moveState === 'hold' || moveState === 'kiting') && (human.combatCooldown ?? 0) <= 0) {
-        human.combatCooldown = isMageDefender ? 1.55 : 1.65;
-        if (usesRanged) {
-          human.heldItem =
-            eqWeapon === 'crossbow' || human.heldItem === 'crossbow' ? 'crossbow' : 'bow';
+      const stance = usesRanged
+        ? resolveArcherWeaponStance(human, world, { extraTarget: targetEnemy })
+        : 'bow';
+      const useDagger = usesRanged && stance === 'dagger';
+      if (useDagger) {
+        if (dist > 40) {
+          moveEntityTowardWithBridge(human, targetEnemy.x, targetEnemy.y, 64, dt, world);
+        } else {
+          human.vx = 0;
+          human.vy = 0;
+          human.facing = targetEnemy.x >= human.x ? 1 : -1;
         }
-        resolveAgentVsAgentAttack(
-          human,
-          targetEnemy,
-          world,
-          rng,
-          {
-            isRanged: usesRanged,
-            isMagic: isMageDefender,
-            isCivilianTool: false,
-            extraAttackBonus: holyWarBonus.attack,
-            extraDamageBonus: holyWarBonus.damage,
-          },
-          emitEvent
-        );
-        if (targetEnemy.species === 'bandit' && !targetEnemy.alive) {
-          handleBanditDefeatedByHuman(world, targetEnemy, rng, false, (t, msg, tgt) =>
-            emitEvent?.(t, msg, tgt)
+        if (dist <= 40 && (human.combatCooldown ?? 0) <= 0) {
+          human.combatCooldown = 1.4;
+          resolveAgentVsAgentAttack(
+            human,
+            targetEnemy,
+            world,
+            rng,
+            {
+              implicitDagger: true,
+              isCivilianTool: false,
+              extraAttackBonus: holyWarBonus.attack,
+              extraDamageBonus: holyWarBonus.damage,
+            },
+            emitEvent
           );
+          if (targetEnemy.species === 'bandit' && !targetEnemy.alive) {
+            handleBanditDefeatedByHuman(world, targetEnemy, rng, false, (t, msg, tgt) =>
+              emitEvent?.(t, msg, tgt)
+            );
+          }
+        }
+      } else {
+        const moveState = stepRangedKiting(human, targetEnemy.x, targetEnemy.y, range, dt, world, {
+          kiteDist: RANGED_KITE_DISTANCE,
+          kiteSpeed: 54,
+          chaseSpeed: 64,
+        });
+        if (
+          (moveState === 'hold' || moveState === 'kiting' || moveState === 'paused') &&
+          (human.combatCooldown ?? 0) <= 0
+        ) {
+          human.combatCooldown = isMageDefender ? 1.55 : 1.65;
+          if (usesRanged) {
+            human.heldItem =
+              eqWeapon === 'crossbow' || human.heldItem === 'crossbow' ? 'crossbow' : 'bow';
+          }
+          resolveAgentVsAgentAttack(
+            human,
+            targetEnemy,
+            world,
+            rng,
+            {
+              isRanged: usesRanged,
+              isMagic: isMageDefender,
+              isCivilianTool: false,
+              extraAttackBonus: holyWarBonus.attack,
+              extraDamageBonus: holyWarBonus.damage,
+            },
+            emitEvent
+          );
+          if (targetEnemy.species === 'bandit' && !targetEnemy.alive) {
+            handleBanditDefeatedByHuman(world, targetEnemy, rng, false, (t, msg, tgt) =>
+              emitEvent?.(t, msg, tgt)
+            );
+          }
         }
       }
     } else if (dist <= range) {
@@ -3227,6 +3289,9 @@ export function updateHumanDefenseVsGoblins(
         }
       }
     } else if (isDefender) {
+      if (isTrainedFighter) {
+        tryWarriorGapCloserCharge(human, targetEnemy, world, dt);
+      }
       if (activeDefenseSquad && dist > 110) {
         activeDefenseSquad.getSlotWorldPos(
           human.id,
@@ -3301,6 +3366,8 @@ export function stepGoblinWorld(
     if ((goblin.combatCooldown ?? 0) > 0) {
       goblin.combatCooldown = Math.max(0, (goblin.combatCooldown ?? 0) - simDt);
     }
+    tickRangedShotMovePause(goblin, simDt);
+    tickWarriorChargeCooldown(goblin, simDt);
     if (goblin.speech) {
       goblin.speech.timer -= simDt;
       if (goblin.speech.timer <= 0) {
@@ -3439,43 +3506,95 @@ export function stepGoblinWorld(
                 ? 145
                 : 42;
         const dist = Math.hypot(intruder.x - goblin.x, intruder.y - goblin.y);
-        if (isAdultArcher && dist < 110) {
-          const awayDx = goblin.x - intruder.x;
-          const awayDy = goblin.y - intruder.y;
-          const awayLen = Math.hypot(awayDx, awayDy) || 1;
-          moveGoblinToward(
-            goblin,
-            goblin.x + (awayDx / awayLen) * 80,
-            goblin.y + (awayDy / awayLen) * 80,
-            60,
-            simDt,
-            world
-          );
-        } else if (isAdultShaman && dist < 95) {
-          moveGoblinToward(goblin, camp.centerX, camp.centerY, 56, simDt, world);
-        } else if (dist <= range) {
-          goblin.vx = 0;
-          goblin.vy = 0;
-          goblin.facing = intruder.x >= goblin.x ? 1 : -1;
+        if (isAdultArcher) {
+          const stance = resolveArcherWeaponStance(goblin, world, { extraTarget: intruder });
+          const useDagger = stance === 'dagger';
+          if (useDagger) {
+            if (dist > 40) {
+              moveGoblinToward(goblin, intruder.x, intruder.y, 60, simDt, world);
+            } else {
+              goblin.vx = 0;
+              goblin.vy = 0;
+              goblin.facing = intruder.x >= goblin.x ? 1 : -1;
+            }
+            if (dist <= 40 && (goblin.combatCooldown ?? 0) <= 0) {
+              goblin.combatCooldown = 1.45;
+              resolveAgentVsAgentAttack(
+                goblin,
+                intruder,
+                world,
+                rng,
+                { implicitDagger: true, onHumanDamaged, onHumanKilled },
+                emitEvent
+              );
+            }
+          } else {
+            stepRangedKiting(goblin, intruder.x, intruder.y, range, simDt, world, {
+              kiteDist: GOBLIN_ARCHER_KITE_DISTANCE,
+              kiteSpeed: 60,
+              chaseSpeed: 60,
+            });
+            if (dist <= range && (goblin.combatCooldown ?? 0) <= 0) {
+              goblin.combatCooldown = 1.6;
+              goblin.facing = intruder.x >= goblin.x ? 1 : -1;
+              resolveAgentVsAgentAttack(
+                goblin,
+                intruder,
+                world,
+                rng,
+                { isRanged: true, onHumanDamaged, onHumanKilled },
+                emitEvent
+              );
+            }
+          }
+        } else if (isAdultShaman) {
+          stepRangedKiting(goblin, intruder.x, intruder.y, range, simDt, world, {
+            kiteDist: 95,
+            kiteSpeed: 56,
+            chaseSpeed: 60,
+          });
+          if (dist <= range && (goblin.combatCooldown ?? 0) <= 0) {
+            goblin.combatCooldown = 2.1;
+            goblin.facing = intruder.x >= goblin.x ? 1 : -1;
+            resolveAgentVsAgentAttack(
+              goblin,
+              intruder,
+              world,
+              rng,
+              { isMagic: true, onHumanDamaged, onHumanKilled },
+              emitEvent
+            );
+          }
         } else {
-          moveGoblinToward(goblin, intruder.x, intruder.y, goblin.lifeStage === 'child' ? 54 : 60, simDt, world);
-        }
-        if (dist <= range && (goblin.combatCooldown ?? 0) <= 0) {
-          goblin.combatCooldown = isAdultShaman ? 2.1 : 1.6;
-          goblin.facing = intruder.x >= goblin.x ? 1 : -1;
-          resolveAgentVsAgentAttack(
-            goblin,
-            intruder,
-            world,
-            rng,
-            {
-              isMagic: isAdultShaman,
-              isRanged: isAdultArcher,
-              onHumanDamaged,
-              onHumanKilled,
-            },
-            emitEvent
-          );
+          if (dist <= range) {
+            goblin.vx = 0;
+            goblin.vy = 0;
+            goblin.facing = intruder.x >= goblin.x ? 1 : -1;
+          } else {
+            if (goblin.goblinRole === 'warrior' || goblin.goblinRole === 'hobgoblin') {
+              tryWarriorGapCloserCharge(goblin, intruder, world, simDt);
+            }
+            moveGoblinToward(
+              goblin,
+              intruder.x,
+              intruder.y,
+              goblin.lifeStage === 'child' ? 54 : 60,
+              simDt,
+              world
+            );
+          }
+          if (dist <= range && (goblin.combatCooldown ?? 0) <= 0) {
+            goblin.combatCooldown = 1.6;
+            goblin.facing = intruder.x >= goblin.x ? 1 : -1;
+            resolveAgentVsAgentAttack(
+              goblin,
+              intruder,
+              world,
+              rng,
+              { onHumanDamaged, onHumanKilled },
+              emitEvent
+            );
+          }
         }
         continue;
       }
@@ -3995,6 +4114,33 @@ export function stepGoblinWorld(
  * - Recrutamento orgânico lento (teto 12 goblins).
  * - Dispara Invasões Periódicas (Raids) quando todas as travas de segurança são satisfeitas.
  */
+/**
+ * Seleção determinística do sucessor a Hobgoblin Chefe de Guerra (v0.40.5):
+ * escolhe um goblin adulto que não seja Xamã nem Hobgoblin, ordenando por:
+ * nível desc → XP desc → idade desc → id asc.
+ */
+export function selectHobgoblinSuccessor(alive: Agent[]): Agent | null {
+  const candidates = alive.filter(
+    (g) =>
+      g.alive &&
+      g.species === 'goblin' &&
+      g.lifeStage === 'adult' &&
+      g.goblinRole !== 'shaman' &&
+      g.goblinRole !== 'hobgoblin'
+  );
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const lvlDiff = (b.level ?? 1) - (a.level ?? 1);
+    if (lvlDiff !== 0) return lvlDiff;
+    const xpDiff = (b.xp ?? 0) - (a.xp ?? 0);
+    if (xpDiff !== 0) return xpDiff;
+    const ageDiff = (b.age ?? 0) - (a.age ?? 0);
+    if (ageDiff !== 0) return ageDiff;
+    return a.id.localeCompare(b.id);
+  });
+  return candidates[0];
+}
+
 export function updateGoblinCampsDaily(
   world: WorldState,
   rng: () => number,
@@ -4152,13 +4298,14 @@ export function updateGoblinCampsDaily(
         }
       }
 
-      // 1d. Promoção tardia a Hobgoblin Chefe de Guerra (Dia >= 14, máx 1 por acampamento maduro)
-      if (world.time.totalDays >= 14 && alive.length >= 5) {
+      // 1d. Promoção/sucessão determinística a Hobgoblin Chefe de Guerra (Dia >= 14, >= 3 vivos, máx 1, cooldown 3 dias pós-morte)
+      if (world.time.totalDays >= 14 && alive.length >= 3) {
         const hasHobgoblin = alive.some((g) => g.goblinRole === 'hobgoblin');
-        if (!hasHobgoblin) {
-          const candidate =
-            alive.find((g) => g.lifeStage === 'adult' && g.goblinRole === 'warrior') ??
-            alive.find((g) => g.lifeStage === 'adult' && g.goblinRole !== 'shaman');
+        const deathCooldownOk =
+          camp.lastHobgoblinDeathDay == null ||
+          world.time.totalDays - camp.lastHobgoblinDeathDay >= 3;
+        if (!hasHobgoblin && deathCooldownOk) {
+          const candidate = selectHobgoblinSuccessor(alive);
           if (candidate) {
             const prevMax = candidate.maxHp;
             candidate.goblinRole = 'hobgoblin';

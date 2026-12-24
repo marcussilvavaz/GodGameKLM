@@ -771,7 +771,7 @@ export function spawnDungeonFloatText(
   slot.vy = isSkillTag ? -18 : isCrit ? -28 : -22;
   slot.text = text;
   slot.color = color;
-  slot.maxLife = isSkillTag ? 0.85 : isCrit ? 1.15 : 0.92;
+  slot.maxLife = isSkillTag ? 1.5 : isCrit ? 1.15 : 0.92;
   slot.life = slot.maxLife;
   slot.isCrit = isCrit;
   slot.isSkillTag = isSkillTag;

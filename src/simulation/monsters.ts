@@ -59,6 +59,7 @@ import { isPointInsideHill } from './placement';
 import {
   applyAgentHpDelta,
   applyHitToUnconsciousAgent,
+  applyPointBlankDisadvantage,
   canEquip,
   clearEquipmentSlotMetadata,
   computeAgentArmorClass,
@@ -73,19 +74,24 @@ import {
   isAgentHoldingSunblade,
   isEquipmentSlotIntact,
   isMassiveBossLethalHit,
+  isPointBlankHostileNearby,
   LOW_POP_PROTECTION_MAX_ALIVE,
   LOW_POP_SAFE_HP_FLOOR_PCT,
+  POINT_BLANK_RANGED_DIST,
   prepareGuildClassSkillOnAttack,
   pushCombatTextCue,
   pushSurfaceCombatVfxCue,
   pushVisualEffectCue,
+  RANGED_SHOT_MOVE_PAUSE_SEC,
   resolveAttackRoll,
+  resolveGuildSkillSurfaceVfx,
   resolveHeroAttackMetrics,
   resolveWeaponVfxKind,
   rollDie,
   scoreCraftedItemForAgent,
   scoreEquippedSlotForAgent,
   syncAgentHealthPct,
+  triggerRangedShotMovePause,
   wearEquipmentDurability,
   type AttackResolution,
   type RollAdvantageMode,
@@ -2080,8 +2086,10 @@ export function resolveAgentAttackMonster(
   weapon: WeaponKind,
   world: WorldState,
   rng: () => number,
-  emitEvent?: EventEmitterFn
+  emitEvent?: EventEmitterFn,
+  options?: { implicitDagger?: boolean }
 ): AttackResolution {
+  const implicitDagger = Boolean(options?.implicitDagger);
   const spec = MONSTER_CATALOG[monster.species];
   const isDarkCombat =
     Boolean(monster.dungeonId) ||
@@ -2094,12 +2102,13 @@ export function resolveAgentAttackMonster(
       ));
   const isTargetUndead = monsterHasTag(monster.species, 'undead');
   const metrics = resolveHeroAttackMetrics(attacker, {
-    weaponOverride: weapon,
+    weaponOverride: implicitDagger ? undefined : weapon,
+    implicitDagger,
     isTargetUndead,
     isDarkCombat,
   });
-  const isRanged = metrics.isRanged;
-  const sunbladeEquipped = metrics.sunbladeEquipped;
+  const isRanged = implicitDagger ? false : metrics.isRanged;
+  const sunbladeEquipped = implicitDagger ? false : metrics.sunbladeEquipped;
   const attackBonus = metrics.attackBonus;
   const damageBonus = metrics.damageBonus;
 
@@ -2117,20 +2126,43 @@ export function resolveAgentAttackMonster(
     (attacker.slowTimer ?? 0) > 0 ||
     (attacker.disadvantageTimer ?? 0) > 0 ||
     (attacker.acquiredTraits.includes('Traumatizado') && attacker.needs.health < 55);
-  const advantage: RollAdvantageMode = isDebuffed
+  const rawAdvantage: RollAdvantageMode = isDebuffed
     ? 'disadvantage'
     : flankingAllies >= 1 || (attacker.acquiredTraits.includes('Veterano') && !monster.isBoss)
       ? 'advantage'
       : 'normal';
+  const willCastArcane =
+    !implicitDagger &&
+    attacker.guildClass === 'Mago' &&
+    (attacker.classSkillCooldown ?? 0) <= 0;
+  const isPointBlankShot =
+    (isRanged || willCastArcane) &&
+    isPointBlankHostileNearby(attacker, world, POINT_BLANK_RANGED_DIST, monster);
+  const advantage: RollAdvantageMode = isPointBlankShot
+    ? applyPointBlankDisadvantage(rawAdvantage)
+    : rawAdvantage;
 
-  const skill = prepareGuildClassSkillOnAttack({
-    attacker,
-    hasFlankingAlly: flankingAllies >= 1,
-    isTargetUndead,
-    baseAdvantage: advantage,
-    rng,
-    deferCooldown: true,
-  });
+  const skill = implicitDagger
+    ? {
+        skillUsed: null,
+        effectiveAdvantage: advantage,
+        physicalBonusDamage: 0,
+        arcaneMagicDamage: 0,
+        cauterizeTroll: false,
+        applyTargetDisadvantageSec: 0,
+        paladinSelfHeal: 0,
+        cooldownSec: 0,
+        emitArrowShot: false,
+        emitMagicBolt: false,
+      }
+    : prepareGuildClassSkillOnAttack({
+        attacker,
+        hasFlankingAlly: flankingAllies >= 1,
+        isTargetUndead,
+        baseAdvantage: advantage,
+        rng,
+        deferCooldown: true,
+      });
 
   const effectiveTargetAc = computeEffectiveTargetAc({
     rawTargetAc: monster.armorClass,
@@ -2138,6 +2170,10 @@ export function resolveAgentAttackMonster(
     isArcaneBolt: skill.arcaneMagicDamage > 0,
     capPhysicalPiercingAtAc15: true,
   });
+
+  if (isRanged || skill.emitArrowShot || skill.emitMagicBolt || skill.arcaneMagicDamage > 0) {
+    triggerRangedShotMovePause(attacker, RANGED_SHOT_MOVE_PAUSE_SEC);
+  }
 
   const res = resolveAttackRoll(
     {
@@ -2157,7 +2193,9 @@ export function resolveAgentAttackMonster(
     },
     rng
   );
-  wearEquipmentDurability(attacker, 'weapon', 1, world);
+  if (!implicitDagger) {
+    wearEquipmentDurability(attacker, 'weapon', 1, world);
+  }
 
   if (isRanged || skill.emitArrowShot) {
     pushVisualEffectCue(world, {
@@ -2167,6 +2205,7 @@ export function resolveAgentAttackMonster(
       toX: monster.x,
       toY: monster.y - Math.round(spec.targetHeight * 0.42),
       direction: attacker.facing,
+      color: skill.emitArrowShot ? '#FBBF24' : undefined,
     });
   }
   if (skill.emitMagicBolt) {
@@ -2281,15 +2320,20 @@ export function resolveAgentAttackMonster(
     });
     if (!monster.dungeonId && !attacker.inDungeonId) {
       const isSpellHit = Boolean(skill.emitMagicBolt || skill.arcaneMagicDamage > 0);
-      const element = isSpellHit
-        ? 'arcane'
-        : specialEffect === 'fire_damage'
-          ? 'fire'
-          : sunbladeEquipped && isTargetUndead
-            ? 'holy'
-            : undefined;
+      const skillVfx = resolveGuildSkillSurfaceVfx(skill.skillUsed);
+      const element =
+        skillVfx?.element ??
+        (isSpellHit
+          ? 'arcane'
+          : specialEffect === 'fire_damage'
+            ? 'fire'
+            : sunbladeEquipped && isTargetUndead
+              ? 'holy'
+              : undefined);
       pushSurfaceCombatVfxCue(world, {
-        kind: resolveWeaponVfxKind(weapon, isRanged, isSpellHit),
+        kind: skillVfx
+          ? skillVfx.kind
+          : resolveWeaponVfxKind(implicitDagger ? 'dagger' : weapon, isRanged, isSpellHit),
         x: attacker.x,
         y: attacker.y,
         targetX: monster.x,
@@ -2297,7 +2341,9 @@ export function resolveAgentAttackMonster(
         facing: monster.x >= attacker.x ? 1 : -1,
         isCrit: effectiveOutcome === 'crit',
         element,
+        color: skillVfx?.color,
         targetEntityId: monster.id,
+        skillLabel: skillVfx?.label,
       });
     }
 

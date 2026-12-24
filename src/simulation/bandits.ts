@@ -24,7 +24,13 @@ import { createDefaultBag } from './inventory';
 import {
   computeAgentMaxHp,
   getStatModifier,
+  GOBLIN_ARCHER_KITE_DISTANCE,
+  resolveArcherWeaponStance,
+  stepRangedKiting,
   syncAgentHealthPct,
+  tickRangedShotMovePause,
+  tickWarriorChargeCooldown,
+  tryWarriorGapCloserCharge,
 } from './combat';
 import { resolveAgentVsAgentAttack } from './goblins';
 import { updateVillageProfessions } from './professions';
@@ -1039,6 +1045,8 @@ export function stepBanditWorld(
     if ((bandit.combatCooldown ?? 0) > 0) {
       bandit.combatCooldown = Math.max(0, (bandit.combatCooldown ?? 0) - dt);
     }
+    tickRangedShotMovePause(bandit, dt);
+    tickWarriorChargeCooldown(bandit, dt);
     if (bandit.speech) {
       bandit.speech.timer -= dt;
       if (bandit.speech.timer <= 0) bandit.speech = null;
@@ -1298,44 +1306,103 @@ export function stepBanditWorld(
         }
       }
 
-      if (nearestDist > range) {
-        bandit.action = 'raiding';
-        bandit.actionLabel = nearestTarget.species === 'goblin' ? 'Enfrentando goblins' : 'Perseguindo alvo';
-        moveBanditToward(world, bandit, nearestTarget.x, nearestTarget.y, 46, dt);
-      } else {
-        bandit.facing = nearestTarget.x >= bandit.x ? 1 : -1;
-        bandit.action = 'raiding';
-        bandit.actionLabel = 'Em combate';
-        bandit.actionProgress += dt * 5.2;
-        if ((bandit.combatCooldown ?? 0) <= 0) {
-          bandit.combatCooldown = bandit.banditRole === 'leader' ? 1.0 : 1.25;
-          const isArcher = bandit.banditRole === 'archer';
-          const forwardedEmit = emitEvent
-            ? (
-                type: string,
-                message: string,
-                target?: { x: number; y: number }
-              ) => {
-                if (type === 'raid' || type === 'death' || type === 'social') {
-                  emitEvent(type, message, target);
-                }
-              }
-            : undefined;
+      const isArcher = bandit.banditRole === 'archer';
+      const archerStance = isArcher
+        ? resolveArcherWeaponStance(bandit, world, { extraTarget: nearestTarget })
+        : 'bow';
+      const useDagger = isArcher && archerStance === 'dagger';
+      const effectiveBanditRange = useDagger ? BANDIT_ATTACK_RANGE : range;
 
-          const handleBanditHitHuman =
-            onHumanDamaged ??
-            (defaultBanditHumanDamagedHandler
-              ? (victim: Agent, attacker: Agent) =>
-                  defaultBanditHumanDamagedHandler!(world, victim, attacker, rng)
-              : undefined);
+      const handleBanditHitHuman =
+        onHumanDamaged ??
+        (defaultBanditHumanDamagedHandler
+          ? (victim: Agent, attacker: Agent) =>
+              defaultBanditHumanDamagedHandler!(world, victim, attacker, rng)
+          : undefined);
+      const forwardedEmit = emitEvent
+        ? (
+            type: string,
+            message: string,
+            target?: { x: number; y: number }
+          ) => {
+            if (type === 'raid' || type === 'death' || type === 'social') {
+              emitEvent(type, message, target);
+            }
+          }
+        : undefined;
 
+      if (isArcher && !useDagger) {
+        bandit.action = 'raiding';
+        const moveState = stepRangedKiting(
+          bandit,
+          nearestTarget.x,
+          nearestTarget.y,
+          effectiveBanditRange,
+          dt,
+          world,
+          {
+            kiteDist: GOBLIN_ARCHER_KITE_DISTANCE,
+            kiteSpeed: 48,
+            chaseSpeed: 46,
+          }
+        );
+        bandit.actionLabel =
+          moveState === 'kiting'
+            ? 'Recuando e disparando'
+            : nearestTarget.species === 'goblin'
+              ? 'Enfrentando goblins'
+              : 'Em combate';
+        if (
+          (moveState === 'hold' || moveState === 'kiting' || moveState === 'paused') &&
+          (bandit.combatCooldown ?? 0) <= 0
+        ) {
+          bandit.combatCooldown = 1.25;
+          bandit.actionProgress += dt * 5.2;
           const combatRes = resolveAgentVsAgentAttack(
             bandit,
             nearestTarget,
             world,
             rng,
             {
-              isRanged: isArcher,
+              isRanged: true,
+              onHumanDamaged: handleBanditHitHuman,
+              onHumanKilled: (victim, killer) => {
+                const stolen = Math.min(victim.coins, 8);
+                victim.coins -= stolen;
+                killer.coins += stolen;
+                if (camp) camp.plunder += stolen;
+                updateVillageProfessions(world);
+              },
+            },
+            forwardedEmit
+          );
+          if (combatRes.died) {
+            bandit.banditState = 'patrolling';
+            clearBanditTransientState(bandit);
+          }
+        }
+      } else if (nearestDist > effectiveBanditRange) {
+        bandit.action = 'raiding';
+        bandit.actionLabel = nearestTarget.species === 'goblin' ? 'Enfrentando goblins' : 'Perseguindo alvo';
+        if (!isArcher && (bandit.banditRole === 'leader' || bandit.banditRole === 'raider')) {
+          tryWarriorGapCloserCharge(bandit, nearestTarget, world, dt);
+        }
+        moveBanditToward(world, bandit, nearestTarget.x, nearestTarget.y, 46, dt);
+      } else {
+        bandit.facing = nearestTarget.x >= bandit.x ? 1 : -1;
+        bandit.action = 'raiding';
+        bandit.actionLabel = useDagger ? 'Esgrima defensiva (adaga)' : 'Em combate';
+        bandit.actionProgress += dt * 5.2;
+        if ((bandit.combatCooldown ?? 0) <= 0) {
+          bandit.combatCooldown = bandit.banditRole === 'leader' ? 1.0 : 1.25;
+          const combatRes = resolveAgentVsAgentAttack(
+            bandit,
+            nearestTarget,
+            world,
+            rng,
+            {
+              isRanged: false,
+              implicitDagger: useDagger,
               onHumanDamaged: handleBanditHitHuman,
               onHumanKilled: (victim, killer) => {
                 const stolen = Math.min(victim.coins, 8);

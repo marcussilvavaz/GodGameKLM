@@ -8,8 +8,8 @@
 
 - **Projeto:** ProjetoGod — God Game / Sandbox de simulação emergente focado em indivíduos.
 - **Stack:** React 19 + TypeScript + Express (`server.ts`) + Tailwind CSS v4 + HTML5 Canvas 2D + Web Audio API + `@google/genai` server-side (sem pixel art; estilo 2.5D Top-Down 3/4 de livro ilustrado à mão com **292 entradas no `manifest.json`** incluindo **20 rigsheets canônicos de 10 peças** (`RIG_TEMPLATE_HUMANOID` com raças, armaduras, Manto Élfico, Cota de Malha, Peles de Orc, 4 Vestes Sacerdotais `robe_priest_*_rigsheet`, Goblin, Bandido e monstros humanoides), **7 rigsheets canônicos de 7 peças** (`RIG_TEMPLATE_QUADRUPED`), **1 rigsheet de aranha de 10 peças** (`RIG_TEMPLATE_SPIDER`), **4 estátuas do Deus Perdido (`statue_lost_god_*`)**, **Santuário da Fé (`shrine_sanctuary`)**, **4 escudos heráldicos raciais pintados** (`realm_crest_human`/`_elf`/`_dwarf`/`_orc`), `weapon_halberd`, `hat_elf_hood`, cabeças femininas carecas raciais, `tool_pickaxe`, quadros do Slime e **10 texturas seamless de bioma** em `terrain/`).
-- **Versão Atual:** **v0.40.4 — Patch de Comportamento & Combate (Balão Goblin, Defesa/Abrigo, Bandidos, Travas de Raid, Resgate Opção B + Watchdog, Golpe de Escudo na Masmorra & Raio Arcano Uniforme)**.
-- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), escopo estrito de correções confirmadas (sem kite/pausa/investida/adaga/sucessão do Hobgoblin/VFX novos — reservados para `v0.40.5`), **426/426 testes determinísticos** em 53 arquivos.
+- **Versão Atual:** **v0.40.5 — Balanceamento de Combate, Sucessão do Hobgoblin & Leitura Visual de Habilidades**.
+- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), todas as travas e correções da `v0.40.4` preservadas, **432/432 testes determinísticos** em 54 arquivos (`426` existentes + `6` novos em `v0405.test.ts`).
 
 ---
 
@@ -240,6 +240,22 @@ Separação estrita entre **Tipos**, **Simulação (IA, Personalidade, Profissõ
 ---
 
 ## 4. Changelog
+
+### 2026-12-24 — v0.40.5 (Balanceamento de Combate, Sucessão do Hobgoblin & Leitura Visual de Habilidades)
+- **Kite unificado, pausa pós-disparo, investida, adaga implícita & desvantagem à queima-roupa:**
+  - `src/simulation/combat.ts`: centralizou `stepRangedKiting` (re-exportado em `goblins.ts` para compatibilidade) preservando distâncias por papel (`110 px` Goblin/Bandido Arqueiro, `95 px` Xamã/suporte, `56 px` defensores/caçadores/guilda); adicionou pausa curta de movimento pós-disparo (`~0,5 s`, sem alterar cooldown de ataque) em `WeakMap` transitório; implementou `tryWarriorGapCloserCharge` (`~6 s` de recarga inicial, amostragem de `6 px` respeitando água, ponte, estruturas, recursos, decorações e estátuas); adicionou `resolveArcherWeaponStance` com adaga secundária implícita e histerese (`<= 32 px` entra em `'dagger'`, `< 52 px` mantém, `>= 52 px` retorna ao `'bow'`), usando `1d4` + cálculo padrão baseado em `mod(AGI)` sem alterar `equipment.weaponKind` nem gastar durabilidade; aplicou desvantagem D&D à queima-roupa (`<= 32 px`) estritamente em ataques à distância/arcanos (nunca em curas); adicionou guarda `isWorldCooldownTickManaged` para evitar duplo decremento de timers transitórios durante `stepWorld`.
+  - `src/simulation/goblins.ts`, `src/simulation/bandits.ts`, `src/simulation/monsters.ts`, `src/simulation/guild.ts`, `src/simulation/engine.ts`: integraram `stepRangedKiting`, `resolveArcherWeaponStance`, `tryWarriorGapCloserCharge`, pausa pós-tiro, desvantagem à queima-roupa, tick de timers transitórios e emissão de VFX distintos de classe (mantendo todas as correções da `v0.40.4`).
+  - Nenhuma regra de formação élfica especial existia no código; bônus raciais de Elfo (`+2 AGI`, Visão no Escuro, `+1` ataque/dano com arco, `+1` ervas/madeira, longevidade) preservados intactos.
+- **Sucessão determinística do Hobgoblin:**
+  - `src/types/world.ts`, `src/storage/saveManager.ts`: adicionou `lastHobgoblinDeathDay?: number | null` em `GoblinCamp` com normalização defensiva no `saveManager`.
+  - `src/simulation/goblins.ts`: reduziu o piso de `5 → 3` goblins vivos (`totalDays >= 14`, máx. `1` vivo/acampamento), passou a gravar `camp.lastHobgoblinDeathDay = world.time.totalDays` na morte do Hobgoblin, exigiu cooldown de `>= 3` dias após morte antes de promover sucessor e criou o helper puro `selectHobgoblinSuccessor` (adulto não-Xamã ordenado por `level desc → xp desc → age desc → id asc`). Acampamento inicial no Dia 1 preservado com `0` Hobgoblins.
+- **VFX distintos na superfície & etiquetas legíveis (superfície + masmorra):**
+  - `src/types/world.ts`, `src/render/surfaceCombatVfx.ts`: adicionou os 6 tipos distintos de classe (`shield_bash`, `precise_shot`, `arcane_bolt`, `backstab`, `holy_smite` mesmo com HP cheio, `holy_heal`) sem `ctx.filter`, sem `shadowBlur` e com zero sprites novos, mais pool fixo `SurfaceSkillTagSlot[12]` separado de `agent.speech` com duração de `1,5 s`.
+  - `src/render/canvasRenderer.ts`: diferenciou projétil arcano do Mago (violeta/ciano) do dardo verde do Xamã Goblin e flechas douradas do Arqueiro; removeu reserva incondicional do agente selecionado sobre falas urgentes e introduziu `selectActiveSurfaceBubbles` fazendo falas e etiquetas competirem dentro do **mesmo teto global de 2 elementos** (se 2 falas urgentes ocuparem os slots, mantém o VFX e omite apenas a etiqueta excedente).
+  - `src/render/dungeonChoreography.ts`: aumentou duração de `isSkillTag` na masmorra de `0,85 s` → **`1,5 s`** sem alongar os VFX.
+- **Testes & Verificação:** criado `src/simulation/v0405.test.ts` (`6/6` novos testes determinísticos) e atualizado `src/simulation/v0315.test.ts` para aceitar `holy_heal` na prece do Clérigo. **432/432 testes passando** (`426` existentes + `6` novos), `tsc --noEmit` limpo e build aprovado. `manifest.json` mantido em **`292/295` sprites**.
+- **Arquivos afetados:** `src/types/world.ts`, `src/storage/saveManager.ts`, `src/simulation/combat.ts`, `src/simulation/goblins.ts`, `src/simulation/bandits.ts`, `src/simulation/monsters.ts`, `src/simulation/guild.ts`, `src/simulation/engine.ts`, `src/render/surfaceCombatVfx.ts`, `src/render/canvasRenderer.ts`, `src/render/dungeonChoreography.ts`, `src/simulation/v0315.test.ts`, `src/simulation/v0405.test.ts`, `MAPA_DESENVOLVIMENTO.md`.
+- **Banco de Dados:** Nenhum banco externo afetado; `saveManager.ts` normaliza `goblinCamps[].lastHobgoblinDeathDay` e mantém estado transitório de combate (pausa, recarga de investida, postura de adaga) e pool de VFX/etiquetas com `0 bytes` extras no save.
 
 ### 2026-12-24 — v0.40.4 (Patch de Comportamento & Combate: Balão Goblin, Defesa/Abrigo, Bandidos, Travas de Raid, Resgate Opção B + Watchdog, Golpe de Escudo na Masmorra & Raio Arcano Uniforme)
 - **Resumo & Regras de Negócio:**
@@ -2396,13 +2412,13 @@ O `manifest.json` conta atualmente com **279 entradas WebP** otimizadas e regist
 
 - **Integridade de Tipos (`npx tsc --noEmit` & `lint_applet`):** Aprovado sem erros.
 - **Empacotamento de Produção (`npm run build` / `compile_applet` & bundle `server.ts`):** Aprovado sem erros.
-- **Suíte Determinística (`src/simulation/*.test.ts`, 53 arquivos):** **426/426 testes aprovados** (0 falhas).
+- **Suíte Determinística (`src/simulation/*.test.ts`, 54 arquivos):** **432/432 testes aprovados** (0 falhas).
 
-## 7. Status Atual de Testes, Build & Sincronização (v0.40.4 — Patch de Comportamento & Combate Concluído)
+## 7. Status Atual de Testes, Build & Sincronização (v0.40.5 — Concluído)
 
-- **Versão Validada:** `v0.40.4` — Patch de Comportamento & Combate, com **426 testes determinísticos aprovados** em 53 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0404.test.ts`) e `292/295` sprites preservados.
+- **Versão Validada:** `v0.40.5` — Balanceamento de Combate, Sucessão do Hobgoblin & Leitura Visual de Habilidades, com **432 testes determinísticos aprovados** em 54 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0405.test.ts`) e `292/295` sprites preservados.
 - **Typecheck (`npx tsc --noEmit`):** PASS (0 erros).
-- **Build Cliente (`vite build` / `compile_applet`) & Servidor (`esbuild server.ts`):** PASS (0 erros).
+- **Build Cliente (`vite build` / `compile_applet`):** PASS (0 erros).
 - **Lint (`lint_applet`):** PASS (0 erros).
-- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **426/426 testes passando** (`416/416` baseline + `10/10` novos testes `v0.40.4` em `v0404.test.ts`).
-- **Próximo passo sugerido:** Balanceamento de combate (kite/pausa/investida/adaga/desvantagem à queima-roupa, sucessão do Hobgoblin e VFX/etiquetas de habilidade) planejado para `v0.40.5`.
+- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **432/432 testes passando** (`426/426` existentes + `6/6` novos testes `v0.40.5` em `v0405.test.ts`).
+- **Próximo passo sugerido:** Nenhuma pendência no pacote `v0.40.5`; pronto para testes manuais de ritmo de combate e leitura visual em campo.

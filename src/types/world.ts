@@ -1570,6 +1570,8 @@ export interface GoblinCamp {
   respawnAfterDays: number;
   lastRaidDay: number;
   lastSpawnDay: number;
+  /** Dia total em que o último Hobgoblin deste acampamento morreu (espera de 3 dias para sucessão). */
+  lastHobgoblinDeathDay?: number | null;
 }
 
 export interface GoblinRaidState {
@@ -2033,7 +2035,13 @@ export type SurfaceCombatVfxKind =
   | 'magic_cast'
   | 'heal_blessing'
   | 'block_parry'
-  | 'dodge_ghost';
+  | 'dodge_ghost'
+  | 'shield_bash'
+  | 'precise_shot'
+  | 'arcane_bolt'
+  | 'backstab'
+  | 'holy_smite'
+  | 'holy_heal';
 
 export type SurfaceMagicElement = 'arcane' | 'fire' | 'poison' | 'holy';
 
@@ -2048,6 +2056,8 @@ export interface SurfaceCombatVfxCue {
   element?: SurfaceMagicElement;
   color?: string;
   targetEntityId?: string;
+  /** Etiqueta legível transitória da habilidade da Guilda (0 bytes no save). */
+  skillLabel?: string;
 }
 
 export type DivineWeatherKind = 'fertile_rain' | 'controlled_storm';

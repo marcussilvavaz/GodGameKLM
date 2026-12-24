@@ -53,6 +53,16 @@ import {
 } from './races';
 import { getWorldRules } from './worldRules';
 import { resolveIntactExplicitSetBonuses } from './equipmentSets';
+import {
+  isPointInWater,
+  isPointOnBridge,
+  moveEntityTowardWithBridge,
+} from './mapGenerator';
+import {
+  getSolidCollisionRadiusForDecor,
+  getSolidCollisionRadiusForResource,
+  getSolidCollisionRadiusForStructure,
+} from './placement';
 
 export const MIN_STAT = 1;
 export const MAX_STAT = 10;
@@ -62,6 +72,17 @@ export const LOW_POP_PROTECTION_MAX_ALIVE = 6;
 export const LOW_POP_SAFE_HP_FLOOR_PCT = 25;
 export const BOW_HUNTER_RANGE = 102;
 export const SPEAR_HUNTER_RANGE = 34;
+
+export const RANGED_KITE_DISTANCE = 56;
+export const GOBLIN_ARCHER_KITE_DISTANCE = 110;
+export const RANGED_SHOT_MOVE_PAUSE_SEC = 0.5;
+export const WARRIOR_CHARGE_COOLDOWN_SEC = 6;
+export const WARRIOR_CHARGE_MIN_DIST = 48;
+export const WARRIOR_CHARGE_MAX_DIST = 190;
+export const WARRIOR_CHARGE_STEP_DIST = 54;
+export const ARCHER_DAGGER_ENTER_DIST = 32;
+export const ARCHER_DAGGER_EXIT_DIST = 52;
+export const POINT_BLANK_RANGED_DIST = 32;
 
 export function clampStat(value: number): number {
   return Math.max(MIN_STAT, Math.min(MAX_STAT, Math.round(value)));
@@ -1491,6 +1512,427 @@ export function resolveWeaponVfxKind(
   return 'slash';
 }
 
+export interface GuildSkillSurfaceVfxSpec {
+  kind: SurfaceCombatVfxKind;
+  label: string;
+  color: string;
+  element?: SurfaceCombatVfxCue['element'];
+}
+
+export function resolveGuildSkillSurfaceVfx(
+  skill: GuildClass | null | undefined
+): GuildSkillSurfaceVfxSpec | null {
+  switch (skill) {
+    case 'Cavaleiro':
+      return { kind: 'shield_bash', label: 'Golpe de Escudo', color: '#60A5FA' };
+    case 'Arqueiro':
+      return { kind: 'precise_shot', label: 'Tiro Preciso', color: '#FBBF24' };
+    case 'Mago':
+      return { kind: 'arcane_bolt', label: 'Raio Arcano', color: '#A855F7', element: 'arcane' };
+    case 'Ladrão':
+      return { kind: 'backstab', label: 'Ataque Furtivo', color: '#F43F5E' };
+    case 'Paladino':
+      return { kind: 'holy_smite', label: 'Golpe Sagrado', color: '#FCD34D', element: 'holy' };
+    case 'Clérigo':
+      return { kind: 'holy_heal', label: 'Prece de Cura', color: '#FDE68A', element: 'holy' };
+    default:
+      return null;
+  }
+}
+
+// =========================================================================
+// Estado transitório de combate tático (0 bytes no save — WeakMap em runtime)
+// =========================================================================
+const rangedMovePauseMap = new WeakMap<object, number>();
+const warriorChargeCooldownMap = new WeakMap<object, number>();
+const archerStanceMemoryMap = new WeakMap<object, 'bow' | 'dagger'>();
+
+export function triggerRangedShotMovePause(
+  entity: object,
+  durationSec = RANGED_SHOT_MOVE_PAUSE_SEC
+): void {
+  if (durationSec <= 0) return;
+  const cur = rangedMovePauseMap.get(entity) ?? 0;
+  rangedMovePauseMap.set(entity, Math.max(cur, durationSec));
+}
+
+export function getRangedShotMovePauseRemaining(entity: object): number {
+  return rangedMovePauseMap.get(entity) ?? 0;
+}
+
+export function tickRangedShotMovePause(entity: object, dt: number): number {
+  const cur = rangedMovePauseMap.get(entity) ?? 0;
+  if (cur <= 0 || dt <= 0) return cur;
+  const next = cur - dt;
+  if (next <= 0) {
+    rangedMovePauseMap.delete(entity);
+    return 0;
+  }
+  rangedMovePauseMap.set(entity, next);
+  return next;
+}
+
+export function getWarriorChargeCooldownRemaining(entity: object): number {
+  return warriorChargeCooldownMap.get(entity) ?? 0;
+}
+
+export function tickWarriorChargeCooldown(entity: object, dt: number): number {
+  const cur = warriorChargeCooldownMap.get(entity) ?? 0;
+  if (cur <= 0 || dt <= 0) return cur;
+  const next = cur - dt;
+  if (next <= 0) {
+    warriorChargeCooldownMap.delete(entity);
+    return 0;
+  }
+  warriorChargeCooldownMap.set(entity, next);
+  return next;
+}
+
+export function getArcherStanceMemory(entity: object): 'bow' | 'dagger' {
+  return archerStanceMemoryMap.get(entity) ?? 'bow';
+}
+
+export function resetCombatTransientState(entity: object): void {
+  rangedMovePauseMap.delete(entity);
+  warriorChargeCooldownMap.delete(entity);
+  archerStanceMemoryMap.delete(entity);
+}
+
+function isAgentHostileToAttacker(attacker: Agent, other: Agent): boolean {
+  if (
+    other.id === attacker.id ||
+    !other.alive ||
+    other.unconscious ||
+    other.isInsideHouse ||
+    other.captiveInStructureId ||
+    other.action === 'captive' ||
+    Boolean(other.inDungeonId) !== Boolean(attacker.inDungeonId)
+  ) {
+    return false;
+  }
+  if (attacker.species === 'goblin') {
+    return other.species === 'human' || other.species === 'bandit';
+  }
+  if (attacker.species === 'bandit') {
+    return other.species === 'human' || other.species === 'goblin';
+  }
+  // Humano
+  if (other.species === 'goblin') return true;
+  if (other.species === 'bandit') {
+    return (
+      other.banditState === 'fighting' ||
+      other.banditState === 'extorting' ||
+      other.action === 'raiding'
+    );
+  }
+  if (
+    other.species === 'human' &&
+    attacker.villageId &&
+    other.villageId &&
+    attacker.villageId !== other.villageId
+  ) {
+    const otherRaidingMe =
+      other.diplomaticMission?.kind === 'war_raid' &&
+      other.diplomaticMission.targetVillageId === attacker.villageId;
+    const meRaidingOther =
+      attacker.diplomaticMission?.kind === 'war_raid' &&
+      attacker.diplomaticMission.targetVillageId === other.villageId;
+    return otherRaidingMe || meRaidingOther;
+  }
+  return false;
+}
+
+export function findNearestActiveHostileDist(
+  attacker: Agent,
+  world: WorldState,
+  includeTarget?: { x: number; y: number } | null
+): number {
+  let best = Infinity;
+  if (includeTarget) {
+    const d = Math.hypot(includeTarget.x - attacker.x, includeTarget.y - attacker.y);
+    if (d < best) best = d;
+  }
+  for (let i = 0; i < world.agents.length; i++) {
+    const other = world.agents[i];
+    if (!isAgentHostileToAttacker(attacker, other)) continue;
+    const d = Math.hypot(other.x - attacker.x, other.y - attacker.y);
+    if (d < best) best = d;
+  }
+  if (!attacker.inDungeonId && world.monsters) {
+    for (let i = 0; i < world.monsters.length; i++) {
+      const m = world.monsters[i];
+      if (m.dungeonId || m.state === 'dead' || m.hp <= 0) continue;
+      if (attacker.species === 'human' || m.aggroTargetId === attacker.id || m.state === 'fighting') {
+        const d = Math.hypot(m.x - attacker.x, m.y - attacker.y);
+        if (d < best) best = d;
+      }
+    }
+  }
+  if (!attacker.inDungeonId && attacker.species === 'human' && world.animals) {
+    for (let i = 0; i < world.animals.length; i++) {
+      const an = world.animals[i];
+      if (an.state !== 'fighting' || an.health <= 0) continue;
+      const d = Math.hypot(an.x - attacker.x, an.y - attacker.y);
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+
+export function isPointBlankHostileNearby(
+  attacker: Agent,
+  world: WorldState,
+  maxDist = POINT_BLANK_RANGED_DIST,
+  extraTarget?: { x: number; y: number } | null
+): boolean {
+  return findNearestActiveHostileDist(attacker, world, extraTarget) <= maxDist;
+}
+
+export function applyPointBlankDisadvantage(mode: RollAdvantageMode): RollAdvantageMode {
+  if (mode === 'advantage') return 'normal';
+  return 'disadvantage';
+}
+
+/**
+ * Alternância de postura do arqueiro para adaga secundária implícita com histerese (0 bytes no save):
+ * - Entra em `'dagger'` quando qualquer inimigo hostil ativo estiver a `<= 32 px`.
+ * - Mantém `'dagger'` na faixa intermediária `32–52 px` (evita troca repetida quando recebe cobertura).
+ * - Só retorna ao `'bow'` quando nenhum inimigo hostil ativo estiver a `< 52 px`.
+ * Nunca altera `equipment.weaponKind`.
+ */
+export function resolveArcherWeaponStance(
+  attacker: Agent,
+  world: WorldState,
+  options?: { nearestHostileDist?: number; extraTarget?: { x: number; y: number } | null }
+): 'bow' | 'dagger' {
+  const dist =
+    options?.nearestHostileDist !== undefined
+      ? options.nearestHostileDist
+      : findNearestActiveHostileDist(attacker, world, options?.extraTarget);
+  const prev = archerStanceMemoryMap.get(attacker) ?? 'bow';
+  if (dist <= ARCHER_DAGGER_ENTER_DIST) {
+    archerStanceMemoryMap.set(attacker, 'dagger');
+    return 'dagger';
+  }
+  if (prev === 'dagger' && dist < ARCHER_DAGGER_EXIT_DIST) {
+    return 'dagger';
+  }
+  if (prev === 'dagger') {
+    archerStanceMemoryMap.set(attacker, 'bow');
+  }
+  return 'bow';
+}
+
+/**
+ * Posicionamento unificado de combatentes à distância (Arqueiro/Mago da Guilda, defensores, caçadores,
+ * goblins arqueiros/xamãs e bandidos arqueiros):
+ * - Se em pausa curta pós-disparo (`~0.5 s`), segura posição (`'paused'`) sem alterar cooldown de tiro.
+ * - Recua via `moveEntityTowardWithBridge` se `dist < kiteDist` (preservando `110px` goblin, `95px` xamã/suporte, `56px` defensores).
+ * - Aproxima se `dist > attackRange`.
+ * - Mantém posição no intervalo `[kiteDist, attackRange]`.
+ */
+export function stepRangedKiting(
+  entity: { x: number; y: number; vx: number; vy: number; facing: 1 | -1; walkPhase: number },
+  targetX: number,
+  targetY: number,
+  attackRange: number,
+  dt: number,
+  world: WorldState,
+  options?: { kiteDist?: number; kiteSpeed?: number; chaseSpeed?: number; stopDist?: number }
+): 'kiting' | 'closing' | 'hold' | 'paused' {
+  entity.facing = targetX >= entity.x ? 1 : -1;
+  if (getRangedShotMovePauseRemaining(entity) > 0) {
+    if (!isWorldCooldownTickManaged(world)) {
+      tickRangedShotMovePause(entity, dt);
+    }
+    entity.vx = 0;
+    entity.vy = 0;
+    return 'paused';
+  }
+
+  const kiteDist = Math.min(options?.kiteDist ?? RANGED_KITE_DISTANCE, attackRange * 0.72);
+  const kiteSpeed = options?.kiteSpeed ?? 54;
+  const chaseSpeed = options?.chaseSpeed ?? 62;
+  const stopDist = options?.stopDist ?? attackRange;
+  const dx = entity.x - targetX;
+  const dy = entity.y - targetY;
+  const dist = Math.hypot(dx, dy);
+
+  if (dist < kiteDist) {
+    const inv = dist > 0.001 ? 1 / dist : 1;
+    const ux = dist > 0.001 ? dx * inv : -entity.facing;
+    const uy = dist > 0.001 ? dy * inv : 0;
+    const awayX = Math.max(60, Math.min(world.map.width - 60, entity.x + ux * 96));
+    const awayY = Math.max(60, Math.min(world.map.height - 60, entity.y + uy * 96));
+    moveEntityTowardWithBridge(entity, awayX, awayY, kiteSpeed, dt, world);
+    entity.facing = targetX >= entity.x ? 1 : -1;
+    return 'kiting';
+  }
+  if (dist > stopDist) {
+    moveEntityTowardWithBridge(entity, targetX, targetY, chaseSpeed, dt, world);
+    return 'closing';
+  }
+  entity.vx = 0;
+  entity.vy = 0;
+  return 'hold';
+}
+
+function isTargetRangedCombatant(target: Agent): boolean {
+  return (
+    target.guildClass === 'Arqueiro' ||
+    target.guildClass === 'Mago' ||
+    target.goblinRole === 'archer' ||
+    target.goblinRole === 'shaman' ||
+    target.banditRole === 'archer' ||
+    target.equipment?.weaponKind === 'bow' ||
+    target.equipment?.weaponKind === 'crossbow' ||
+    target.heldItem === 'bow' ||
+    target.heldItem === 'crossbow'
+  );
+}
+
+function isPointBlockedForCharge(
+  world: WorldState,
+  x: number,
+  y: number,
+  entityRadius = 11
+): boolean {
+  if (x < 48 || x > world.map.width - 48 || y < 48 || y > world.map.height - 48) {
+    return true;
+  }
+  if (isPointInWater(x, y, world.map, 4) && !isPointOnBridge(x, y, world.map.bridge)) {
+    return true;
+  }
+  const { structures, resources, map } = world;
+  for (let i = 0; i < structures.length; i++) {
+    const s = structures[i];
+    const r = getSolidCollisionRadiusForStructure(s);
+    if (r <= 0) continue;
+    const minDist = r + entityRadius;
+    const dx = x - s.x;
+    const dy = y - (s.y - 4);
+    if (dx * dx + dy * dy < minDist * minDist) return true;
+  }
+  for (let i = 0; i < resources.length; i++) {
+    const res = resources[i];
+    const r = getSolidCollisionRadiusForResource(res);
+    if (r <= 0) continue;
+    const minDist = r + entityRadius;
+    const dx = x - res.x;
+    const dy = y - res.y;
+    if (dx * dx + dy * dy < minDist * minDist) return true;
+  }
+  if (map.decor) {
+    for (let i = 0; i < map.decor.length; i++) {
+      const d = map.decor[i];
+      const r = getSolidCollisionRadiusForDecor(d);
+      if (r <= 0) continue;
+      const minDist = r + entityRadius;
+      const dx = x - d.x;
+      const dy = y - d.y;
+      if (dx * dx + dy * dy < minDist * minDist) return true;
+    }
+  }
+  const statues = world.lostGodStatues ?? [];
+  for (let i = 0; i < statues.length; i++) {
+    const st = statues[i];
+    const minDist = 20 + entityRadius;
+    const dx = x - st.x;
+    const dy = y - st.y;
+    if (dx * dx + dy * dy < minDist * minDist) return true;
+  }
+  return false;
+}
+
+/**
+ * Investida curta (gap closer) de guerreiros corpo a corpo contra alvos à distância.
+ * Recarga inicial de `~6 s` (transitória em WeakMap, 0 bytes no save).
+ * Avança por amostragem discreta (6px) e interrompe imediatamente antes de água, estruturas ou obstáculos sólidos.
+ */
+export function tryWarriorGapCloserCharge(
+  attacker: Agent,
+  target: Agent,
+  world: WorldState,
+  dt: number,
+  options?: {
+    forceRangedTarget?: boolean;
+    minDist?: number;
+    maxDist?: number;
+    stepDist?: number;
+    cooldownSec?: number;
+  }
+): { charged: boolean; movedDist: number } {
+  const remainingCd = isWorldCooldownTickManaged(world)
+    ? getWarriorChargeCooldownRemaining(attacker)
+    : tickWarriorChargeCooldown(attacker, dt);
+  if (remainingCd > 0) {
+    return { charged: false, movedDist: 0 };
+  }
+  if (!attacker.alive || attacker.unconscious || !target.alive || target.unconscious) {
+    return { charged: false, movedDist: 0 };
+  }
+  if (!options?.forceRangedTarget && !isTargetRangedCombatant(target)) {
+    return { charged: false, movedDist: 0 };
+  }
+  const dx = target.x - attacker.x;
+  const dy = target.y - attacker.y;
+  const dist = Math.hypot(dx, dy);
+  const minDist = options?.minDist ?? WARRIOR_CHARGE_MIN_DIST;
+  const maxDist = options?.maxDist ?? WARRIOR_CHARGE_MAX_DIST;
+  if (dist < minDist || dist > maxDist) {
+    return { charged: false, movedDist: 0 };
+  }
+
+  const maxStep = Math.min(options?.stepDist ?? WARRIOR_CHARGE_STEP_DIST, Math.max(0, dist - 28));
+  if (maxStep < 12) {
+    return { charged: false, movedDist: 0 };
+  }
+
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const sampleStep = 6;
+  let safeX = attacker.x;
+  let safeY = attacker.y;
+  let movedDist = 0;
+
+  for (let d = sampleStep; d <= maxStep; d += sampleStep) {
+    const px = attacker.x + ux * d;
+    const py = attacker.y + uy * d;
+    if (isPointBlockedForCharge(world, px, py)) {
+      break;
+    }
+    safeX = px;
+    safeY = py;
+    movedDist = d;
+  }
+
+  if (movedDist < sampleStep) {
+    return { charged: false, movedDist: 0 };
+  }
+
+  const startX = attacker.x;
+  const startY = attacker.y;
+  attacker.x = safeX;
+  attacker.y = safeY;
+  attacker.facing = ux >= 0 ? 1 : -1;
+  attacker.walkPhase += movedDist * 0.16;
+  warriorChargeCooldownMap.set(attacker, options?.cooldownSec ?? WARRIOR_CHARGE_COOLDOWN_SEC);
+
+  if (!attacker.inDungeonId) {
+    pushSurfaceCombatVfxCue(world, {
+      kind: 'dodge_ghost',
+      x: startX,
+      y: startY,
+      targetX: safeX,
+      targetY: safeY,
+      facing: attacker.facing,
+      color: '#FDE68A',
+      targetEntityId: attacker.id,
+    });
+  }
+  return { charged: true, movedDist };
+}
+
 export interface HeroAttackMetrics {
   weapon: WeaponKind;
   isRanged: boolean;
@@ -1524,45 +1966,51 @@ export function resolveHeroAttackMetrics(
   attacker: Agent,
   options?: {
     weaponOverride?: WeaponKind;
+    implicitDagger?: boolean;
     isTargetUndead?: boolean;
     isDarkCombat?: boolean;
   }
 ): HeroAttackMetrics {
   const eq = attacker.equipment;
-  const weapon: WeaponKind =
-    options?.weaponOverride ??
-    eq?.weaponKind ??
-    (attacker.heldItem === 'bow'
-      ? 'bow'
-      : attacker.heldItem === 'crossbow'
-        ? 'crossbow'
-        : attacker.heldItem === 'greataxe'
-          ? 'greataxe'
-          : attacker.heldItem === 'staff'
-            ? 'staff'
-            : 'sword');
+  const isImplicitDagger = Boolean(options?.implicitDagger);
+  const weapon: WeaponKind = isImplicitDagger
+    ? 'dagger'
+    : options?.weaponOverride ??
+      eq?.weaponKind ??
+      (attacker.heldItem === 'bow'
+        ? 'bow'
+        : attacker.heldItem === 'crossbow'
+          ? 'crossbow'
+          : attacker.heldItem === 'greataxe'
+            ? 'greataxe'
+            : attacker.heldItem === 'staff'
+              ? 'staff'
+              : 'sword');
 
-  const isRanged = weapon === 'bow' || weapon === 'crossbow';
-  const isBowAttack = weapon === 'bow';
+  const isRanged = !isImplicitDagger && (weapon === 'bow' || weapon === 'crossbow');
+  const isBowAttack = !isImplicitDagger && weapon === 'bow';
   const isMeleeAttack =
-    !isRanged &&
-    weapon !== 'staff' &&
-    attacker.guildClass !== 'Arqueiro' &&
-    attacker.guildClass !== 'Mago';
+    isImplicitDagger ||
+    (!isRanged &&
+      weapon !== 'staff' &&
+      attacker.guildClass !== 'Arqueiro' &&
+      attacker.guildClass !== 'Mago');
 
   const usesAst =
+    !isImplicitDagger &&
     (weapon === 'staff' || attacker.guildClass === 'Mago') &&
     (attacker.guildClass === 'Mago' ||
       attacker.guildClass === 'Clérigo' ||
       (attacker.stats?.ast ?? 4) > (attacker.stats?.vig ?? 4));
   const usesAgi =
-    !usesAst &&
-    (weapon === 'bow' ||
-      weapon === 'dagger' ||
-      (weapon === 'crossbow' &&
-        !(attacker.race === 'dwarf' && (attacker.stats?.vig ?? 4) > (attacker.stats?.agi ?? 4))) ||
-      ((attacker.guildClass === 'Ladrão' || attacker.guildClass === 'Arqueiro') &&
-        (attacker.stats?.agi ?? 4) >= (attacker.stats?.vig ?? 4)));
+    isImplicitDagger ||
+    (!usesAst &&
+      (weapon === 'bow' ||
+        weapon === 'dagger' ||
+        (weapon === 'crossbow' &&
+          !(attacker.race === 'dwarf' && (attacker.stats?.vig ?? 4) > (attacker.stats?.agi ?? 4))) ||
+        ((attacker.guildClass === 'Ladrão' || attacker.guildClass === 'Arqueiro') &&
+          (attacker.stats?.agi ?? 4) >= (attacker.stats?.vig ?? 4))));
 
   const attrVal = usesAst
     ? (attacker.stats?.ast ?? 4)
@@ -1574,29 +2022,31 @@ export function resolveHeroAttackMetrics(
     attacker.mastery === 'Mestre' ? 2 : attacker.mastery === 'Experiente' ? 1 : 0;
   const levelBonus = Math.floor((attacker.level ?? 1) / 2);
 
-  const sunbladeEquipped = isAgentHoldingSunblade(attacker);
+  const sunbladeEquipped = !isImplicitDagger && isAgentHoldingSunblade(attacker);
   const tier = eq?.weaponTier ?? 'wood';
-  const baseDie = sunbladeEquipped
-    ? 10
-    : eq?.weaponDamageDie
-      ? eq.weaponDamageDie
-      : weapon === 'greataxe'
-        ? 10
-        : weapon === 'crossbow'
-          ? 8
-          : weapon === 'staff' || (weapon === 'spear' && tier !== 'iron')
-            ? 6
-            : tier === 'iron'
-              ? 8
-              : tier === 'stone'
-                ? 6
-                : 4;
+  const baseDie = isImplicitDagger
+    ? 4
+    : sunbladeEquipped
+      ? 10
+      : eq?.weaponDamageDie
+        ? eq.weaponDamageDie
+        : weapon === 'greataxe'
+          ? 10
+          : weapon === 'crossbow'
+            ? 8
+            : weapon === 'staff' || (weapon === 'spear' && tier !== 'iron')
+              ? 6
+              : tier === 'iron'
+                ? 8
+                : tier === 'stone'
+                  ? 6
+                  : 4;
 
   const weaponAtkBonus =
     weapon === 'sword' || weapon === 'dagger' || weapon === 'spear' ? 1 : 0;
   const weaponDmgBonus = weapon === 'mace' || weapon === 'sword' || weapon === 'greataxe' ? 1 : 0;
 
-  const weaponIntact = isEquipmentSlotIntact(attacker, 'weapon');
+  const weaponIntact = !isImplicitDagger && isEquipmentSlotIntact(attacker, 'weapon');
   const forgedAtkBonus = weaponIntact ? (eq?.weaponBonuses?.attackBonus ?? 0) : 0;
   const forgedDmgBonus = weaponIntact ? (eq?.weaponBonuses?.damageBonus ?? 0) : 0;
   const critChanceBonus = weaponIntact
@@ -1608,7 +2058,7 @@ export function resolveHeroAttackMetrics(
     ? (eq?.weaponBonuses?.armorPiercing ?? (weapon === 'crossbow' ? 1 : 0))
     : 0;
   const setBonuses = resolveIntactExplicitSetBonuses(attacker).totals;
-  const magicPowerBonus = getAgentMagicPowerBonus(attacker, weapon);
+  const magicPowerBonus = isImplicitDagger ? 0 : getAgentMagicPowerBonus(attacker, weapon);
 
   const raceDarknessAtk =
     options?.isDarkCombat !== undefined
@@ -1915,16 +2365,25 @@ export function resolveAgentWeaponAttack(
   targetAnimal: Animal,
   weapon: WeaponKind,
   world: WorldState,
-  rng: () => number
+  rng: () => number,
+  options?: { implicitDagger?: boolean }
 ): AttackResolution {
-  const metrics = resolveHeroAttackMetrics(attacker, { weaponOverride: weapon });
+  const implicitDagger = Boolean(options?.implicitDagger);
+  const metrics = resolveHeroAttackMetrics(attacker, {
+    weaponOverride: weapon,
+    implicitDagger,
+  });
 
-  const advantage: RollAdvantageMode =
+  const baseAdvantage: RollAdvantageMode =
     attacker.needs.energy < 15 || (attacker.slowTimer ?? 0) > 0
       ? 'disadvantage'
       : attacker.acquiredTraits.includes('Veterano') && attacker.profession === 'Caçador'
         ? 'advantage'
         : 'normal';
+  const advantage: RollAdvantageMode =
+    metrics.isRanged && isPointBlankHostileNearby(attacker, world, POINT_BLANK_RANGED_DIST, targetAnimal)
+      ? applyPointBlankDisadvantage(baseAdvantage)
+      : baseAdvantage;
 
   const rawTargetAc = targetAnimal.armorClass || 11;
   const effectiveTargetAc =
@@ -1945,9 +2404,12 @@ export function resolveAgentWeaponAttack(
     },
     rng
   );
-  wearEquipmentDurability(attacker, 'weapon', 1, world);
+  if (!implicitDagger) {
+    wearEquipmentDurability(attacker, 'weapon', 1, world);
+  }
 
   if (metrics.isRanged) {
+    triggerRangedShotMovePause(attacker, RANGED_SHOT_MOVE_PAUSE_SEC);
     pushVisualEffectCue(world, {
       kind: 'arrow_shot',
       x: attacker.x + attacker.facing * 8,
@@ -2444,14 +2906,15 @@ export function tryCastClericHealingPrayer(
   });
   if (!allowDungeonRoom && !lowestTarget.inDungeonId) {
     pushSurfaceCombatVfxCue(world, {
-      kind: 'heal_blessing',
+      kind: 'holy_heal',
       x: cleric.x,
       y: cleric.y,
       targetX: lowestTarget.x,
       targetY: lowestTarget.y,
       element: 'holy',
-      color: '#FBBF24',
+      color: '#FDE68A',
       targetEntityId: lowestTarget.id,
+      skillLabel: 'Prece de Cura',
     });
   }
 

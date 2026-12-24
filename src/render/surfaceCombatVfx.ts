@@ -5,6 +5,8 @@ import type {
 } from '../types/world';
 
 export const SURFACE_VFX_POOL_SIZE = 48;
+export const SURFACE_SKILL_TAG_POOL_SIZE = 12;
+export const SURFACE_SKILL_TAG_DURATION_SEC = 1.5;
 export const FOOTSTEP_DUST_POOL_SIZE = 48;
 
 export interface SurfaceVfxSlot {
@@ -30,9 +32,21 @@ export interface VisualRecoilEntry {
   duration: number;
 }
 
+export interface SurfaceSkillTagSlot {
+  active: boolean;
+  label: string;
+  x: number;
+  y: number;
+  color: string;
+  age: number;
+  duration: number;
+}
+
 export interface SurfaceVfxPoolState {
   slots: SurfaceVfxSlot[];
   cursor: number;
+  skillTags: SurfaceSkillTagSlot[];
+  skillTagCursor: number;
   recoilById: Map<string, VisualRecoilEntry>;
 }
 
@@ -58,6 +72,12 @@ const DURATION_BY_KIND: Record<SurfaceCombatVfxKind, number> = {
   heal_blessing: 0.56,
   block_parry: 0.28,
   dodge_ghost: 0.30,
+  shield_bash: 0.44,
+  precise_shot: 0.34,
+  arcane_bolt: 0.42,
+  backstab: 0.36,
+  holy_smite: 0.48,
+  holy_heal: 0.56,
 };
 
 function createEmptySurfaceSlot(): SurfaceVfxSlot {
@@ -77,14 +97,32 @@ function createEmptySurfaceSlot(): SurfaceVfxSlot {
   };
 }
 
+function createEmptySkillTagSlot(): SurfaceSkillTagSlot {
+  return {
+    active: false,
+    label: '',
+    x: 0,
+    y: 0,
+    color: '#FDE68A',
+    age: 0,
+    duration: SURFACE_SKILL_TAG_DURATION_SEC,
+  };
+}
+
 export function createSurfaceVfxPool(): SurfaceVfxPoolState {
   const slots: SurfaceVfxSlot[] = new Array(SURFACE_VFX_POOL_SIZE);
   for (let i = 0; i < SURFACE_VFX_POOL_SIZE; i++) {
     slots[i] = createEmptySurfaceSlot();
   }
+  const skillTags: SurfaceSkillTagSlot[] = new Array(SURFACE_SKILL_TAG_POOL_SIZE);
+  for (let i = 0; i < SURFACE_SKILL_TAG_POOL_SIZE; i++) {
+    skillTags[i] = createEmptySkillTagSlot();
+  }
   return {
     slots,
     cursor: 0,
+    skillTags,
+    skillTagCursor: 0,
     recoilById: new Map(),
   };
 }
@@ -95,6 +133,12 @@ export function resetSurfaceVfxPool(pool: SurfaceVfxPoolState): void {
     pool.slots[i].age = 0;
   }
   pool.cursor = 0;
+  for (let i = 0; i < pool.skillTags.length; i++) {
+    pool.skillTags[i].active = false;
+    pool.skillTags[i].age = 0;
+    pool.skillTags[i].label = '';
+  }
+  pool.skillTagCursor = 0;
   pool.recoilById.clear();
 }
 
@@ -141,6 +185,18 @@ export function spawnSurfaceVfx(
   slot.age = 0;
   slot.duration = cue.isCrit ? baseDuration * 1.18 : baseDuration;
 
+  if (cue.skillLabel && cue.skillLabel.trim().length > 0) {
+    const tag = pool.skillTags[pool.skillTagCursor];
+    pool.skillTagCursor = (pool.skillTagCursor + 1) % pool.skillTags.length;
+    tag.active = true;
+    tag.label = cue.skillLabel;
+    tag.x = cx;
+    tag.y = cy - 42;
+    tag.color = cue.color || '#FDE68A';
+    tag.age = 0;
+    tag.duration = SURFACE_SKILL_TAG_DURATION_SEC;
+  }
+
   if (cue.targetEntityId) {
     const dir = cue.facing === -1 ? -1 : 1;
     let offsetX = 0;
@@ -148,15 +204,20 @@ export function spawnSurfaceVfx(
     let squash = 0;
     let duration = 0.16;
 
-    if (cue.kind === 'heavy_impact') {
+    if (cue.kind === 'heavy_impact' || cue.kind === 'shield_bash' || cue.kind === 'holy_smite') {
       offsetX = dir * (cue.isCrit ? 5.5 : 3.8);
       squash = cue.isCrit ? 0.18 : 0.12;
       duration = 0.20;
-    } else if (cue.kind === 'slash' || cue.kind === 'pierce_thrust') {
+    } else if (
+      cue.kind === 'slash' ||
+      cue.kind === 'pierce_thrust' ||
+      cue.kind === 'precise_shot' ||
+      cue.kind === 'backstab'
+    ) {
       offsetX = dir * (cue.isCrit ? 4.2 : 2.6);
       squash = cue.isCrit ? 0.12 : 0.07;
       duration = 0.15;
-    } else if (cue.kind === 'magic_cast') {
+    } else if (cue.kind === 'magic_cast' || cue.kind === 'arcane_bolt') {
       offsetX = dir * 3.0;
       squash = 0.09;
       duration = 0.16;
@@ -198,6 +259,15 @@ export function stepSurfaceVfxPool(pool: SurfaceVfxPoolState, dt: number): void 
     slot.age += dt;
     if (slot.age >= slot.duration) {
       slot.active = false;
+    }
+  }
+
+  for (let i = 0; i < pool.skillTags.length; i++) {
+    const tag = pool.skillTags[i];
+    if (!tag.active) continue;
+    tag.age += dt;
+    if (tag.age >= tag.duration) {
+      tag.active = false;
     }
   }
 
@@ -458,9 +528,231 @@ export function drawSurfaceVfxPool(
         ctx.stroke();
         break;
       }
+      case 'shield_bash': {
+        const cx = slot.targetX;
+        const cy = slot.targetY - 14;
+        const dir = slot.facing;
+        const arcR = 11 + p * 14;
+        ctx.globalAlpha = alpha * 0.94;
+        ctx.strokeStyle = '#60A5FA';
+        ctx.lineWidth = 3.2 * (1 - p * 0.45);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(cx - dir * 4, cy, arcR, dir > 0 ? -Math.PI * 0.46 : Math.PI * 0.54, dir > 0 ? Math.PI * 0.46 : Math.PI * 1.46);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#FCD34D';
+        ctx.lineWidth = 1.8 * (1 - p * 0.4);
+        ctx.beginPath();
+        ctx.ellipse(cx, slot.targetY - 2, 8 + p * 22, (8 + p * 22) * 0.42, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = '#FEF3C7';
+        for (let k = 0; k < 4; k++) {
+          const ang = (dir > 0 ? 0 : Math.PI) + (k - 1.5) * 0.48;
+          const dist = 8 + p * 16;
+          ctx.beginPath();
+          ctx.arc(cx + Math.cos(ang) * dist, cy + Math.sin(ang) * dist * 0.7, 1.9 * (1 - p * 0.35), 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+
+      case 'precise_shot': {
+        const dx = slot.targetX - slot.x;
+        const dy = slot.targetY - slot.y;
+        const len = Math.hypot(dx, dy);
+        const ux = len > 1 ? dx / len : slot.facing;
+        const uy = len > 1 ? dy / len : 0;
+        const cx = slot.targetX;
+        const cy = slot.targetY - 16;
+        const reach = 28 * (0.45 + p * 0.55);
+
+        ctx.globalAlpha = alpha * 0.96;
+        ctx.strokeStyle = '#FBBF24';
+        ctx.lineWidth = 3.0 * (1 - p * 0.4);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(cx - ux * reach, cy - uy * reach);
+        ctx.lineTo(cx + ux * 8, cy + uy * 8);
+        ctx.stroke();
+
+        const starR = 5 + p * 9;
+        ctx.strokeStyle = '#FEF9C3';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(cx - starR, cy);
+        ctx.lineTo(cx + starR, cy);
+        ctx.moveTo(cx, cy - starR);
+        ctx.lineTo(cx, cy + starR);
+        ctx.stroke();
+        break;
+      }
+
+      case 'arcane_bolt': {
+        const cx = slot.targetX;
+        const cy = slot.targetY - 14;
+        const ringR = 8 + p * (slot.isCrit ? 26 : 20);
+
+        ctx.globalAlpha = alpha * 0.92;
+        ctx.strokeStyle = '#A855F7';
+        ctx.lineWidth = 2.6 * (1 - p * 0.45);
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, ringR, ringR * 0.72, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#22D3EE';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, ringR * 0.68, ringR * 0.52, Math.PI * 0.25 + p, 0, Math.PI * 2);
+        ctx.stroke();
+
+        const dSize = (slot.isCrit ? 9 : 6.5) * (1 - p * 0.5);
+        ctx.fillStyle = '#E0F2FE';
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - dSize);
+        ctx.lineTo(cx + dSize * 0.7, cy);
+        ctx.lineTo(cx, cy + dSize);
+        ctx.lineTo(cx - dSize * 0.7, cy);
+        ctx.closePath();
+        ctx.fill();
+        break;
+      }
+
+      case 'backstab': {
+        const cx = slot.targetX;
+        const cy = slot.targetY - 15;
+        const s = 12 + p * 10;
+
+        ctx.globalAlpha = alpha * 0.96;
+        ctx.strokeStyle = '#F43F5E';
+        ctx.lineWidth = 3.0 * (1 - p * 0.45);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(cx - s, cy - s * 0.8);
+        ctx.lineTo(cx + s, cy + s * 0.8);
+        ctx.moveTo(cx + s, cy - s * 0.8);
+        ctx.lineTo(cx - s, cy + s * 0.8);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#FFF1F2';
+        ctx.lineWidth = 1.5 * (1 - p * 0.4);
+        ctx.beginPath();
+        ctx.moveTo(cx - s * 0.85, cy - s * 0.68);
+        ctx.lineTo(cx + s * 0.85, cy + s * 0.68);
+        ctx.moveTo(cx + s * 0.85, cy - s * 0.68);
+        ctx.lineTo(cx - s * 0.85, cy + s * 0.68);
+        ctx.stroke();
+        break;
+      }
+
+      case 'holy_smite': {
+        const cx = slot.targetX;
+        const cy = slot.targetY;
+        const pillarH = 44 + p * 18;
+        const pillarW = (12 - p * 5);
+
+        ctx.globalAlpha = alpha * 0.46;
+        ctx.fillStyle = '#FCD34D';
+        ctx.fillRect(cx - pillarW * 0.5, cy - pillarH, pillarW, pillarH);
+
+        ctx.globalAlpha = alpha * 0.94;
+        ctx.strokeStyle = '#FEF3C7';
+        ctx.lineWidth = 2.4 * (1 - p * 0.35);
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + 1, 10 + p * 18, (10 + p * 18) * 0.44, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        const crossR = 9 + p * 8;
+        ctx.strokeStyle = '#FFFBEB';
+        ctx.lineWidth = 2.2 * (1 - p * 0.35);
+        ctx.beginPath();
+        ctx.moveTo(cx - crossR, cy - 22);
+        ctx.lineTo(cx + crossR, cy - 22);
+        ctx.moveTo(cx, cy - 22 - crossR * 1.25);
+        ctx.lineTo(cx, cy - 22 + crossR * 0.9);
+        ctx.stroke();
+        break;
+      }
+
+      case 'holy_heal': {
+        const cx = slot.targetX;
+        const cy = slot.targetY;
+        const haloR = 12 + p * 14;
+        const pulse = Math.sin(p * Math.PI);
+
+        ctx.globalAlpha = pulse * 0.9;
+        ctx.strokeStyle = '#FDE68A';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + 1, haloR, haloR * 0.44, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#FFFBEB';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + 1, haloR * 0.66, haloR * 0.29, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        for (let k = 0; k < 5; k++) {
+          const ang = (k / 5) * Math.PI * 2 + p * 1.8;
+          const px = cx + Math.cos(ang) * (8 + k * 1.3);
+          const py = cy - 6 - p * (26 + k * 3);
+          const sz = 2.8 * (1 - p * 0.32);
+          ctx.beginPath();
+          ctx.moveTo(px - sz, py);
+          ctx.lineTo(px + sz, py);
+          ctx.moveTo(px, py - sz);
+          ctx.lineTo(px, py + sz);
+          ctx.stroke();
+        }
+        break;
+      }
     }
     ctx.restore();
   }
+}
+
+export function drawSurfaceSkillTag(
+  ctx: CanvasRenderingContext2D,
+  tag: SurfaceSkillTagSlot,
+  clampBounds?: { minX: number; maxX: number; minY: number }
+): void {
+  if (!tag.active || !tag.label) return;
+  const p = Math.min(1, Math.max(0, tag.age / Math.max(0.01, tag.duration)));
+  const fadeIn = Math.min(1, p / 0.12);
+  const fadeOut = p > 0.72 ? Math.max(0, (1 - p) / 0.28) : 1;
+  const alpha = fadeIn * fadeOut;
+  if (alpha <= 0.02) return;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = '700 9.5px "Inter", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const metrics = ctx.measureText(tag.label);
+  const padX = 6;
+  const boxW = metrics.width + padX * 2;
+  const boxH = 15;
+  let drawX = tag.x;
+  let drawY = tag.y - p * 14;
+  if (clampBounds) {
+    const halfW = boxW * 0.5;
+    drawX = Math.max(clampBounds.minX + halfW, Math.min(clampBounds.maxX - halfW, drawX));
+    drawY = Math.max(clampBounds.minY + boxH * 0.5, drawY);
+  }
+
+  ctx.fillStyle = 'rgba(20, 18, 28, 0.84)';
+  ctx.strokeStyle = tag.color || '#FDE68A';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.roundRect(drawX - boxW * 0.5, drawY - boxH * 0.5, boxW, boxH, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#FFF9E8';
+  ctx.fillText(tag.label, drawX, drawY + 0.5);
+  ctx.restore();
 }
 
 export interface FootstepDustSlot {

@@ -280,13 +280,15 @@ test('v0.31.5: emissores de combate na superfície alimentam pendingSurfaceVfx e
   world.pendingSurfaceVfx = [];
   const healedAlly = tryCastClericHealingPrayer(cleric, world, () => 0.6);
   assert.ok(healedAlly);
-  assert.ok(world.pendingSurfaceVfx.some((c) => c.kind === 'heal_blessing' && c.element === 'holy'));
+  assert.ok(world.pendingSurfaceVfx.some((c) => c.kind === 'holy_heal' && c.element === 'holy'));
 
   // Alento Divino também emite heal_blessing
   ally.hp = Math.max(1, Math.floor(ally.maxHp * 0.5));
   ally.needs.health = 50;
   castWhisperComfort(world, ally.id, () => 0.9);
-  assert.ok(world.pendingSurfaceVfx.filter((c) => c.kind === 'heal_blessing').length >= 2);
+  assert.ok(
+    world.pendingSurfaceVfx.filter((c) => c.kind === 'heal_blessing' || c.kind === 'holy_heal').length >= 2
+  );
 
   // Combate na superfície contra monstro e contra goblin emite VFX
   const wolf = (world.monsters ?? []).find((m) => !m.dungeonId && m.state !== 'dead');
