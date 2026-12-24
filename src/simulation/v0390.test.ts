@@ -9,6 +9,7 @@ import {
   HOLY_WAR_COMBAT_ATTACK_BONUS,
   HOLY_WAR_COMBAT_DAMAGE_BONUS,
   SACRED_LAND_INCIDENT_MIN_COOLDOWN_DAYS,
+  getDiplomaticKey,
   getFaithRelationshipPolarity,
   getHolyWarCombatBonus,
   getOrCreateDiplomaticRelation,
@@ -17,6 +18,7 @@ import {
 } from './diplomacy';
 import {
   isStatueEligibleForDesecration,
+  tryDesecrateNearbyRivalStatue,
   tryDesecrateStatue,
 } from './warfareEthics';
 import { evaluateProphetCouncilClashesDaily } from './council';
@@ -174,12 +176,12 @@ test('v0.39.0 (2): trava de trégua preserva piso -35 apenas para queda passiva 
     })
   );
 
-  // Caso A: trust = -50 vindo de save durante trégua -> NUNCA sobe para -35
+  // Caso A: trust = -50 vindo de save durante trégua (dia 31: só queda passiva, sem incidente ativo) -> NUNCA sobe para -35
   const rel = getOrCreateDiplomaticRelation(world, vAId, vBId);
   rel.state = 'neutral';
   rel.trust = -50;
   rel.truceUntilDay = 45;
-  world.time.totalDays = 32;
+  world.time.totalDays = 31;
   updateDiplomacyDaily(world);
   assert.equal(rel.trust, -50, 'Piso de trégua -35 jamais pode elevar trust=-50 para -35');
   assert.equal(rel.state, 'neutral', 'Durante trégua não declara guerra');
@@ -453,3 +455,211 @@ test('v0.39.0 (6): save round-trip zero-RNG preserva aviso pendente e bloqueia i
     Math.random = origRandom;
   }
 });
+
+test('v0.39.1 (1): na trégua, queda passiva trava em -35 mas incidente ativo de fronteira derruba abaixo de -35', () => {
+  let foundPassiveOnlyDay: number | null = null;
+  let foundActiveIncidentDay: number | null = null;
+  const seed = 39101;
+
+  for (let day = 30; day < 120 && (foundPassiveOnlyDay === null || foundActiveIncidentDay === null); day++) {
+    const { world, vAId, vBId } = makeTwoKingdoms(seed);
+    const vA = world.villages[0];
+    const vB = world.villages[1];
+    vA.council!.rulingFocus = 'expansion';
+    vB.council!.rulingFocus = 'expansion';
+    // Chunks adjacentes para ativar borderTension e incidentes de fronteira
+    vB.claimedChunks = [...(vA.claimedChunks ?? [])];
+    const rel = getOrCreateDiplomaticRelation(world, vAId, vBId);
+    rel.state = 'neutral';
+    rel.trust = -35;
+    rel.truceUntilDay = day + 10;
+    world.time.totalDays = day;
+
+    const dayRng = createRng((world.seed ^ (day * 0x85ebca6b)) >>> 0);
+    const roll = dayRng();
+    const borderFrictionChance = 0.16;
+
+    updateDiplomacyDaily(world);
+
+    if (roll >= borderFrictionChance + 0.08 && foundPassiveOnlyDay === null) {
+      foundPassiveOnlyDay = day;
+      assert.equal(rel.trust, -35, `Dia ${day} (só queda passiva): trust deve travar em -35, obteve ${rel.trust}`);
+      assert.equal(rel.state, 'neutral');
+    } else if (roll < borderFrictionChance && foundActiveIncidentDay === null) {
+      foundActiveIncidentDay = day;
+      assert.ok(rel.trust < -35, `Dia ${day} (incidente ativo de fronteira): trust deve cair abaixo de -35, obteve ${rel.trust}`);
+      assert.equal(rel.state, 'neutral', 'Trégua ainda bloqueia declaração de guerra');
+    }
+  }
+
+  assert.notEqual(foundPassiveOnlyDay, null, 'Deve encontrar dia com queda passiva pura');
+  assert.notEqual(foundActiveIncidentDay, null, 'Deve encontrar dia com incidente ativo de fronteira');
+});
+
+test('v0.39.1 (2): profanação oportunista de outro inimigo em guerra funciona sem duplicação', () => {
+  const world = createWorldState(39102, undefined, 'classic', {
+    mapSize: '7x7',
+    startingMode: 'four_kingdoms',
+  });
+  ensureLostGodStatuesInWorld(world);
+  world.villages = world.villages.slice(0, 3);
+  world.time.totalDays = 40;
+  const [vA, vB, vC] = world.villages;
+  vA.primaryFaith = 'flame';
+  vB.primaryFaith = 'light';
+  vC.primaryFaith = 'nature';
+
+  const relAB = getOrCreateDiplomaticRelation(world, vA.id, vB.id);
+  relAB.state = 'war';
+  relAB.warExhaustion = 0;
+
+  const relAC = getOrCreateDiplomaticRelation(world, vA.id, vC.id);
+  relAC.state = 'war';
+  relAC.warExhaustion = 0;
+
+  const raider = world.agents.find((a) => a.alive && a.villageId === vA.id && a.lifeStage === 'adult')!;
+  raider.diplomaticMission = {
+    kind: 'war_raid',
+    targetVillageId: vB.id,
+    expiresSec: 60,
+    resolved: false,
+  };
+
+  // Estátua de vC (Natureza) no caminho da tropa que marchava contra vB (Luz)
+  const natureStatue = world.lostGodStatues!.find((s) => s.aspect === 'nature')!;
+  natureStatue.discoveredByVillageIds = [vA.id, vC.id];
+  delete natureStatue.desecratedByVillageId;
+  delete natureStatue.desecratedUntilDay;
+  raider.x = natureStatue.x + 60;
+  raider.y = natureStatue.y;
+
+  const emitted: string[] = [];
+  const firstAttempt = tryDesecrateNearbyRivalStatue(world, raider, (_t, msg) => emitted.push(msg));
+  assert.equal(firstAttempt, true, 'Profanação oportunista de outro inimigo em guerra é esperada');
+  assert.equal(natureStatue.desecratedByVillageId, vA.id);
+  assert.equal(relAC.warExhaustion, 6, 'Exaustão de vA vs vC deve subir exatamente +6');
+  assert.equal(relAB.warExhaustion, 0, 'Alvo original vB não deve sofrer exaustão pela estátua de vC');
+  assert.equal(relAC.pendingSacredReason, 'desecration');
+  assert.equal(relAC.pendingSacredVillageId, vC.id);
+  assert.equal(emitted.length, 1);
+
+  const cVillagers = world.agents.filter((a) => a.alive && a.species === 'human' && a.villageId === vC.id);
+  const initialMoodCount = cVillagers[0]?.moodMemories?.filter((m) => m.kind === 'statue_desecrated').length ?? 0;
+  assert.equal(initialMoodCount, 1);
+
+  // Repetição imediata não duplica efeitos
+  const secondAttempt = tryDesecrateNearbyRivalStatue(world, raider, (_t, msg) => emitted.push(msg));
+  assert.equal(secondAttempt, false);
+  assert.equal(relAC.warExhaustion, 6);
+  assert.equal(emitted.length, 1);
+  assert.equal(
+    cVillagers[0]?.moodMemories?.filter((m) => m.kind === 'statue_desecrated').length ?? 0,
+    1
+  );
+});
+
+test('v0.39.1 (3a): save legado sem relação diplomática registrada e com estátua sobreposta migra zero-RNG sem incidente retroativo', () => {
+  const { world, vAId, vBId } = makeTwoKingdoms(39103);
+  const vA = world.villages[0];
+  const vB = world.villages[1];
+  vA.primaryFaith = 'light';
+  vB.primaryFaith = 'shadow';
+  const lightStatue = world.lostGodStatues!.find((s) => s.aspect === 'light')!;
+  lightStatue.x = vB.centerX + 12;
+  lightStatue.y = vB.centerY + 12;
+
+  const saved = serializeWorldSave(world);
+  const key = getDiplomaticKey(vAId, vBId);
+
+  const origRandom = Math.random;
+  let randomCalls = 0;
+  Math.random = () => {
+    randomCalls++;
+    return origRandom();
+  };
+  try {
+    for (const mode of ['deleted', 'empty'] as const) {
+      const legacy = JSON.parse(saved.json);
+      if (mode === 'deleted') {
+        delete legacy.world.diplomacy;
+      } else {
+        legacy.world.diplomacy = {};
+      }
+      const parsed = parseWorldSaveJson(JSON.stringify(legacy));
+      assert.equal(parsed.ok, true);
+      if (!parsed.ok) return;
+      assert.equal(randomCalls, 0, `Modo ${mode} não pode chamar Math.random`);
+      const hydrated = parsed.envelope.world;
+      const migratedRel = hydrated.diplomacy?.[key];
+      assert.ok(migratedRel, `Modo ${mode} deve inicializar relação com lastSacredIncidentDay`);
+      assert.equal(migratedRel.state, 'neutral');
+      assert.equal(migratedRel.lastSacredIncidentDay, hydrated.time.totalDays);
+
+      const emitted: string[] = [];
+      updateDiplomacyDaily(hydrated, (_t, msg) => emitted.push(msg));
+      assert.equal(
+        emitted.filter((m) => m.includes('Terra Santa')).length,
+        0,
+        `Modo ${mode} não pode disparar Terra Santa retroativa no primeiro dia após load`
+      );
+    }
+  } finally {
+    Math.random = origRandom;
+  }
+});
+
+test('v0.39.1 (3b): save legado em guerra com sobreposição sagrada preserva guerra zero-RNG e evita Terra Santa retroativa', () => {
+  const { world, vAId, vBId } = makeTwoKingdoms(39104);
+  const vA = world.villages[0];
+  const vB = world.villages[1];
+  vA.primaryFaith = 'light';
+  vB.primaryFaith = 'shadow';
+  const lightStatue = world.lostGodStatues!.find((s) => s.aspect === 'light')!;
+  lightStatue.x = vB.centerX + 12;
+  lightStatue.y = vB.centerY + 12;
+
+  const rel = getOrCreateDiplomaticRelation(world, vAId, vBId);
+  rel.state = 'war';
+  rel.warExhaustion = 42;
+  delete rel.holyWar;
+  delete rel.lastSacredIncidentDay;
+  delete rel.pendingSacredCouncilReview;
+
+  const saved = serializeWorldSave(world);
+  const key = getDiplomaticKey(vAId, vBId);
+
+  const origRandom = Math.random;
+  let randomCalls = 0;
+  Math.random = () => {
+    randomCalls++;
+    return origRandom();
+  };
+  try {
+    const parsed = parseWorldSaveJson(saved.json);
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.equal(randomCalls, 0, 'Load de guerra legada não pode chamar Math.random');
+
+    const hydrated = parsed.envelope.world;
+    const migratedRel = hydrated.diplomacy![key];
+    assert.equal(migratedRel.state, 'war');
+    assert.equal(migratedRel.warExhaustion, 42);
+    assert.equal(migratedRel.lastSacredIncidentDay, hydrated.time.totalDays);
+    assert.equal(migratedRel.pendingSacredCouncilReview, undefined);
+
+    const emitted: string[] = [];
+    updateDiplomacyDaily(hydrated, (_t, msg) => emitted.push(msg));
+    assert.equal(migratedRel.state, 'war');
+    assert.equal(emitted.filter((m) => m.includes('Terra Santa')).length, 0);
+
+    // Mesmo se a guerra voltar a ficar neutra logo depois, lastSacredIncidentDay impede disparo retroativo
+    migratedRel.state = 'neutral';
+    migratedRel.truceUntilDay = 0;
+    hydrated.time.totalDays += 1;
+    updateDiplomacyDaily(hydrated, (_t, msg) => emitted.push(msg));
+    assert.equal(emitted.filter((m) => m.includes('Terra Santa')).length, 0);
+  } finally {
+    Math.random = origRandom;
+  }
+});
+

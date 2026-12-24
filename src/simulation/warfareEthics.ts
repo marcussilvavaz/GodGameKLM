@@ -964,6 +964,10 @@ export function tryDesecrateStatue(
 
 /**
  * Tenta profanar oportunisticamente qualquer estátua rival elegível a <= 140px.
+ * Decisão de design (v0.39.1): se uma tropa em marcha contra uma Vila A passar perto
+ * de uma estátua de outra Vila B com quem o atacante também está em guerra, a profanação
+ * no caminho é comportamento desejado (mundo duro e emergente), respeitando as regras de
+ * `primaryFaith` e sem duplicar humor, exaustão ou evento.
  */
 export function tryDesecrateNearbyRivalStatue(
   world: WorldState,

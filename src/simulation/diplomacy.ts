@@ -366,6 +366,7 @@ export function updateDiplomacyDaily(
       const mobilizedB = isVillageFaithMobilized(world, vB.id);
 
       let trustDelta = 0;
+      let activeIncidentTrustDelta = 0;
       let activeSacredTrustDelta = 0;
       if (rel.state === 'trade_pact') {
         trustDelta += 2;
@@ -471,8 +472,8 @@ export function updateDiplomacyDaily(
             incidentRoll < borderFrictionChance
           ) {
             const penalty = 4 + Math.floor(rng() * 4);
-            trustDelta -= penalty;
-            if (rel.trust + trustDelta <= -25 && rng() < 0.45) {
+            activeIncidentTrustDelta -= penalty;
+            if (rel.trust + trustDelta + activeIncidentTrustDelta <= -25 && rng() < 0.45) {
               emitEvent?.(
                 'settlement',
                 `Atrito diplomático: guardas de ${vA.name} e ${vB.name} disputaram fronteiras e zonas de caça.`,
@@ -483,7 +484,7 @@ export function updateDiplomacyDaily(
             (focusA === 'expansion' || focusB === 'expansion') &&
             incidentRoll < borderFrictionChance + 0.08
           ) {
-            trustDelta -= 5;
+            activeIncidentTrustDelta -= 5;
           } else if (
             (sharedThreatActive || rel.state === 'trade_pact') &&
             focusA !== 'expansion' &&
@@ -544,8 +545,10 @@ export function updateDiplomacyDaily(
       } else {
         rel.trust = Math.max(-100, Math.min(100, rel.trust + trustDelta));
       }
-      if (activeSacredTrustDelta !== 0) {
-        rel.trust = Math.max(-100, Math.min(100, rel.trust + activeSacredTrustDelta));
+      // Incidentes ativos (fronteira e Terra Santa) podem reduzir trust abaixo de -35 mesmo durante trégua
+      const totalActiveDelta = activeIncidentTrustDelta + activeSacredTrustDelta;
+      if (totalActiveDelta !== 0) {
+        rel.trust = Math.max(-100, Math.min(100, rel.trust + totalActiveDelta));
       }
 
       // 3. Transições de estado diplomático

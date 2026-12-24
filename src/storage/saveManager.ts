@@ -3775,7 +3775,6 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       return Object.keys(parsedClanRels).length > 0 ? { clanRelations: parsedClanRels } : {};
     })(),
     diplomacy: (() => {
-      if (!isRecord(rawWorld.diplomacy)) return {};
       const validVillageIds = new Set(normalizedVillages.map((v) => v.id));
       const res: Record<string, DiplomaticRelation> = {};
       const isHolyWarReason = (val: unknown): val is HolyWarReason =>
@@ -3806,7 +3805,10 @@ function validateAndMigrateWorld(rawWorld: unknown): {
         }
         return false;
       };
-      for (const [_key, rawRel] of Object.entries(rawWorld.diplomacy)) {
+      const rawDiplomacyEntries = isRecord(rawWorld.diplomacy)
+        ? Object.entries(rawWorld.diplomacy)
+        : [];
+      for (const [_key, rawRel] of rawDiplomacyEntries) {
         if (!isRecord(rawRel)) continue;
         const vA = typeof rawRel.villageAId === 'string' ? rawRel.villageAId : null;
         const vB = typeof rawRel.villageBId === 'string' ? rawRel.villageBId : null;
@@ -3842,10 +3844,10 @@ function validateAndMigrateWorld(rawWorld: unknown): {
         const holyWarReason = holyWar && isHolyWarReason(rawRel.holyWarReason)
           ? rawRel.holyWarReason
           : undefined;
-        // Migração zero-RNG anti-retroativa: save legado sem lastSacredIncidentDay com estátua já ocupada
+        // Migração zero-RNG anti-retroativa (v0.39.1): cobre também saves legados já em guerra
         const lastSacredIncidentDay = isFiniteNumber(rawRel.lastSacredIncidentDay)
           ? Math.floor(rawRel.lastSacredIncidentDay)
-          : state !== 'war' && hasLegacySacredOverlap(first, second)
+          : hasLegacySacredOverlap(first, second)
             ? currentDay
             : undefined;
         const pendingSacredCouncilReview = rawRel.pendingSacredCouncilReview === true;
@@ -3878,6 +3880,29 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           ...(pendingSacredVillageId ? { pendingSacredVillageId } : {}),
           ...(pendingSacredReason ? { pendingSacredReason } : {}),
         };
+      }
+      // Migração zero-RNG anti-retroativa (v0.39.1): pares sem relação registrada em save legado com sobreposição sagrada
+      for (let i = 0; i < normalizedVillages.length; i++) {
+        for (let j = i + 1; j < normalizedVillages.length; j++) {
+          const idA = normalizedVillages[i].id;
+          const idB = normalizedVillages[j].id;
+          const [first, second] = idA < idB ? [idA, idB] : [idB, idA];
+          const canonicalKey = `${first}::${second}`;
+          if (res[canonicalKey]) continue;
+          if (!hasLegacySacredOverlap(first, second)) continue;
+          res[canonicalKey] = {
+            villageAId: first,
+            villageBId: second,
+            state: 'neutral',
+            trust: 0,
+            warExhaustion: 0,
+            truceUntilDay: 0,
+            lastStateChangeDay: currentDay,
+            lastSkirmishDay: -999,
+            lastCaravanDay: -999,
+            lastSacredIncidentDay: currentDay,
+          };
+        }
       }
       return res;
     })(),

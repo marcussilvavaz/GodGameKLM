@@ -8,8 +8,8 @@
 
 - **Projeto:** ProjetoGod — God Game / Sandbox de simulação emergente focado em indivíduos.
 - **Stack:** React 19 + TypeScript + Express (`server.ts`) + Tailwind CSS v4 + HTML5 Canvas 2D + Web Audio API + `@google/genai` server-side (sem pixel art; estilo 2.5D Top-Down 3/4 de livro ilustrado à mão com **292 entradas no `manifest.json`** incluindo **20 rigsheets canônicos de 10 peças** (`RIG_TEMPLATE_HUMANOID` com raças, armaduras, Manto Élfico, Cota de Malha, Peles de Orc, 4 Vestes Sacerdotais `robe_priest_*_rigsheet`, Goblin, Bandido e monstros humanoides), **7 rigsheets canônicos de 7 peças** (`RIG_TEMPLATE_QUADRUPED`), **1 rigsheet de aranha de 10 peças** (`RIG_TEMPLATE_SPIDER`), **4 estátuas do Deus Perdido (`statue_lost_god_*`)**, **Santuário da Fé (`shrine_sanctuary`)**, **4 escudos heráldicos raciais pintados** (`realm_crest_human`/`_elf`/`_dwarf`/`_orc`), `weapon_halberd`, `hat_elf_hood`, cabeças femininas carecas raciais, `tool_pickaxe`, quadros do Slime e **10 texturas seamless de bioma** em `terrain/`).
-- **Versão Atual:** **v0.39.0 — Fase 8A / Cut 2 Completo (Geopolítica Sagrada: Afinidade de Fé, Terra Santa, Profanação & Guerra Santa)**.
-- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), zero RNG global nos incidentes sagrados, zero `Math.random()` em migrações legadas, zero imports circulares, **389/389 testes determinísticos** em 48 arquivos.
+- **Versão Atual:** **v0.39.1 — Fechamento de Auditoria da v0.39.0 (Geopolítica Sagrada)**.
+- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), zero RNG global nos incidentes sagrados, zero `Math.random()` em migrações legadas, zero imports circulares, **393/393 testes determinísticos** em 48 arquivos.
 
 ---
 
@@ -240,6 +240,15 @@ Separação estrita entre **Tipos**, **Simulação (IA, Personalidade, Profissõ
 ---
 
 ## 4. Changelog
+
+### 2026-12-23 — v0.39.1 (Micro-Patch de Fechamento de Auditoria da v0.39.0)
+- **Resumo & Regras de Negócio:**
+  - **Queda passiva vs incidente ativo na trégua (`src/simulation/diplomacy.ts`):** criado `activeIncidentTrustDelta` separado de `trustDelta`; o piso `-35` (sem jamais elevar `trust < -35`) limita **exclusivamente a queda passiva** durante `truceUntilDay`, enquanto incidentes ativos de fronteira (e Terra Santa) podem reduzir `trust` abaixo de `-35` (declaração de guerra continua bloqueada na trégua).
+  - **Profanação oportunista oficializada (`src/simulation/warfareEthics.ts`):** documentada em `tryDesecrateNearbyRivalStatue` a decisão do Conselho — tropa em marcha contra Vila A pode profanar estátua de Vila B também em guerra no caminho, respeitando `primaryFaith` e sem duplicar humor, exaustão ou evento.
+  - **Proteção anti-retroativa zero-RNG completa (`src/storage/saveManager.ts`):** migração de saves legados com sobreposição sagrada agora também inicializa `lastSacredIncidentDay = currentDay` quando `rawWorld.diplomacy` está ausente/parcial (pares sem relação registrada) e quando `state === 'war'`, preservando a guerra sem incidente retroativo nem uso de `Math.random()`.
+- **Arquivos Afetados:** `src/simulation/diplomacy.ts`, `src/simulation/warfareEthics.ts`, `src/storage/saveManager.ts`, `src/simulation/v0390.test.ts`, `MAPA_DESENVOLVIMENTO.md`.
+- **Banco / Save:** Nenhum campo novo; apenas migração zero-RNG ampliada em `diplomacy` para saves legados ausentes/parciais ou em guerra.
+- **Validação:** `npx tsc --noEmit` / `lint_applet` PASS (0 erros), `compile_applet` PASS, **393/393 testes passando** em 48 arquivos (389 baseline + 4 novos em `src/simulation/v0390.test.ts`; Caso A da `v0.39.0 (2)` ajustado para `day = 31` puramente passivo pois `day = 32` dispara incidente ativo de fronteira no `seed 39004`).
 
 ### 2026-12-23 — v0.39.0 (Fase 8A / Cut 2 — Geopolítica Sagrada: Fé, Terra Santa, Profanação & Guerra Santa)
 - **Resumo & Regras de Negócio:**
@@ -2328,13 +2337,13 @@ O `manifest.json` conta atualmente com **279 entradas WebP** otimizadas e regist
 
 - **Integridade de Tipos (`npx tsc --noEmit` & `lint_applet`):** Aprovado sem erros.
 - **Empacotamento de Produção (`npm run build` / `compile_applet` & bundle `server.ts`):** Aprovado sem erros.
-- **Suíte Determinística (`src/simulation/*.test.ts`, 48 arquivos):** **389/389 testes aprovados** (0 falhas).
+- **Suíte Determinística (`src/simulation/*.test.ts`, 48 arquivos):** **393/393 testes aprovados** (0 falhas).
 
-## 7. Status Atual de Testes, Build & Sincronização (v0.39.0 Cut 2 Concluído)
+## 7. Status Atual de Testes, Build & Sincronização (v0.39.1 Fechado)
 
-- **Versão Validada:** `v0.39.0` — Fase 8A / Cut 2 Completo (Geopolítica Sagrada: afinidade/atrito de fé, trava anti-loop na trégua, Terra Santa, estátuas compartilhadas, Guerra Santa calibrada com aborto de tropas na paz e migração zero-RNG), com **389 testes determinísticos aprovados** em 48 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0390.test.ts`).
+- **Versão Validada:** `v0.39.1` — Fechamento de Auditoria da `v0.39.0` (separação passivo vs incidente ativo na trégua, profanação oportunista oficializada e proteção anti-retroativa zero-RNG completa em saves legados), com **393 testes determinísticos aprovados** em 48 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0390.test.ts`).
 - **Typecheck (`npx tsc --noEmit`):** PASS (0 erros).
 - **Build Cliente (`vite build` / `compile_applet`) & Servidor (`esbuild server.ts`):** PASS (0 erros).
 - **Lint (`lint_applet`):** PASS (0 erros).
-- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **389/389 testes passando** (`383/383` baseline + `6/6` em `v0390.test.ts`).
+- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **393/393 testes passando** (`389/389` baseline + `4/4` novos casos `v0.39.1` em `v0390.test.ts`).
 - **Próximo passo sugerido:** **A Palavra de Deus (`v0.40.0`)** reaproveitando o duto compartilhado `pendingSacredCouncilReview` / `pendingSacredReason`, além do micro-patch opcional de resgate físico para 2+ inconscientes na Guilda.
