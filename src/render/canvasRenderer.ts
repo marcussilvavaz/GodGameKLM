@@ -34,6 +34,7 @@ import {
   updateCorpses,
 } from './corpseManager';
 import {
+  clearTerritorialBorderCache,
   createTerrainCache,
   drawTerrain,
   type TerrainCache,
@@ -57,10 +58,12 @@ import {
   drawVillageProp,
   drawWarmRadialGlow,
   drawWaterWheelProp,
+  isFarmBlockInView,
   resolveHouseBackyardPosition,
   type FarmBlockLayout,
   type VillagePropKind,
 } from './drawStructures';
+import { clearTintCache } from './spriteTintCache';
 import { getVillageRealmIdentity } from './realmIdentity';
 import { drawAgent, drawAgentSpeechOverlays, drawAnimal } from './drawAgents';
 import { drawDungeonSite, drawMonster } from './drawMonsters';
@@ -358,6 +361,10 @@ export interface WorldRenderer {
   villageById: Map<string, WorldState['villages'][number]>;
   villagePropsCacheSig: string;
   villagePropsCached: CachedVillageProp[];
+  farmBlocksCacheSource?: WorldState['farmPlots'];
+  farmBlocksCacheSnapshot: Array<{ id: string; villageId: string; x: number; y: number }>;
+  farmBlocksCached: FarmBlockLayout[];
+  visibleFarmBlocksScratch: FarmBlockLayout[];
   waterRippleAnchorsScratch: WaterRippleAnchor[];
   viewBoundsScratch: { left: number; right: number; top: number; bottom: number };
   livingEntitySnapshot: Map<
@@ -441,6 +448,10 @@ export function createWorldRenderer(): WorldRenderer {
     villageById: new Map(),
     villagePropsCacheSig: '',
     villagePropsCached: [],
+    farmBlocksCacheSource: undefined,
+    farmBlocksCacheSnapshot: [],
+    farmBlocksCached: [],
+    visibleFarmBlocksScratch: [],
     waterRippleAnchorsScratch: [],
     viewBoundsScratch: { left: 0, right: 0, top: 0, bottom: 0 },
     livingEntitySnapshot: new Map(),
@@ -1025,7 +1036,12 @@ export function pickEntityAtWorldPos(
   for (let i = 0; i < world.agents.length; i++) {
     const a = world.agents[i];
     if (!a.alive || a.isInsideHouse || a.activeCamp || a.inDungeonId) continue;
-    if ((a.species === 'goblin' || a.species === 'bandit') && !isVisiblePos(a.x, a.y)) continue;
+    if (
+      (a.species === 'goblin' || a.species === 'bandit' || Boolean(a.captiveInStructureId)) &&
+      !isVisiblePos(a.x, a.y)
+    ) {
+      continue;
+    }
     const hitCenterY = a.species === 'goblin' ? a.y - 14 : a.y - 18;
     const dx = a.x - wx;
     const dy = hitCenterY - wy;
@@ -2143,6 +2159,108 @@ function drawParchmentFog(
   ctx.restore();
 }
 
+/**
+ * Limpa incondicionalmente todos os caches, pools, snapshots de vida e referências
+ * visuais ao trocar de mundo/save (inclusive quando a seed for idêntica ao mundo anterior).
+ */
+export function resetRendererForWorldChange(renderer: WorldRenderer): void {
+  renderer.terrainCache.chunks.forEach((tile) => {
+    tile.canvas.width = 0;
+    tile.canvas.height = 0;
+  });
+  renderer.terrainCache.chunks.clear();
+  renderer.terrainCache.key = '';
+  if (renderer.terrainCache.canvas) {
+    renderer.terrainCache.canvas.width = 0;
+    renderer.terrainCache.canvas.height = 0;
+    renderer.terrainCache.canvas = undefined;
+  }
+  renderer.lastWorldSeed = undefined;
+  renderer.effectParticles.length = 0;
+  renderer.projectiles.length = 0;
+  renderer.floatingCombatTexts.length = 0;
+  renderer.renderList.length = 0;
+  renderer.sleepingByHouse.clear();
+  renderer.clanById.clear();
+  renderer.speechAgents.length = 0;
+  renderer.visibleFarmPlots.length = 0;
+  renderer.activeSpeechIds.clear();
+  renderer.protagonistSet.clear();
+  renderer.decorCacheSource = undefined;
+  renderer.decorCacheMapRef = undefined;
+  renderer.decorCacheSeed = undefined;
+  renderer.decorCacheLength = 0;
+  renderer.decorCacheCols = 0;
+  renderer.decorCacheRows = 0;
+  renderer.decorGroundDecals.length = 0;
+  renderer.decorSortedProps.length = 0;
+  renderer.decorReeds.length = 0;
+  renderer.decorGroundDecalsByChunk.length = 0;
+  renderer.decorSortedPropsByChunk.length = 0;
+  renderer.decorReedsByChunk.length = 0;
+  renderer.visibleReedsScratch.length = 0;
+  renderer.resourcesCacheSource = undefined;
+  renderer.resourcesCacheMapRef = undefined;
+  renderer.resourcesCacheSeed = undefined;
+  renderer.resourcesCacheLength = 0;
+  renderer.resourcesCacheCols = 0;
+  renderer.resourcesCacheRows = 0;
+  renderer.resourcesByChunk.length = 0;
+  renderer.livingEntitySnapshot.clear();
+  renderer.livingEntityNext.clear();
+  renderer.fogExploredKey = '';
+  renderer.fogBytesCacheKey = undefined;
+  renderer.fogBytesCache = undefined;
+  renderer.warmthAnchorsScratch.length = 0;
+  renderer.threatAnchorsScratch.length = 0;
+  renderer.speechCandidatesScratch.length = 0;
+  renderer.renderedCageIds.clear();
+  renderer.captiveByCageId.clear();
+  renderer.villageById.clear();
+  renderer.villagePropsCacheSig = '';
+  renderer.villagePropsCached.length = 0;
+  renderer.farmBlocksCacheSource = undefined;
+  renderer.farmBlocksCacheSnapshot.length = 0;
+  renderer.farmBlocksCached.length = 0;
+  renderer.visibleFarmBlocksScratch.length = 0;
+  renderer.waterRippleAnchorsScratch.length = 0;
+  goldenBurstHistoryByRenderer.delete(renderer);
+  resetSurfaceVfxPool(renderer.surfaceVfxPool);
+  resetFootstepDustPool(renderer.footstepDustPool);
+  resetPaperDollVisualCaches();
+  clearTerritorialBorderCache();
+  clearCorpses();
+  clearTintCache();
+}
+
+function ensureFarmBlocksCache(renderer: WorldRenderer, world: WorldState): FarmBlockLayout[] {
+  const plots = world.farmPlots;
+  const snap = renderer.farmBlocksCacheSnapshot;
+  if (renderer.farmBlocksCacheSource === plots && snap.length === plots.length) {
+    let unchanged = true;
+    for (let i = 0; i < plots.length; i++) {
+      const p = plots[i];
+      const s = snap[i];
+      if (p.id !== s.id || p.villageId !== s.villageId || p.x !== s.x || p.y !== s.y) {
+        unchanged = false;
+        break;
+      }
+    }
+    if (unchanged) {
+      return renderer.farmBlocksCached;
+    }
+  }
+
+  renderer.farmBlocksCacheSource = plots;
+  snap.length = plots.length;
+  for (let i = 0; i < plots.length; i++) {
+    const p = plots[i];
+    snap[i] = { id: p.id, villageId: p.villageId, x: p.x, y: p.y };
+  }
+  renderer.farmBlocksCached = computeFarmBlockLayouts(plots);
+  return renderer.farmBlocksCached;
+}
+
 export function renderWorld(
   ctx: CanvasRenderingContext2D,
   world: WorldState,
@@ -2155,23 +2273,8 @@ export function renderWorld(
 ): void {
   // Reset limpo ao trocar de mundo/save (evita cadáveres fantasmas, sangue, VFX e fog de outro mundo)
   if (renderer.lastWorldSeed !== world.seed) {
+    resetRendererForWorldChange(renderer);
     renderer.lastWorldSeed = world.seed;
-    renderer.effectParticles.length = 0;
-    renderer.projectiles.length = 0;
-    renderer.floatingCombatTexts.length = 0;
-    renderer.livingEntitySnapshot.clear();
-    renderer.livingEntityNext.clear();
-    renderer.fogExploredKey = '';
-    renderer.fogBytesCacheKey = undefined;
-    renderer.fogBytesCache = undefined;
-    renderer.villagePropsCacheSig = '';
-    renderer.villagePropsCached.length = 0;
-    renderer.waterRippleAnchorsScratch.length = 0;
-    goldenBurstHistoryByRenderer.delete(renderer);
-    resetSurfaceVfxPool(renderer.surfaceVfxPool);
-    resetFootstepDustPool(renderer.footstepDustPool);
-    resetPaperDollVisualCaches();
-    clearCorpses();
   }
 
   const dt = Math.min(Math.max(rawDt, 0), 0.05);
@@ -2338,22 +2441,26 @@ export function renderWorld(
     }
   }
 
-  // 1c. Hortas retangulares estilo Stardew Valley (cerca traseira → solo contínuo + plantações; cerca frontal entra no Y-sort)
-  const visiblePlots = renderer.visibleFarmPlots;
-  visiblePlots.length = 0;
-  for (let i = 0; i < world.farmPlots.length; i++) {
-    const plot = world.farmPlots[i];
-    if (plot.x < viewLeft - 90 || plot.x > viewRight + 90 || plot.y < viewTop - 90 || plot.y > viewBottom + 90) {
-      continue;
+  // 1c. Hortas retangulares estilo Stardew Valley (layout estável sobre o conjunto completo; recorte só no desenho)
+  const allFarmBlocks = ensureFarmBlocksCache(renderer, world);
+  const visibleFarmBlocks = renderer.visibleFarmBlocksScratch;
+  visibleFarmBlocks.length = 0;
+  for (let i = 0; i < allFarmBlocks.length; i++) {
+    const block = allFarmBlocks[i];
+    if (!isFarmBlockInView(block, viewBounds, 90)) continue;
+    let hasRevealedPlot = false;
+    for (let j = 0; j < block.plots.length; j++) {
+      if (isPointRevealed(block.plots[j].x, block.plots[j].y)) {
+        hasRevealedPlot = true;
+        break;
+      }
     }
-    if (!isPointRevealed(plot.x, plot.y)) continue;
-    visiblePlots.push(plot);
-  }
-  const farmBlocks = computeFarmBlockLayouts(visiblePlots);
-  for (let i = 0; i < farmBlocks.length; i++) {
-    const block = farmBlocks[i];
+    if (!hasRevealedPlot) continue;
+    visibleFarmBlocks.push(block);
     drawFarmBlockFenceLayer(ctx, block, 'top');
-    drawFarmBlockSoilAndCrops(ctx, block, renderer.animTime, world.time.season);
+    drawFarmBlockSoilAndCrops(ctx, block, renderer.animTime, world.time.season, (plot) =>
+      isPointRevealed(plot.x, plot.y)
+    );
   }
 
   // 1d. Poças de sangue e corpos temporários no chão (15–25s com fade-out nos últimos 3–5s)
@@ -2431,8 +2538,8 @@ export function renderWorld(
     }
   }
 
-  for (let i = 0; i < farmBlocks.length; i++) {
-    const block = farmBlocks[i];
+  for (let i = 0; i < visibleFarmBlocks.length; i++) {
+    const block = visibleFarmBlocks[i];
     list.push({
       sortY: block.bottomY + 8,
       kind: 'farm_fence_front',

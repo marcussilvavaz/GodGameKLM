@@ -12307,7 +12307,7 @@ test('110. v0.26.0: Bandidos — extorsão de pedágio, emboscada na tradeRoad e
   const camp = foundBanditCamp(world, () => 0.3)!;
   assert.ok(camp);
   const bandit = world.agents.find((a) => a.alive && a.species === 'bandit' && a.banditCampId === camp.id)!;
-  const victim = world.agents.find((a) => a.alive && a.species === 'human')!;
+  const victim = world.agents.find((a) => a.alive && a.species === 'human' && a.lifeStage === 'adult')!;
   victim.x = camp.centerX + 40;
   victim.y = camp.centerY;
   victim.coins = 20;
@@ -12355,9 +12355,10 @@ test('110. v0.26.0: Bandidos — extorsão de pedágio, emboscada na tradeRoad e
     travelerMaxHp: 36,
   };
   const ambush = tryTriggerCaravanAmbush(world, () => 0.2, undefined, true);
-  assert.equal(ambush.triggered, true);
-  const extortingBandits = world.agents.filter((a) => a.alive && a.species === 'bandit' && a.banditState === 'extorting');
-  assert.ok(extortingBandits.length >= 1, 'Patrulha real de bandidos deve interceptar a caravana');
+  assert.equal(ambush.triggered, false, 'Caravana sem escolta com moedas conclui pedágio sem escalar combate');
+  assert.equal(world.merchantCaravan.coins, 108, 'Pedágio da estrada (12 moedas) deve ser debitado da caravana');
+  const retreatingBandits = world.agents.filter((a) => a.alive && a.species === 'bandit' && a.banditState === 'retreating');
+  assert.ok(retreatingBandits.length >= 1, 'Patrulha real de bandidos deve recuar após receber o pedágio da caravana');
 
   // Drop de Mapa Rasgado em loot_pouch ao ser derrotado por humano e revelação da névoa
   const fogBefore = world.fogOfWar?.exploredData ?? '';

@@ -380,7 +380,10 @@ test('v0.37.0: save round-trip preserva profanação/feud e descarta transitóri
 
   const loadedA1 = loaded.envelope.world.agents.find((a) => a.id === a1.id)!;
   assert.equal(loadedA1.downedByAgentId, undefined);
-  assert.equal(loadedA1.vendettaMission, undefined);
+  // v0.40.2: vendettaMission com alvo vivo e vila válida persiste após save/load
+  assert.ok(loadedA1.vendettaMission, 'vendettaMission válida deve persistir no round-trip');
+  assert.equal(loadedA1.vendettaMission?.targetAgentId, a2.id);
+  assert.equal(loadedA1.vendettaMission?.targetVillageId, v2Id);
 
   // Migração legada (sem os novos campos) deve ser determinística e sem Math.random
   const legacyObj = JSON.parse(serialized.json);

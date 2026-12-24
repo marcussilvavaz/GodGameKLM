@@ -432,14 +432,16 @@ export function sanitizeWorldForSave(
   compactDeadDiaries = false
 ): WorldState {
   const protagonistSet = new Set(world.protagonistIds ?? []);
+  const validVillageIds = new Set((world.villages ?? []).map((v) => v.id));
+  const aliveHumanIds = new Set(
+    (world.agents ?? []).filter((a) => a.alive && a.species === 'human').map((a) => a.id)
+  );
   const agents = world.agents.map((agent) => {
     const {
       classSkillCooldown: _csc,
       disadvantageTimer: _dt,
       militiaRallyBannerId: _mrb,
       militiaRallyUntilSec: _mru,
-      diplomaticMission: _dm,
-      vendettaMission: _vm,
       downedByAgentId: _dba,
       potionCooldownSec: _pcd,
       pendingReply: _pr,
@@ -465,6 +467,8 @@ export function sanitizeWorldForSave(
         ...cleanAgent,
         ...(compactDead ? { relationships: {} } : {}),
         diary: sanitizeDiaryList(trimmedDiary),
+        diplomaticMission: undefined,
+        vendettaMission: undefined,
         moodMemories: undefined,
         bondMemories: undefined,
         lifeGoal: undefined,
@@ -550,8 +554,35 @@ export function sanitizeWorldForSave(
       typeof cleanAgent.nickname === 'string' && cleanAgent.nickname.trim().length > 0
         ? cleanAgent.nickname.trim().slice(0, 20)
         : undefined;
+    const validDiplomaticMission =
+      cleanAgent.species === 'human' &&
+      !cleanAgent.unconscious &&
+      !cleanAgent.inDungeonId &&
+      !cleanAgent.captiveInStructureId &&
+      cleanAgent.diplomaticMission &&
+      validVillageIds.has(cleanAgent.diplomaticMission.targetVillageId) &&
+      cleanAgent.diplomaticMission.targetVillageId !== cleanAgent.villageId &&
+      Number.isFinite(cleanAgent.diplomaticMission.expiresSec) &&
+      cleanAgent.diplomaticMission.expiresSec > 0
+        ? cleanAgent.diplomaticMission
+        : undefined;
+    const validVendettaMission =
+      cleanAgent.species === 'human' &&
+      !cleanAgent.unconscious &&
+      !cleanAgent.inDungeonId &&
+      !cleanAgent.captiveInStructureId &&
+      cleanAgent.vendettaMission &&
+      validVillageIds.has(cleanAgent.vendettaMission.targetVillageId) &&
+      cleanAgent.vendettaMission.targetAgentId !== cleanAgent.id &&
+      aliveHumanIds.has(cleanAgent.vendettaMission.targetAgentId) &&
+      Number.isFinite(cleanAgent.vendettaMission.expiresSec) &&
+      cleanAgent.vendettaMission.expiresSec > 0
+        ? cleanAgent.vendettaMission
+        : undefined;
     return {
       ...cleanAgent,
+      diplomaticMission: validDiplomaticMission,
+      vendettaMission: validVendettaMission,
       relationships: sanitizeRelationships(
         cleanAgent,
         cleanAgent.relationships,
@@ -1429,13 +1460,77 @@ function normalizeAgent(
     militiaRallyUntilSec: _rawMilitiaUntil,
     relentlessEnduranceUsed: _rawRelentless,
     potionCooldownSec: _rawPotionCd,
-    diplomaticMission: _rawDiplomaticMission,
-    vendettaMission: _rawVendettaMission,
+    diplomaticMission: rawDiplomaticMission,
+    vendettaMission: rawVendettaMission,
     downedByAgentId: _rawDownedByAgentId,
     pendingReply: _rawPendingReply,
     goblinDisorderTimer: _rawGoblinDisorderTimer,
     ...cleanBase
   } = base;
+
+  // v0.40.2: preserva diplomaticMission e vendettaMission válidos (alvos revalidados pós-load sem Math.random)
+  const validLostGodAspects = new Set<string>(LOST_GOD_ASPECTS);
+  let normalizedDiplomaticMission: Agent['diplomaticMission'] | undefined;
+  if (
+    species === 'human' &&
+    base.alive !== false &&
+    isRecord(rawDiplomaticMission) &&
+    (rawDiplomaticMission.kind === 'war_raid' || rawDiplomaticMission.kind === 'ally_reinforce') &&
+    typeof rawDiplomaticMission.targetVillageId === 'string' &&
+    rawDiplomaticMission.targetVillageId.trim().length > 0 &&
+    isFiniteNumber(rawDiplomaticMission.expiresSec) &&
+    Number(rawDiplomaticMission.expiresSec) > 0
+  ) {
+    normalizedDiplomaticMission = {
+      kind: rawDiplomaticMission.kind,
+      targetVillageId: rawDiplomaticMission.targetVillageId.slice(0, 48),
+      expiresSec: Math.min(900, Math.max(1, Number(rawDiplomaticMission.expiresSec))),
+      ...(rawDiplomaticMission.resolved === true ? { resolved: true } : {}),
+      ...(isFiniteNumber(rawDiplomaticMission.initialCount) && Number(rawDiplomaticMission.initialCount) > 0
+        ? { initialCount: Math.max(1, Math.min(32, Math.floor(Number(rawDiplomaticMission.initialCount)))) }
+        : {}),
+      ...(rawDiplomaticMission.arrived === true ? { arrived: true } : {}),
+      ...(typeof rawDiplomaticMission.targetStatueId === 'string' &&
+      rawDiplomaticMission.targetStatueId.trim().length > 0
+        ? { targetStatueId: rawDiplomaticMission.targetStatueId.slice(0, 48) }
+        : {}),
+    };
+  }
+
+  let normalizedVendettaMission: Agent['vendettaMission'] | undefined;
+  if (
+    species === 'human' &&
+    base.alive !== false &&
+    isRecord(rawVendettaMission) &&
+    rawVendettaMission.kind === 'duel_challenge' &&
+    typeof rawVendettaMission.targetAgentId === 'string' &&
+    rawVendettaMission.targetAgentId.trim().length > 0 &&
+    typeof rawVendettaMission.targetVillageId === 'string' &&
+    rawVendettaMission.targetVillageId.trim().length > 0 &&
+    isFiniteNumber(rawVendettaMission.expiresSec) &&
+    Number(rawVendettaMission.expiresSec) > 0
+  ) {
+    normalizedVendettaMission = {
+      kind: 'duel_challenge',
+      targetAgentId: rawVendettaMission.targetAgentId.slice(0, 48),
+      targetVillageId: rawVendettaMission.targetVillageId.slice(0, 48),
+      expiresSec: Math.min(900, Math.max(1, Number(rawVendettaMission.expiresSec))),
+      phase: rawVendettaMission.phase === 'dueling' ? 'dueling' : 'traveling',
+      ...(typeof rawVendettaMission.clanRelationKey === 'string' &&
+      rawVendettaMission.clanRelationKey.trim().length > 0
+        ? { clanRelationKey: rawVendettaMission.clanRelationKey.slice(0, 80) }
+        : {}),
+      ...(typeof rawVendettaMission.blessedByAspect === 'string' &&
+      validLostGodAspects.has(rawVendettaMission.blessedByAspect)
+        ? { blessedByAspect: rawVendettaMission.blessedByAspect as LostGodAspect }
+        : {}),
+      ...(typeof rawVendettaMission.blessedAgentId === 'string' &&
+      rawVendettaMission.blessedAgentId.trim().length > 0
+        ? { blessedAgentId: rawVendettaMission.blessedAgentId.slice(0, 48) }
+        : {}),
+      ...(rawVendettaMission.prophetInterceded === true ? { prophetInterceded: true } : {}),
+    };
+  }
 
   const race: CivilizedRace | undefined =
     species === 'human'
@@ -1455,6 +1550,8 @@ function normalizeAgent(
       ...(banditCampId ? { banditCampId } : {}),
       ...(banditRole ? { banditRole } : {}),
       ...(banditState ? { banditState } : {}),
+      ...(normalizedDiplomaticMission ? { diplomaticMission: normalizedDiplomaticMission } : {}),
+      ...(normalizedVendettaMission ? { vendettaMission: normalizedVendettaMission } : {}),
       gender,
       appearance,
       clanId:
@@ -2897,16 +2994,24 @@ function validateAndMigrateWorld(rawWorld: unknown): {
     'winter_fever_outbreak',
     'blood_moon',
   ]);
+  const rawActiveWorldEventExpiresDay =
+    isRecord(rawWorld.activeWorldEvent) && isFiniteNumber(rawWorld.activeWorldEvent.expiresDay)
+      ? Math.floor(rawWorld.activeWorldEvent.expiresDay)
+      : null;
   const normalizedActiveWorldEvent: ActiveWorldEventState | null =
     isRecord(rawWorld.activeWorldEvent) &&
     typeof rawWorld.activeWorldEvent.kind === 'string' &&
     validPt2Events.has(rawWorld.activeWorldEvent.kind) &&
-    isFiniteNumber(rawWorld.activeWorldEvent.expiresDay)
+    rawActiveWorldEventExpiresDay !== null &&
+    normalizedTotalDays < rawActiveWorldEventExpiresDay
       ? {
           kind: rawWorld.activeWorldEvent.kind as WorldEventPt2Kind,
-          expiresDay: Math.floor(rawWorld.activeWorldEvent.expiresDay),
+          expiresDay: rawActiveWorldEventExpiresDay,
         }
       : null;
+  if (rawWorld.activeWorldEvent && !normalizedActiveWorldEvent) {
+    migrated = true;
+  }
 
   const normalizedCaravanResult = normalizeMerchantCaravan(
     rawWorld.merchantCaravan,
@@ -3074,10 +3179,27 @@ function validateAndMigrateWorld(rawWorld: unknown): {
                 village.council.chiefClanId = null;
               }
             }
+            // v0.40.2: Profeta vivo não pode ocupar cadeira do conselho
+            const prophetIds = new Set(
+              normalizedAgents.filter((a) => isSacredProphet(a)).map((a) => a.id)
+            );
+            if (village.council.chiefAgentId && prophetIds.has(village.council.chiefAgentId)) {
+              village.council.chiefAgentId = null;
+              migrated = true;
+            }
+            if (village.council.marshalAgentId && prophetIds.has(village.council.marshalAgentId)) {
+              village.council.marshalAgentId = null;
+              migrated = true;
+            }
+            if (village.council.treasurerAgentId && prophetIds.has(village.council.treasurerAgentId)) {
+              village.council.treasurerAgentId = null;
+              migrated = true;
+            }
             // Sincroniza agent.councilRole defensivamente com o conselho validado da vila
             for (const ag of normalizedAgents) {
               if (ag.villageId !== village.id) continue;
-              if (!ag.alive || ag.species !== 'human') {
+              if (!ag.alive || ag.species !== 'human' || isSacredProphet(ag)) {
+                if (ag.councilRole) migrated = true;
                 ag.councilRole = null;
                 continue;
               }
@@ -3098,18 +3220,32 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       ? (rawWorld.protagonistAlerts as ProtagonistAlert[])
       : ((migrated = true), []),
     divineWeather,
-    naturalWeather:
-      isRecord(rawWorld.naturalWeather) &&
-      typeof rawWorld.naturalWeather.kind === 'string' &&
-      isFiniteNumber(rawWorld.naturalWeather.remainingSeconds)
-        ? {
-            kind: rawWorld.naturalWeather.kind as NaturalWeatherKind,
-            remainingSeconds: Math.max(0, Number(rawWorld.naturalWeather.remainingSeconds)),
-            durationSeconds: Math.max(1, Number(rawWorld.naturalWeather.durationSeconds || 60)),
-            intensity: Math.max(0.1, Number(rawWorld.naturalWeather.intensity || 1.0)),
-            startedDay: Number(rawWorld.naturalWeather.startedDay || 0),
-          }
-        : null,
+    naturalWeather: (() => {
+      if (!isRecord(rawWorld.naturalWeather)) return null;
+      const validNaturalKinds: ReadonlySet<string> = new Set<NaturalWeatherKind>([
+        'severe_storm',
+        'passing_hurricane',
+        'heatwave_drought',
+      ]);
+      const kind = rawWorld.naturalWeather.kind;
+      const rem = rawWorld.naturalWeather.remainingSeconds;
+      if (
+        typeof kind === 'string' &&
+        validNaturalKinds.has(kind) &&
+        isFiniteNumber(rem) &&
+        Number(rem) > 0
+      ) {
+        return {
+          kind: kind as NaturalWeatherKind,
+          remainingSeconds: Number(rem),
+          durationSeconds: Math.max(1, Number(rawWorld.naturalWeather.durationSeconds || 60)),
+          intensity: Math.max(0.1, Number(rawWorld.naturalWeather.intensity || 1.0)),
+          startedDay: Number(rawWorld.naturalWeather.startedDay || 0),
+        };
+      }
+      migrated = true;
+      return null;
+    })(),
     macroDirector:
       isRecord(rawWorld.macroDirector)
         ? (() => {
@@ -3853,17 +3989,29 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           : hasLegacySacredOverlap(first, second)
             ? currentDay
             : undefined;
-        const pendingSacredCouncilReview = rawRel.pendingSacredCouncilReview === true;
-        const pendingSacredVillageId =
-          pendingSacredCouncilReview &&
+        const rawPendingSacredReview = rawRel.pendingSacredCouncilReview === true;
+        const candidatePendingSacredVillageId =
+          rawPendingSacredReview &&
           typeof rawRel.pendingSacredVillageId === 'string' &&
           (rawRel.pendingSacredVillageId === first || rawRel.pendingSacredVillageId === second)
             ? rawRel.pendingSacredVillageId
             : undefined;
-        const pendingSacredReason =
-          pendingSacredCouncilReview && isHolyWarReason(rawRel.pendingSacredReason)
+        const candidatePendingSacredReason =
+          rawPendingSacredReview && isHolyWarReason(rawRel.pendingSacredReason)
             ? rawRel.pendingSacredReason
             : undefined;
+        const pendingSacredCouncilReview = Boolean(
+          rawPendingSacredReview && candidatePendingSacredVillageId && candidatePendingSacredReason
+        );
+        const pendingSacredVillageId = pendingSacredCouncilReview
+          ? candidatePendingSacredVillageId
+          : undefined;
+        const pendingSacredReason = pendingSacredCouncilReview
+          ? candidatePendingSacredReason
+          : undefined;
+        if (rawPendingSacredReview && !pendingSacredCouncilReview) {
+          migrated = true;
+        }
         res[canonicalKey] = {
           villageAId: first,
           villageBId: second,
@@ -4230,6 +4378,80 @@ function validateAndMigrateWorld(rawWorld: unknown): {
   // Migração defensiva v0.37.2: limpa `partyId` órfãos apontando para `AdventurerParty` inexistente
   if (clearOrphanPartyIds(world) > 0) {
     migrated = true;
+  }
+
+  // v0.40.2: limpeza garantida de councilRole em Profetas vivos e revalidação pós-load (zero-RNG)
+  // de diplomaticMission e vendettaMission (descarta apenas alvos inexistentes/inválidos).
+  {
+    const validVillageIds = new Set(world.villages.map((v) => v.id));
+    const aliveHumanIds = new Set(
+      world.agents.filter((a) => a.alive && a.species === 'human').map((a) => a.id)
+    );
+    const validStatueIds = new Set((world.lostGodStatues ?? []).map((s) => s.id));
+    const prophetIds = new Set(
+      world.agents.filter((a) => isSacredProphet(a)).map((a) => a.id)
+    );
+
+    for (const v of world.villages) {
+      if (!v.council) continue;
+      if (v.council.chiefAgentId && prophetIds.has(v.council.chiefAgentId)) {
+        v.council.chiefAgentId = null;
+        migrated = true;
+      }
+      if (v.council.marshalAgentId && prophetIds.has(v.council.marshalAgentId)) {
+        v.council.marshalAgentId = null;
+        migrated = true;
+      }
+      if (v.council.treasurerAgentId && prophetIds.has(v.council.treasurerAgentId)) {
+        v.council.treasurerAgentId = null;
+        migrated = true;
+      }
+    }
+
+    for (const ag of world.agents) {
+      if (isSacredProphet(ag) && ag.councilRole) {
+        ag.councilRole = null;
+        migrated = true;
+      }
+      if (ag.diplomaticMission) {
+        const dm = ag.diplomaticMission;
+        const invalidAgentState =
+          !ag.alive ||
+          ag.species !== 'human' ||
+          ag.unconscious ||
+          Boolean(ag.inDungeonId) ||
+          Boolean(ag.captiveInStructureId);
+        const invalidTarget =
+          !validVillageIds.has(dm.targetVillageId) || dm.targetVillageId === ag.villageId;
+        if (invalidAgentState || invalidTarget) {
+          delete ag.diplomaticMission;
+          migrated = true;
+        } else if (dm.targetStatueId && !validStatueIds.has(dm.targetStatueId)) {
+          delete dm.targetStatueId;
+          migrated = true;
+        }
+      }
+      if (ag.vendettaMission) {
+        const vm = ag.vendettaMission;
+        const invalidAgentState =
+          !ag.alive ||
+          ag.species !== 'human' ||
+          ag.unconscious ||
+          Boolean(ag.inDungeonId) ||
+          Boolean(ag.captiveInStructureId);
+        const invalidTarget =
+          !validVillageIds.has(vm.targetVillageId) ||
+          vm.targetAgentId === ag.id ||
+          !aliveHumanIds.has(vm.targetAgentId);
+        if (invalidAgentState || invalidTarget) {
+          delete ag.vendettaMission;
+          migrated = true;
+        } else if (vm.blessedAgentId && !aliveHumanIds.has(vm.blessedAgentId)) {
+          delete vm.blessedAgentId;
+          migrated = true;
+        }
+      }
+    }
   }
 
   // v0.36.13: Migração determinística zero-RNG de `highestVisitedFloorByTheme` e `dungeon.deepestReachedFloor`

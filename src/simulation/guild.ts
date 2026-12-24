@@ -454,11 +454,18 @@ export function handleGuildPartyMemberLoss(
         }
       }
       if (!promotedLeader) {
+        const takenIds = new Set<string>();
+        for (const other of parties) {
+          if (other.id === gp.id) continue;
+          takenIds.add(other.leaderId);
+          if (other.viceLeaderId) takenIds.add(other.viceLeaderId);
+        }
         const pool = world.agents
           .filter(
             (a) =>
               isEligibleForGuildCore(a, gp.villageId, world) &&
               a.id !== lostAgentId &&
+              !takenIds.has(a.id) &&
               (gp.contractorIds.includes(a.id) || a.guildMember)
           )
           .sort((a, b) => b.level * 10 + b.xp - (a.level * 10 + a.xp));
@@ -502,7 +509,8 @@ export function handleGuildPartyMemberLoss(
           (a) =>
             isEligibleForGuildCore(a, gp.villageId, world) &&
             a.id !== gp.leaderId &&
-            (gp.contractorIds.includes(a.id) || (a.guildMember && !takenIds.has(a.id)))
+            !takenIds.has(a.id) &&
+            (gp.contractorIds.includes(a.id) || a.guildMember)
         )
         .sort(
           (a, b) =>
@@ -531,6 +539,7 @@ export function syncGuildParties(
 
   for (let i = parties.length - 1; i >= 0; i--) {
     const gp = parties[i];
+    if (!gp) continue;
     const leader = world.agents.find((a) => a.id === gp.leaderId);
     if (!isEligibleForGuildCore(leader, gp.villageId, world)) {
       handleGuildPartyMemberLoss(world, gp.leaderId, 'baixa ou afastamento', emitEvent);
@@ -538,9 +547,87 @@ export function syncGuildParties(
     }
     if (gp.viceLeaderId) {
       const vice = world.agents.find((a) => a.id === gp.viceLeaderId);
-      if (!isEligibleForGuildCore(vice, gp.villageId, world)) {
+      if (gp.viceLeaderId === gp.leaderId || !isEligibleForGuildCore(vice, gp.villageId, world)) {
         handleGuildPartyMemberLoss(world, gp.viceLeaderId, 'baixa ou afastamento', emitEvent);
       }
+    }
+  }
+
+  // Deduplica líderes/vices que eventualmente tenham acabado registrados em mais de uma equipe persistente
+  const seenCoreIds = new Set<string>();
+  for (let i = 0; i < parties.length; i++) {
+    const gp = parties[i];
+    if (!gp) continue;
+    if (seenCoreIds.has(gp.leaderId)) {
+      const takenIds = new Set<string>(seenCoreIds);
+      for (const other of parties) {
+        if (other.id === gp.id) continue;
+        takenIds.add(other.leaderId);
+        if (other.viceLeaderId) takenIds.add(other.viceLeaderId);
+      }
+      let replacement: Agent | undefined;
+      if (gp.viceLeaderId && !takenIds.has(gp.viceLeaderId)) {
+        const vice = world.agents.find((a) => a.id === gp.viceLeaderId);
+        if (isEligibleForGuildCore(vice, gp.villageId, world)) {
+          replacement = vice;
+        }
+      }
+      if (!replacement) {
+        replacement = world.agents
+          .filter(
+            (a) =>
+              isEligibleForGuildCore(a, gp.villageId, world) &&
+              !takenIds.has(a.id) &&
+              (gp.contractorIds.includes(a.id) || a.guildMember)
+          )
+          .sort((a, b) => b.level * 10 + b.xp - (a.level * 10 + a.xp))[0];
+      }
+      if (!replacement) {
+        parties.splice(i, 1);
+        i--;
+        continue;
+      }
+      gp.leaderId = replacement.id;
+      gp.contractorIds = gp.contractorIds.filter((id) => id !== replacement!.id);
+      if (gp.viceLeaderId === replacement.id) gp.viceLeaderId = null;
+      replacement.guildMember = true;
+    }
+    seenCoreIds.add(gp.leaderId);
+
+    if (gp.viceLeaderId && (gp.viceLeaderId === gp.leaderId || seenCoreIds.has(gp.viceLeaderId))) {
+      gp.viceLeaderId = null;
+    }
+    if (!gp.viceLeaderId) {
+      const takenIds = new Set<string>(seenCoreIds);
+      for (const other of parties) {
+        takenIds.add(other.leaderId);
+        if (other.viceLeaderId) takenIds.add(other.viceLeaderId);
+      }
+      const nextVice = world.agents
+        .filter(
+          (a) =>
+            isEligibleForGuildCore(a, gp.villageId, world) &&
+            a.id !== gp.leaderId &&
+            !takenIds.has(a.id) &&
+            (gp.contractorIds.includes(a.id) || a.guildMember)
+        )
+        .sort(
+          (a, b) =>
+            (gp.contractorIds.includes(b.id) ? 20 : 0) +
+            b.level * 10 +
+            (b.guildQuestsCompleted ?? 0) * 5 -
+            ((gp.contractorIds.includes(a.id) ? 20 : 0) +
+              a.level * 10 +
+              (a.guildQuestsCompleted ?? 0) * 5)
+        )[0];
+      if (nextVice) {
+        gp.viceLeaderId = nextVice.id;
+        gp.contractorIds = gp.contractorIds.filter((id) => id !== nextVice.id);
+        nextVice.guildMember = true;
+      }
+    }
+    if (gp.viceLeaderId) {
+      seenCoreIds.add(gp.viceLeaderId);
     }
   }
 }
@@ -1699,8 +1786,10 @@ export function stepAdventurerParties(
           // Cancela saída sem penalizar defeatMarks nem questsFailed
           for (const m of members) {
             m.partyId = null;
-            m.action = 'wandering';
-            m.actionLabel = 'Reunião cancelada';
+            if (m.alive && !m.unconscious && !m.captiveInStructureId) {
+              m.action = 'wandering';
+              m.actionLabel = 'Reunião cancelada';
+            }
             m.targetPos = null;
             m.targetId = null;
           }
@@ -1720,7 +1809,9 @@ export function stepAdventurerParties(
 
         for (const dm of droppedMembers) {
           dm.partyId = null;
-          dm.action = 'wandering';
+          if (dm.alive && !dm.unconscious && !dm.captiveInStructureId) {
+            dm.action = 'wandering';
+          }
           dm.targetPos = null;
           dm.targetId = null;
         }
@@ -1757,7 +1848,12 @@ export function stepAdventurerParties(
     }
 
     // Socorro imediato em campo: Clérigo/companheiro consciente socorre membro inconsciente próximo
-    const downedMember = members.find((m) => m.unconscious);
+    // Mantém precedência única de movimento ao carregador até alcançar o aliado caído.
+    let carrierFetchingDownedId: string | null = null;
+    const downedMember =
+      (party.carryingUnconsciousId
+        ? members.find((m) => m.id === party.carryingUnconsciousId && m.unconscious)
+        : undefined) ?? members.find((m) => m.unconscious);
     if (downedMember && consciousMembers.length > 0) {
       party.carryingUnconsciousId = downedMember.id;
       const carrier =
@@ -1773,8 +1869,13 @@ export function stepAdventurerParties(
         downedMember.x = carrier.x - carrier.facing * 14;
         downedMember.y = carrier.y + 4;
       } else {
+        carrierFetchingDownedId = carrier.id;
+        carrier.action = 'rescuing';
+        carrier.actionLabel = `Socorrendo ${downedMember.name}`;
         moveEntityTowardWithBridge(carrier, downedMember.x, downedMember.y, 62, simDt, world);
       }
+    } else {
+      party.carryingUnconsciousId = null;
     }
 
     // Verifica condição de Recuo Coletivo
@@ -2039,31 +2140,56 @@ export function stepAdventurerParties(
           ? world.agents.find((a) => a.id === cage.captiveAgentId)
           : undefined;
         if (!cage || !cage.captiveAgentId || !captive || !captive.alive) {
-          // Prisioneiro já foi perdido/devorado — encerra honestamente sem recompensa nem Fama
-          if (cage && cage.captiveAgentId && (!captive || !captive.alive)) {
-            cage.captiveAgentId = null;
-            cage.captiveSinceDay = null;
-          }
-          quest.status = 'expired';
-          quest.assignedPartyId = null;
-          party.state = 'retreating';
-          party.retreatReason = 'jaula vazia — prisioneiro perdido antes do resgate';
-          if (guildParty) {
-            guildParty.status = 'retreating';
-            guildParty.questsFailed = (guildParty.questsFailed ?? 0) + 1;
-            appendGuildPartyHistory(
-              guildParty,
-              `Dia ${world.time.totalDays}: Chegou tarde demais para "${quest.title}".`
+          const campForCage = cage?.villageId
+            ? (world.goblinCamps ?? []).find((c) => c.id === cage.villageId)
+            : undefined;
+          const campAlreadyDestroyed = Boolean(
+            cage && (!cage.captiveAgentId) && campForCage && campForCage.state !== 'active'
+          );
+          if (campAlreadyDestroyed) {
+            // Acampamento goblin foi extinto e libertou o prisioneiro — encerra sem fracasso
+            quest.status = 'completed';
+            quest.assignedPartyId = null;
+            party.state = 'returning';
+            if (guildParty) {
+              guildParty.status = 'retreating';
+              appendGuildPartyHistory(
+                guildParty,
+                `Dia ${world.time.totalDays}: Prisioneiro libertado com a queda do acampamento em "${quest.title}".`
+              );
+            }
+            emitEvent?.(
+              'guild',
+              `${guildParty ? guildParty.name : 'Grupo da Guilda'} encerrou "${quest.title}" após a queda do acampamento goblin libertar o prisioneiro.`,
+              { agentId: consciousMembers[0]?.id, structureId: cage?.id, x: cage?.x ?? homeX, y: cage?.y ?? homeY }
+            );
+          } else {
+            // Prisioneiro já foi perdido/devorado — encerra honestamente sem recompensa nem Fama
+            if (cage && cage.captiveAgentId && (!captive || !captive.alive)) {
+              cage.captiveAgentId = null;
+              cage.captiveSinceDay = null;
+            }
+            quest.status = 'expired';
+            quest.assignedPartyId = null;
+            party.state = 'retreating';
+            party.retreatReason = 'jaula vazia — prisioneiro perdido antes do resgate';
+            if (guildParty) {
+              guildParty.status = 'retreating';
+              guildParty.questsFailed = (guildParty.questsFailed ?? 0) + 1;
+              appendGuildPartyHistory(
+                guildParty,
+                `Dia ${world.time.totalDays}: Chegou tarde demais para "${quest.title}".`
+              );
+            }
+            for (const m of members) {
+              m.guildQuestsFailed = (m.guildQuestsFailed ?? 0) + 1;
+            }
+            emitEvent?.(
+              'guild',
+              `${guildParty ? guildParty.name : 'Grupo da Guilda'} encontrou a jaula vazia em "${quest.title}" e retornou sem sucesso.`,
+              { agentId: consciousMembers[0]?.id, structureId: cage?.id, x: cage?.x ?? homeX, y: cage?.y ?? homeY }
             );
           }
-          for (const m of members) {
-            m.guildQuestsFailed = (m.guildQuestsFailed ?? 0) + 1;
-          }
-          emitEvent?.(
-            'guild',
-            `${guildParty ? guildParty.name : 'Grupo da Guilda'} encontrou a jaula vazia em "${quest.title}" e retornou sem sucesso.`,
-            { agentId: consciousMembers[0]?.id, structureId: cage?.id, x: cage?.x ?? homeX, y: cage?.y ?? homeY }
-          );
         } else {
           // Qualquer membro consciente a <= 78px da jaula pode libertar o prisioneiro
           const rescuer = consciousMembers.find(
@@ -2214,8 +2340,14 @@ export function stepAdventurerParties(
     // Movimento de retorno / recuo
     if (party.state === 'retreating' || party.state === 'returning') {
       if (guildParty) guildParty.status = 'retreating';
-      let allNearHome = true;
+      // TPK real: se todos estiverem inconscientes (consciousMembers === 0), nunca concluir retorno por vacuidade
+      let allNearHome = consciousMembers.length > 0;
       for (const m of consciousMembers) {
+        if (m.id === carrierFetchingDownedId) {
+          // Precedência única ao carregador até alcançar o aliado caído
+          allNearHome = false;
+          continue;
+        }
         m.action = 'retreating';
         m.actionLabel = party.state === 'retreating' ? 'Recuo da Guilda' : 'Voltando à Guilda';
         const dist = moveEntityTowardWithBridge(m, homeX, homeY, 64, simDt, world);
@@ -2236,16 +2368,29 @@ export function stepAdventurerParties(
           returnOutcome
         );
         for (const m of members) {
+          const nearGuild = Math.hypot(m.x - homeX, m.y - homeY) <= 145;
           if (m.unconscious) {
-            recoverFromUnconscious(m, world, rng, consciousMembers[0]?.name);
+            if (nearGuild) {
+              recoverFromUnconscious(m, world, rng, consciousMembers[0]?.name);
+              m.partyId = null;
+              m.action = 'wandering';
+              m.actionLabel = 'De volta à Guilda';
+              m.targetPos = null;
+              m.targetId = null;
+            } else {
+              // 2º+ inconsciente deixado em campo permanece sob Death Saves reais até novo resgate
+              m.partyId = null;
+              m.targetPos = null;
+              m.targetId = null;
+            }
           } else {
             applyAgentHpDelta(m, 4);
+            m.partyId = null;
+            m.action = 'wandering';
+            m.actionLabel = 'De volta à Guilda';
+            m.targetPos = null;
+            m.targetId = null;
           }
-          m.partyId = null;
-          m.action = 'wandering';
-          m.actionLabel = 'De volta à Guilda';
-          m.targetPos = null;
-          m.targetId = null;
         }
         if (guildParty) {
           guildParty.contractorIds = [];
@@ -2260,6 +2405,7 @@ export function stepAdventurerParties(
       // Avanço e engajamento coordenado em campo (blindado pelo partyId guard de engine.ts)
       let engagedInCombat = false;
       for (const m of consciousMembers) {
+        if (m.id === carrierFetchingDownedId) continue;
         const nearbyMonster = (world.monsters ?? [])
           .filter(
             (mon) =>

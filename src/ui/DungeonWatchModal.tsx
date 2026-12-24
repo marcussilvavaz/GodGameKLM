@@ -477,6 +477,9 @@ export function DungeonWatchModal({
 
   // Medição real do canvas via ResizeObserver (fora do rAF) para nitidez hi-DPI
   const hasLiveRun = Boolean(run);
+  const worldSpeedRef = useRef(world?.speed ?? 0);
+  worldSpeedRef.current = world?.speed ?? 0;
+
   useEffect(() => {
     if (!isOpen || !hasLiveRun) return;
     const canvas = canvasRef.current;
@@ -486,7 +489,7 @@ export function DungeonWatchModal({
       const prev = displaySizeRef.current;
       if (Math.abs(prev.width - w) < 0.5 && Math.abs(prev.height - h) < 0.5) return;
       displaySizeRef.current = { width: w, height: h };
-      if ((world?.speed ?? 0) === 0) {
+      if (worldSpeedRef.current === 0) {
         renderOnceRef.current?.();
       }
     };
@@ -500,7 +503,7 @@ export function DungeonWatchModal({
     });
     ro.observe(canvas);
     return () => ro.disconnect();
-  }, [isOpen, hasLiveRun, runId, world?.speed]);
+  }, [isOpen, hasLiveRun, runId]);
 
   // Loop de renderização 2.5D do mini-canvas (pausa automaticamente quando fechado, encerrado, oculto ou mundo pausado)
   const worldSpeed = world?.speed ?? 0;

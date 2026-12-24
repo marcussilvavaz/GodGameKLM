@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Maximize2, Minus, Plus } from 'lucide-react';
 import type {
   Agent,
@@ -66,11 +66,11 @@ import {
   MIN_ZOOM,
   pickEntityAtWorldPos,
   renderWorld,
+  resetRendererForWorldChange,
   screenToWorld,
   updateCameraSmoothing,
 } from './render/canvasRenderer';
 import { preloadOptionalSprites } from './render/spriteAssets';
-import { clearCorpses } from './render/corpseManager';
 import { SoundEngine, type AudioWeatherKind } from './audio/soundEngine';
 import {
   AUTOSAVE_INTERVAL_MS,
@@ -569,6 +569,7 @@ function buildHudSnapshot(
       name: p.name,
       alive: p.alive,
       isInsideHouse: p.isInsideHouse,
+      isResting: p.action === 'resting',
       health: p.needs.health,
       inDanger: isAgentInDanger(p),
       tunicColor: p.appearance.tunicColor,
@@ -816,6 +817,15 @@ export default function App() {
   const [wordOfGodSource, setWordOfGodSource] = useState<'ai' | 'offline' | null>(null);
   const wordOfGodInFlightRef = useRef(false);
   const wordOfGodActiveRequestIdRef = useRef<string | null>(null);
+  const wordOfGodAbortControllerRef = useRef<AbortController | null>(null);
+  const worldEpochRef = useRef(0);
+  const [worldEpoch, setWorldEpoch] = useState(0);
+  const worldAbortControllerRef = useRef<AbortController>(new AbortController());
+  const campfireCacheRef = useRef<{
+    structuresRef: Structure[] | null;
+    structuresLen: number;
+    campfires: Array<{ x: number; y: number }>;
+  }>({ structuresRef: null, structuresLen: -1, campfires: [] });
   const [geopoliticsOpen, setGeopoliticsOpen] = useState(false);
   const [geoClanSheet, setGeoClanSheet] = useState<Clan | null>(null);
   const macroInFlightRef = useRef(false);
@@ -832,6 +842,13 @@ export default function App() {
   );
   const [hud, setHud] = useState<HudSnapshot>(() =>
     buildHudSnapshot(worldRef.current!, null, worldRef.current?.villages[0]?.id ?? null)
+  );
+  const activeDungeonIds = useMemo(
+    () =>
+      hud.activeDungeonRuns.length > 0
+        ? new Set(hud.activeDungeonRuns.map((r) => r.dungeonId))
+        : undefined,
+    [hud.activeDungeonRuns]
   );
 
   useEffect(() => {
@@ -949,11 +966,23 @@ export default function App() {
     (nextWorld: WorldState, savedCamera?: SavedCameraSnapshot) => {
       bootIdbCanceledRef.current = true;
       idbSaveEpochRef.current.invalidate();
+
+      // Incrementa identidade de sessão de mundo e aborta todas as requisições IA em voo
+      worldEpochRef.current += 1;
+      setWorldEpoch(worldEpochRef.current);
+      worldAbortControllerRef.current.abort();
+      worldAbortControllerRef.current = new AbortController();
+      if (wordOfGodAbortControllerRef.current) {
+        wordOfGodAbortControllerRef.current.abort();
+        wordOfGodAbortControllerRef.current = null;
+      }
+
       nextWorld.pendingSounds.length = 0;
       nextWorld.pendingVoices.length = 0;
       nextWorld.pendingEffects.length = 0;
       nextWorld.pendingCombatTexts.length = 0;
       worldRef.current = nextWorld;
+      campfireCacheRef.current = { structuresRef: null, structuresLen: -1, campfires: [] };
       macroBootReadyAtRef.current = Date.now() + 2_500;
       macroInFlightRef.current = false;
       chatterInFlightRef.current = false;
@@ -994,24 +1023,20 @@ export default function App() {
       prayerSubmittingRef.current = false;
       setPrayerSubmitting(false);
 
-      rendererRef.current.terrainCache.chunks.forEach((tile) => {
-        tile.canvas.width = 0;
-        tile.canvas.height = 0;
-      });
-      rendererRef.current.terrainCache.chunks.clear();
-      rendererRef.current.terrainCache.key = '';
-      rendererRef.current.fogExploredKey = '';
-      rendererRef.current.effectParticles.length = 0;
-      rendererRef.current.projectiles.length = 0;
-      rendererRef.current.floatingCombatTexts.length = 0;
-      rendererRef.current.sleepingByHouse.clear();
-      rendererRef.current.decorCacheSource = undefined;
-      rendererRef.current.decorCacheSeed = undefined;
-      rendererRef.current.decorCacheLength = 0;
-      rendererRef.current.decorGroundDecals.length = 0;
-      rendererRef.current.decorSortedProps.length = 0;
-      rendererRef.current.decorReeds.length = 0;
-      clearCorpses();
+      // Fecha e limpa todos os modais/estados residuais do mundo anterior
+      setWordOfGodOpen(false);
+      setWordOfGodSubmitting(false);
+      setWordOfGodResult(null);
+      setWordOfGodSource(null);
+      wordOfGodInFlightRef.current = false;
+      wordOfGodActiveRequestIdRef.current = null;
+      setGeopoliticsOpen(false);
+      setGeoClanSheet(null);
+      setWorldMenuOpen(false);
+      setChronicleBookOpen(false);
+
+      // Reset unificado do renderer (inclusive quando o save recarregado possui a mesma seed)
+      resetRendererForWorldChange(rendererRef.current);
 
       if (savedCamera) {
         const cam: CameraState = {
@@ -1234,14 +1259,16 @@ export default function App() {
       }
       macroInFlightRef.current = true;
       setIsMacroReevaluating(true);
-      const targetSeed = world.seed;
+      const reqEpoch = worldEpochRef.current;
+      const targetWorld = world;
+      const signal = worldAbortControllerRef.current.signal;
       if (world.macroDirector) {
         world.macroDirector.lastEvaluatedDay = world.time.totalDays;
       }
-      void requestMacroDirectiveAsync(world)
+      void requestMacroDirectiveAsync(world, { signal })
         .then(({ directive, provider, model, status, reason, cooldownUntilMs }) => {
-          if (worldRef.current && worldRef.current.seed === targetSeed) {
-            applyMacroDirective(worldRef.current, directive, {
+          if (worldEpochRef.current === reqEpoch && worldRef.current === targetWorld) {
+            applyMacroDirective(targetWorld, directive, {
               provider,
               model,
               status,
@@ -1252,8 +1279,10 @@ export default function App() {
           }
         })
         .finally(() => {
-          macroInFlightRef.current = false;
-          setIsMacroReevaluating(false);
+          if (worldEpochRef.current === reqEpoch) {
+            macroInFlightRef.current = false;
+            setIsMacroReevaluating(false);
+          }
         });
     },
     [syncHudNow]
@@ -1761,9 +1790,12 @@ export default function App() {
         }
       }
 
+      // Alvo original não existe mais: move a câmera para a coordenada e fecha qualquer inspetor antigo
+      selectionRef.current = null;
       cam.targetX = target.x;
       cam.targetY = target.y;
       cam.targetZoom = Math.max(cam.targetZoom, isMobile ? 1.65 : 1.9);
+      syncHudNow();
     },
     [clearTargetingState, handleWatchDungeonRun, syncHudNow, unlockAudio]
   );
@@ -2172,8 +2204,12 @@ export default function App() {
           const chatterCheck = shouldRequestAiChatter(world);
           if (chatterCheck.request) {
             chatterInFlightRef.current = true;
-            void requestAiChatterBatchAsync(world).finally(() => {
-              chatterInFlightRef.current = false;
+            const reqEpoch = worldEpochRef.current;
+            const signal = worldAbortControllerRef.current.signal;
+            void requestAiChatterBatchAsync(world, { signal }).finally(() => {
+              if (worldEpochRef.current === reqEpoch) {
+                chatterInFlightRef.current = false;
+              }
             });
           }
         }
@@ -2190,25 +2226,25 @@ export default function App() {
             if (chronicleAttemptedRef.current.has(attemptKey)) continue;
             chronicleAttemptedRef.current.add(attemptKey);
             chronicleInFlightRef.current = true;
-            const targetSeed = world.seed;
+            const reqEpoch = worldEpochRef.current;
+            const targetWorld = world;
             const targetChapterId = ch.id;
-            void requestChronicleRefinementAsync(world, ch)
+            const signal = worldAbortControllerRef.current.signal;
+            void requestChronicleRefinementAsync(world, ch, { signal })
               .then((refined) => {
+                if (worldEpochRef.current !== reqEpoch || worldRef.current !== targetWorld) {
+                  return;
+                }
                 if (!refined) {
                   if (wasLastChronicleFailureTransient()) {
                     chronicleAttemptedRef.current.delete(attemptKey);
                   }
                   return;
                 }
-                const liveWorld = worldRef.current;
-                if (
-                  !liveWorld ||
-                  liveWorld.seed !== targetSeed ||
-                  !liveWorld.macroDirector?.aiChronicleEnabled
-                ) {
+                if (!targetWorld.macroDirector?.aiChronicleEnabled) {
                   return;
                 }
-                const list = liveWorld.chronicles;
+                const list = targetWorld.chronicles;
                 if (!list) return;
                 const idx = list.findIndex((item) => item.id === targetChapterId);
                 if (idx >= 0) {
@@ -2217,7 +2253,9 @@ export default function App() {
                 }
               })
               .finally(() => {
-                chronicleInFlightRef.current = false;
+                if (worldEpochRef.current === reqEpoch) {
+                  chronicleInFlightRef.current = false;
+                }
               });
             break;
           }
@@ -2232,30 +2270,31 @@ export default function App() {
             const attemptKey = candidate.attemptKey;
             protagonistDiaryAttemptedRef.current.add(attemptKey);
             protagonistDiaryInFlightRef.current = true;
-            const targetSeed = world.seed;
+            const reqEpoch = worldEpochRef.current;
+            const targetWorld = world;
             const targetAgentId = candidate.agent.id;
             const targetEntryId = candidate.entry.id;
+            const signal = worldAbortControllerRef.current.signal;
             void requestProtagonistDiaryRefinementAsync(
               world,
               candidate.agent,
               candidate.entry,
+              { signal },
             )
               .then((res) => {
+                if (worldEpochRef.current !== reqEpoch || worldRef.current !== targetWorld) {
+                  return;
+                }
                 if (!res.refined || !res.text) {
                   if (res.transientFailure) {
                     protagonistDiaryAttemptedRef.current.delete(attemptKey);
                   }
                   return;
                 }
-                const liveWorld = worldRef.current;
-                if (
-                  !liveWorld ||
-                  liveWorld.seed !== targetSeed ||
-                  getWorldRules(liveWorld).aiChatterEnabled === false
-                ) {
+                if (getWorldRules(targetWorld).aiChatterEnabled === false) {
                   return;
                 }
-                const liveAgent = liveWorld.agents.find((a) => a.id === targetAgentId);
+                const liveAgent = targetWorld.agents.find((a) => a.id === targetAgentId);
                 if (!liveAgent) return;
                 const applied = applyProtagonistDiaryRefinement(
                   liveAgent,
@@ -2267,7 +2306,9 @@ export default function App() {
                 }
               })
               .finally(() => {
-                protagonistDiaryInFlightRef.current = false;
+                if (worldEpochRef.current === reqEpoch) {
+                  protagonistDiaryInFlightRef.current = false;
+                }
               });
           }
         }
@@ -2298,15 +2339,29 @@ export default function App() {
           }
           world.pendingVoices.length = 0;
         }
-        // Fogueira mais próxima da câmera considerando todas as vilas
-        let hasCampfire = false;
+        // Fogueira mais próxima da câmera (cache atualizado só quando world.structures muda de ref/tamanho)
+        const cfCache = campfireCacheRef.current;
+        if (
+          cfCache.structuresRef !== world.structures ||
+          cfCache.structuresLen !== world.structures.length
+        ) {
+          cfCache.structuresRef = world.structures;
+          cfCache.structuresLen = world.structures.length;
+          cfCache.campfires.length = 0;
+          for (let i = 0; i < world.structures.length; i++) {
+            const s = world.structures[i];
+            if (s.kind === 'campfire') {
+              cfCache.campfires.push({ x: s.x, y: s.y });
+            }
+          }
+        }
+        const campfires = cfCache.campfires;
+        const hasCampfire = campfires.length > 0;
         let nearestCampfireDistSq = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < world.structures.length; i++) {
-          const s = world.structures[i];
-          if (s.kind !== 'campfire') continue;
-          hasCampfire = true;
-          const dx = cam.x - s.x;
-          const dy = cam.y - s.y;
+        for (let i = 0; i < campfires.length; i++) {
+          const cf = campfires[i];
+          const dx = cam.x - cf.x;
+          const dy = cam.y - cf.y;
           const dSq = dx * dx + dy * dy;
           if (dSq < nearestCampfireDistSq) nearestCampfireDistSq = dSq;
         }
@@ -2812,18 +2867,21 @@ export default function App() {
       const prayer = (world.pendingPrayers ?? []).find((p) => p.id === prayerId);
       if (!prayer) return;
 
-      const targetSeed = world.seed;
+      const reqEpoch = worldEpochRef.current;
+      const targetWorld = world;
+      const signal = worldAbortControllerRef.current.signal;
       prayerSubmittingRef.current = true;
       setPrayerSubmitting(true);
 
       try {
-        const result = await requestPrayerReplyAsync(world, prayer, playerMessage, shortcutId);
-        const liveWorld = worldRef.current;
-        if (!liveWorld || liveWorld.seed !== targetSeed) return;
+        const result = await requestPrayerReplyAsync(world, prayer, playerMessage, shortcutId, {
+          signal,
+        });
+        if (worldEpochRef.current !== reqEpoch || worldRef.current !== targetWorld) return;
 
-        const applied = applyPrayerReply(liveWorld, prayerId, result.reply);
+        const applied = applyPrayerReply(targetWorld, prayerId, result.reply);
         if (applied?.applied) {
-          const ag = liveWorld.agents.find((a) => a.id === applied.agentId && a.alive);
+          const ag = targetWorld.agents.find((a) => a.id === applied.agentId && a.alive);
           if (ag && cameraRef.current) {
             cameraRef.current.targetX = ag.x;
             cameraRef.current.targetY = ag.y - 12;
@@ -2832,12 +2890,14 @@ export default function App() {
         }
         performAutoSave(true);
         syncHudNow();
-        if ((liveWorld.pendingPrayers ?? []).length === 0) {
+        if ((targetWorld.pendingPrayers ?? []).length === 0) {
           setPrayerModalOpen(false);
         }
       } finally {
-        prayerSubmittingRef.current = false;
-        setPrayerSubmitting(false);
+        if (worldEpochRef.current === reqEpoch) {
+          prayerSubmittingRef.current = false;
+          setPrayerSubmitting(false);
+        }
       }
     },
     [performAutoSave, showTransientDivineNotice, syncHudNow, unlockAudio]
@@ -2849,7 +2909,11 @@ export default function App() {
   }, [unlockAudio]);
 
   const handleCloseWordOfGod = useCallback(() => {
-    // Invalida qualquer resposta em voo para evitar mutação tardia com o modal fechado
+    // Invalida e aborta qualquer resposta em voo para evitar mutação tardia com o modal fechado
+    if (wordOfGodAbortControllerRef.current) {
+      wordOfGodAbortControllerRef.current.abort();
+      wordOfGodAbortControllerRef.current = null;
+    }
     wordOfGodActiveRequestIdRef.current = null;
     wordOfGodInFlightRef.current = false;
     setWordOfGodSubmitting(false);
@@ -2865,28 +2929,36 @@ export default function App() {
       const trimmed = text.trim();
       if (!trimmed) return;
 
-      const targetSeed = world.seed;
+      const reqEpoch = worldEpochRef.current;
+      const targetWorld = world;
       const requestId = createWordOfGodRequestId();
+      if (wordOfGodAbortControllerRef.current) {
+        wordOfGodAbortControllerRef.current.abort();
+      }
+      const wogController = new AbortController();
+      wordOfGodAbortControllerRef.current = wogController;
       wordOfGodInFlightRef.current = true;
       wordOfGodActiveRequestIdRef.current = requestId;
       setWordOfGodSubmitting(true);
 
       try {
-        const translation = await translateWordOfGodAsync(world, trimmed, { requestId });
-        const liveWorld = worldRef.current;
+        const translation = await translateWordOfGodAsync(world, trimmed, {
+          requestId,
+          signal: wogController.signal,
+        });
         if (
-          !liveWorld ||
-          liveWorld.seed !== targetSeed ||
+          worldEpochRef.current !== reqEpoch ||
+          worldRef.current !== targetWorld ||
           wordOfGodActiveRequestIdRef.current !== requestId
         ) {
           return;
         }
 
-        const execution = executeWordOfGodPlan(liveWorld, translation.plan, {
+        const execution = executeWordOfGodPlan(targetWorld, translation.plan, {
           requestId,
-          freeFaithMode: Boolean(liveWorld.freeFaithMode),
+          freeFaithMode: Boolean(targetWorld.freeFaithMode),
           emitEvent: (type, msg, target, opts) =>
-            pushWorldEvent(liveWorld, type, msg, target, undefined, opts),
+            pushWorldEvent(targetWorld, type, msg, target, undefined, opts),
         });
 
         setWordOfGodSource(translation.source);
@@ -2903,7 +2975,10 @@ export default function App() {
 
         syncHudNow();
       } finally {
-        if (wordOfGodActiveRequestIdRef.current === requestId) {
+        if (
+          worldEpochRef.current === reqEpoch &&
+          wordOfGodActiveRequestIdRef.current === requestId
+        ) {
           wordOfGodInFlightRef.current = false;
           setWordOfGodSubmitting(false);
         }
@@ -3121,11 +3196,7 @@ export default function App() {
               <WorldLog
                 events={hud.events}
                 chroniclesCount={hud.chronicles.length}
-                activeDungeonIds={
-                  hud.activeDungeonRuns.length > 0
-                    ? new Set(hud.activeDungeonRuns.map((r) => r.dungeonId))
-                    : undefined
-                }
+                activeDungeonIds={activeDungeonIds}
                 onOpenChronicleBook={handleOpenChronicleBook}
                 onSelectEvent={handleSelectWorldEvent}
                 onInteract={clearTargetingState}
@@ -3197,7 +3268,16 @@ export default function App() {
         <div
           role="status"
           data-testid="follow-life-notice"
-          className="pointer-events-auto fixed bottom-4 left-1/2 z-40 flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-xl border border-[#C9B390] bg-[#FAF5E8]/95 px-3.5 py-2 text-xs font-medium text-[#2D241E] shadow-[0_8px_24px_rgba(32,24,18,0.24)]"
+          className={`pointer-events-auto fixed left-1/2 z-40 flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-xl border border-[#C9B390] bg-[#FAF5E8]/95 px-3.5 py-2 text-xs font-medium text-[#2D241E] shadow-[0_8px_24px_rgba(32,24,18,0.24)] ${
+            hud.selectedAgent ||
+            hud.selectedStructure ||
+            hud.selectedMonster ||
+            hud.selectedDungeon ||
+            hud.selectedCaravan ||
+            hud.selectedLostGodStatue
+              ? 'bottom-[calc(env(safe-area-inset-bottom,0px)+1rem)] sm:bottom-5'
+              : 'bottom-[calc(env(safe-area-inset-bottom,0px)+4.75rem)] sm:bottom-5'
+          }`}
         >
           <span>{followLifeNotice.message}</span>
           {followLifeNotice.dungeonRunId && (
@@ -3209,7 +3289,7 @@ export default function App() {
                 if (runId) handleWatchDungeonRun(runId);
               }}
               data-testid="follow-life-watch-dungeon-btn"
-              className="shrink-0 rounded-md bg-[#C25934] px-2.5 py-1 text-[11px] font-semibold text-[#FFFDF8] transition-colors hover:bg-[#AA4B2A] cursor-pointer"
+              className="shrink-0 min-h-[36px] rounded-md bg-[#C25934] px-3 py-1.5 text-[11px] font-semibold text-[#FFFDF8] transition-colors hover:bg-[#AA4B2A] cursor-pointer"
             >
               Assistir
             </button>
@@ -3218,7 +3298,7 @@ export default function App() {
             type="button"
             onClick={() => setFollowLifeNotice(null)}
             aria-label="Fechar aviso"
-            className="shrink-0 text-[#7A6856] hover:text-[#2D241E] cursor-pointer"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-[#7A6856] transition-colors hover:bg-[#EDE3CE] hover:text-[#2D241E] cursor-pointer"
           >
             ✕
           </button>
@@ -3287,6 +3367,7 @@ export default function App() {
         isOpen={prayerModalOpen}
         prayers={hud.pendingPrayers}
         world={worldRef.current}
+        worldEpoch={worldEpoch}
         isSubmitting={prayerSubmitting}
         onSubmitReply={handleSubmitPrayerReply}
         onFocusAgent={handleFocusPrayingAgent}
@@ -3296,6 +3377,7 @@ export default function App() {
       <WordOfGodModal
         isOpen={wordOfGodOpen}
         world={worldRef.current}
+        worldEpoch={worldEpoch}
         divineFaith={hud.divineFaith}
         freeFaithMode={hud.freeFaithMode}
         isSubmitting={wordOfGodSubmitting}
@@ -3308,6 +3390,7 @@ export default function App() {
       <GeopoliticsModal
         isOpen={geopoliticsOpen}
         world={worldRef.current}
+        worldEpoch={worldEpoch}
         onClose={() => setGeopoliticsOpen(false)}
         onSelectClan={(clan) => {
           setGeopoliticsOpen(false);

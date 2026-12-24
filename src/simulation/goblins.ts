@@ -58,6 +58,7 @@ import {
   HUNTER_RETREAT_HEALTH_PCT,
   isAgentHoldingSunblade,
   isEquipmentSlotIntact,
+  isValidHealingAlly,
   isWorldCooldownTickManaged,
   LOW_POP_PROTECTION_MAX_ALIVE,
   LOW_POP_SAFE_HP_FLOOR_PCT,
@@ -74,6 +75,7 @@ import {
   tryCastClericHealingPrayer,
   wearEquipmentDurability,
 } from './combat';
+import { getHolyWarCombatBonus } from './diplomacy';
 import { detachAgentFromParty } from './guild';
 import { createDefaultBag, addDungeonLootToBag } from './inventory';
 import { getDefaultProfessionTool } from './professions';
@@ -1285,7 +1287,7 @@ export function resolveAgentVsAgentAttack(
   const isRanged = Boolean(options?.isRanged);
   const isCivilianTool = Boolean(options?.isCivilianTool);
   const isDuel = Boolean(options?.isDuel);
-  const sameFactionOnly = Boolean(options?.sameFactionOnly);
+  const sameFactionOnly = options?.sameFactionOnly ?? true;
   const extraAttackBonus = options?.extraAttackBonus ?? 0;
   const extraDamageBonus = options?.extraDamageBonus ?? 0;
   if (defender.species === 'goblin') {
@@ -1364,30 +1366,42 @@ export function resolveAgentVsAgentAttack(
     : world.agents.filter((other) => {
         if (
           other.id === attacker.id ||
+          other.id === defender.id ||
           !other.alive ||
           other.unconscious ||
           other.species !== attacker.species ||
-          other.isInsideHouse
+          other.isInsideHouse ||
+          other.captiveInStructureId ||
+          other.inDungeonId
         ) {
           return false;
         }
         if (sameFactionOnly) {
-          const sameVillage =
-            other.villageId === attacker.villageId && Boolean(attacker.villageId);
-          const alliedHuman =
-            attacker.species === 'human' &&
-            defender.species === 'human' &&
-            Boolean(other.villageId && attacker.villageId) &&
-            Boolean(
-              world.diplomacy &&
-                Object.values(world.diplomacy).some(
-                  (rel) =>
-                    rel.state === 'defensive_alliance' &&
-                    ((rel.villageAId === other.villageId && rel.villageBId === attacker.villageId) ||
-                      (rel.villageBId === other.villageId && rel.villageAId === attacker.villageId))
-                )
-            );
-          if (!sameVillage && !alliedHuman) return false;
+          if (attacker.species === 'goblin') {
+            if (attacker.goblinCampId && other.goblinCampId !== attacker.goblinCampId) {
+              return false;
+            }
+          } else if (attacker.species === 'bandit') {
+            if (attacker.banditCampId && other.banditCampId !== attacker.banditCampId) {
+              return false;
+            }
+          } else {
+            const sameVillage =
+              other.villageId === attacker.villageId && Boolean(attacker.villageId);
+            const alliedHuman =
+              attacker.species === 'human' &&
+              Boolean(other.villageId && attacker.villageId) &&
+              Boolean(
+                world.diplomacy &&
+                  Object.values(world.diplomacy).some(
+                    (rel) =>
+                      rel.state === 'defensive_alliance' &&
+                      ((rel.villageAId === other.villageId && rel.villageBId === attacker.villageId) ||
+                        (rel.villageBId === other.villageId && rel.villageAId === attacker.villageId))
+                  )
+              );
+            if (!sameVillage && !alliedHuman) return false;
+          }
         }
         return Math.hypot(other.x - defender.x, other.y - defender.y) <= 95;
       }).length;
@@ -2127,6 +2141,7 @@ function stepGoblinRaid(
     raider.heldItem = getGoblinHeldItem(raider);
 
     if (raid.phase === 'retreating') {
+      raider.goblinRaidState = 'retreating';
       raider.action = 'retreating';
       raider.actionLabel =
         raid.lootStolen > 0 ? 'Fugindo com saque' : 'Recuando para o acampamento';
@@ -2370,6 +2385,9 @@ function stepGoblinRaid(
           if (total <= 0) {
             // Vila sem recursos disponíveis: não gera saque do nada; encerra tentativa de saque
             raid.phase = 'retreating';
+            for (const r of aliveRaiders) {
+              r.goblinRaidState = 'retreating';
+            }
           } else {
             if (stolenFood > 0) village.food = Math.max(0, village.food - stolenFood);
             if (stolenWood > 0) village.wood = Math.max(0, village.wood - stolenWood);
@@ -2418,10 +2436,8 @@ function tryHumanHealerRaidSupport(
   if (healer.profession !== 'Curandeiro' || (healer.combatCooldown ?? 0) > 0) return false;
   const woundedAllies = world.agents.filter(
     (a) =>
-      a.alive &&
-      a.species === 'human' &&
       a.id !== healer.id &&
-      !a.isInsideHouse &&
+      isValidHealingAlly(healer, a, world) &&
       a.needs.health < 75 &&
       Math.hypot(a.x - healer.x, a.y - healer.y) <= 185
   );
@@ -2536,7 +2552,17 @@ export function updateHumanDefenseVsGoblins(
   if (activeHostiles.length === 0) {
     // Libera defensores humanos se não há mais ameaça de goblin/bandido/raid rival nem monstro alvo ativo
     for (const h of world.agents) {
-      if (h.alive && h.species === 'human' && !h.inDungeonId && h.action === 'defending' && !h.diplomaticMission) {
+      if (
+        h.alive &&
+        h.species === 'human' &&
+        !h.unconscious &&
+        !h.inDungeonId &&
+        !h.captiveInStructureId &&
+        !h.partyId &&
+        !h.diplomaticMission &&
+        !h.vendettaMission &&
+        h.action === 'defending'
+      ) {
         const fightingMonster =
           Boolean(h.targetId) &&
           (world.monsters ?? []).some((m) => m.id === h.targetId && m.state !== 'dead' && m.hp > 0);
@@ -2575,8 +2601,13 @@ export function updateHumanDefenseVsGoblins(
         if (
           !h.alive ||
           h.species !== 'human' ||
+          h.unconscious ||
           h.isInsideHouse ||
           h.inDungeonId ||
+          h.captiveInStructureId ||
+          h.partyId ||
+          h.diplomaticMission ||
+          h.vendettaMission ||
           h.lifeStage === 'child' ||
           h.lifeStage === 'youth' ||
           h.personality === 'Pacífico'
@@ -2604,12 +2635,14 @@ export function updateHumanDefenseVsGoblins(
         if (
           !h.alive ||
           h.species !== 'human' ||
+          h.unconscious ||
           h.lifeStage === 'child' ||
           h.lifeStage === 'youth' ||
           h.isInsideHouse ||
           h.inDungeonId ||
           h.captiveInStructureId ||
           h.diplomaticMission ||
+          h.vendettaMission ||
           h.partyId ||
           h.personality === 'Pacífico' ||
           h.action === 'defending' ||
@@ -2684,8 +2717,13 @@ export function updateHumanDefenseVsGoblins(
       if (
         !h.alive ||
         h.species !== 'human' ||
+        h.unconscious ||
         h.isInsideHouse ||
         h.inDungeonId ||
+        h.captiveInStructureId ||
+        h.partyId ||
+        h.diplomaticMission ||
+        h.vendettaMission ||
         h.personality !== 'Pacífico' ||
         h.action === 'resting' ||
         (h.action === 'eating' && h.needs.hunger >= 60) ||
@@ -2719,10 +2757,14 @@ export function updateHumanDefenseVsGoblins(
       if (
         !h.alive ||
         h.species !== 'human' ||
+        h.unconscious ||
         h.action !== 'defending' ||
         h.isInsideHouse ||
         h.inDungeonId ||
+        h.captiveInStructureId ||
         h.partyId ||
+        h.diplomaticMission ||
+        h.vendettaMission ||
         h.lifeStage === 'child' ||
         h.lifeStage === 'youth'
       ) {
@@ -2766,11 +2808,15 @@ export function updateHumanDefenseVsGoblins(
     if (
       !human.alive ||
       human.species !== 'human' ||
+      human.unconscious ||
       human.lifeStage === 'child' ||
       human.lifeStage === 'youth' ||
       human.isInsideHouse ||
       human.inDungeonId ||
-      human.partyId
+      human.captiveInStructureId ||
+      human.partyId ||
+      human.diplomaticMission ||
+      human.vendettaMission
     ) {
       continue;
     }
@@ -2897,6 +2943,11 @@ export function updateHumanDefenseVsGoblins(
       human.combatCooldown = Math.max(0, (human.combatCooldown ?? 0) - dt);
     }
 
+    const holyWarBonus =
+      human.species === 'human' && targetEnemy.species === 'human'
+        ? getHolyWarCombatBonus(world, human.villageId, targetEnemy.villageId)
+        : { attack: 0, damage: 0 };
+
     if (usesRanged || isMageDefender) {
       const moveState = isDefender
         ? stepRangedKiting(human, targetEnemy.x, targetEnemy.y, range, dt, world, {
@@ -2918,7 +2969,13 @@ export function updateHumanDefenseVsGoblins(
           targetEnemy,
           world,
           rng,
-          { isRanged: usesRanged, isMagic: isMageDefender, isCivilianTool: false },
+          {
+            isRanged: usesRanged,
+            isMagic: isMageDefender,
+            isCivilianTool: false,
+            extraAttackBonus: holyWarBonus.attack,
+            extraDamageBonus: holyWarBonus.damage,
+          },
           emitEvent
         );
         if (targetEnemy.species === 'bandit' && !targetEnemy.alive) {
@@ -2944,7 +3001,12 @@ export function updateHumanDefenseVsGoblins(
           targetEnemy,
           world,
           rng,
-          { isRanged: false, isCivilianTool: !isTrainedFighter },
+          {
+            isRanged: false,
+            isCivilianTool: !isTrainedFighter,
+            extraAttackBonus: holyWarBonus.attack,
+            extraDamageBonus: holyWarBonus.damage,
+          },
           emitEvent
         );
         if (targetEnemy.species === 'bandit' && !targetEnemy.alive) {
@@ -3744,6 +3806,32 @@ export function updateGoblinCampsDaily(
             }
             cage.captiveAgentId = null;
             cage.captiveSinceDay = null;
+            // Encerra/atualiza contrato rescue_captive correspondente sem contabilizar fracasso
+            for (const q of world.guildQuests ?? []) {
+              if (
+                q.kind === 'rescue_captive' &&
+                q.targetId === cage.id &&
+                (q.status === 'open' || q.status === 'active')
+              ) {
+                const assignedId = q.assignedPartyId;
+                q.status = 'completed';
+                q.assignedPartyId = null;
+                if (assignedId) {
+                  const activeParty = (world.adventurerParties ?? []).find((p) => p.id === assignedId);
+                  if (activeParty && activeParty.state !== 'returning') {
+                    activeParty.state = 'returning';
+                  }
+                  const gp = (world.guildParties ?? []).find((p) => p.id === assignedId);
+                  if (gp) {
+                    gp.status = 'retreating';
+                    gp.history = [
+                      ...(gp.history ?? []).slice(-11),
+                      `Dia ${world.time.totalDays}: Prisioneiro libertado com a queda do acampamento em "${q.title}".`,
+                    ];
+                  }
+                }
+              }
+            }
           }
         }
         camp.state = 'destroyed';

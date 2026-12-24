@@ -40,6 +40,7 @@ import {
 } from './council';
 import {
   igniteClanBloodFeud,
+  isStatueEligibleForDesecration,
   tryDesecrateStatue,
   tryPurifyStatueByProphet,
 } from './warfareEthics';
@@ -196,6 +197,18 @@ export interface WordOfGodSnapshot {
     inTruce?: boolean;
   }>;
   clans: Array<{ id: string; name: string; villageId?: string }>;
+  statues?: Array<{
+    aspect: LostGodAspect;
+    name: string;
+    discoveredBy: string[];
+    desecratedBy?: string;
+  }>;
+  leaders?: Array<{
+    id: string;
+    name: string;
+    villageId: string;
+    role: 'prophet' | 'chief' | 'candidate';
+  }>;
   activeEvent?: string | null;
   activeWeather?: string | null;
 }
@@ -266,22 +279,27 @@ const VALID_FOCUSES = new Set<CouncilRulingFocus>(['expansion', 'defense', 'trad
 const processedRequestNonces = new WeakMap<WorldState, Set<string>>();
 const MAX_PROCESSED_NONCES = 40;
 
-function markAndCheckNonce(world: WorldState, requestId?: string): boolean {
-  if (!requestId) return true;
+function isNonceProcessed(world: WorldState, requestId?: string): boolean {
+  if (!requestId) return false;
   const normalized = requestId.trim().slice(0, 80);
-  if (!normalized) return true;
+  if (!normalized) return false;
+  return Boolean(processedRequestNonces.get(world)?.has(normalized));
+}
+
+function recordProcessedNonce(world: WorldState, requestId?: string): void {
+  if (!requestId) return;
+  const normalized = requestId.trim().slice(0, 80);
+  if (!normalized) return;
   let set = processedRequestNonces.get(world);
   if (!set) {
     set = new Set<string>();
     processedRequestNonces.set(world, set);
   }
-  if (set.has(normalized)) return false;
   set.add(normalized);
   if (set.size > MAX_PROCESSED_NONCES) {
     const oldest = set.values().next().value;
     if (oldest) set.delete(oldest);
   }
-  return true;
 }
 
 function normalizeText(value: string): string {
@@ -437,6 +455,15 @@ export function sanitizeWordOfGodPlan(raw: unknown): {
   };
 }
 
+const SNAPSHOT_MAX_UTF8_BYTES = 3072;
+
+function utf8ByteLength(str: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str).length;
+  }
+  return str.length;
+}
+
 /**
  * Snapshot compacto (<= 3 KB) enviado ao tradutor IA sem arrays de agentes/estruturas/eventos.
  */
@@ -466,15 +493,61 @@ export function buildWordOfGodSnapshot(world: WorldState): WordOfGodSnapshot {
       ...(world.time.totalDays < r.truceUntilDay ? { inTruce: true } : {}),
     }));
 
+  // Alinhado ao teto real de clãs ativos (até 4 por vila × 5 vilas = 20)
   const clans = getActiveClans(world)
-    .slice(0, 12)
+    .slice(0, 20)
     .map((c) => ({
       id: c.id,
-      name: c.name.slice(0, 24),
+      name: c.name.slice(0, 22),
       ...(c.villageId ? { villageId: c.villageId } : {}),
     }));
 
-  return {
+  // Estátuas descobertas ou profanadas (compacto para resolução de purificação/profanação)
+  const statues = (world.lostGodStatues ?? [])
+    .filter((s) => s.discoveredByVillageIds.length > 0 || Boolean(s.desecratedByVillageId))
+    .slice(0, 4)
+    .map((s) => ({
+      aspect: s.aspect,
+      name: s.name.slice(0, 26),
+      discoveredBy: s.discoveredByVillageIds.slice(0, 5),
+      ...(s.desecratedByVillageId ? { desecratedBy: s.desecratedByVillageId } : {}),
+    }));
+
+  // Principais figuras (Profeta, Chefe e 1 candidato elegível por vila)
+  const leaders: NonNullable<WordOfGodSnapshot['leaders']> = [];
+  const seenLeaderIds = new Set<string>();
+  for (const v of (world.villages ?? []).slice(0, 5)) {
+    const prophet = getVillageLivingProphet(world, v.id);
+    if (prophet && !seenLeaderIds.has(prophet.id)) {
+      seenLeaderIds.add(prophet.id);
+      leaders.push({ id: prophet.id, name: prophet.name.slice(0, 20), villageId: v.id, role: 'prophet' });
+    }
+    const chiefId = v.council?.chiefAgentId;
+    if (chiefId && !seenLeaderIds.has(chiefId)) {
+      const chief = world.agents.find((a) => a.id === chiefId && a.alive);
+      if (chief) {
+        seenLeaderIds.add(chief.id);
+        leaders.push({ id: chief.id, name: chief.name.slice(0, 20), villageId: v.id, role: 'chief' });
+      }
+    }
+    const candidate = world.agents.find(
+      (a) =>
+        a.alive &&
+        a.species === 'human' &&
+        a.villageId === v.id &&
+        a.lifeStage !== 'child' &&
+        !a.unconscious &&
+        !a.inDungeonId &&
+        !a.captiveInStructureId &&
+        !seenLeaderIds.has(a.id)
+    );
+    if (candidate) {
+      seenLeaderIds.add(candidate.id);
+      leaders.push({ id: candidate.id, name: candidate.name.slice(0, 20), villageId: v.id, role: 'candidate' });
+    }
+  }
+
+  const snapshot: WordOfGodSnapshot = {
     time: {
       year: world.time.year,
       day: world.time.totalDays,
@@ -483,9 +556,36 @@ export function buildWordOfGodSnapshot(world: WorldState): WordOfGodSnapshot {
     villages,
     relations,
     clans,
+    ...(statues.length > 0 ? { statues } : {}),
+    ...(leaders.length > 0 ? { leaders } : {}),
     activeEvent: world.activeWorldEvent?.kind ?? null,
     activeWeather: world.naturalWeather?.kind ?? world.divineWeather?.kind ?? null,
   };
+
+  // Garante estritamente <= 3 KB em UTF-8 podando campos opcionais se necessário
+  while (utf8ByteLength(JSON.stringify(snapshot)) > SNAPSHOT_MAX_UTF8_BYTES) {
+    if (snapshot.leaders && snapshot.leaders.length > 0) {
+      snapshot.leaders.pop();
+      if (snapshot.leaders.length === 0) delete snapshot.leaders;
+      continue;
+    }
+    if (snapshot.statues && snapshot.statues.length > 0) {
+      snapshot.statues.pop();
+      if (snapshot.statues.length === 0) delete snapshot.statues;
+      continue;
+    }
+    if (snapshot.clans.length > 8) {
+      snapshot.clans.pop();
+      continue;
+    }
+    if (snapshot.relations.length > 4) {
+      snapshot.relations.pop();
+      continue;
+    }
+    break;
+  }
+
+  return snapshot;
 }
 
 type VillageLookupResult =
@@ -523,16 +623,26 @@ function resolveVillageRef(world: WorldState, ref?: string, allowDefaultSingle =
   return { status: 'missing', reason: `Vila "${ref}" não existe neste mundo.` };
 }
 
-function findSafeSpawnPointNear(world: WorldState, anchor: Village, salt: number): { x: number; y: number } {
+function findSafeSpawnPointNear(
+  world: WorldState,
+  anchor: Village,
+  salt: number
+): { x: number; y: number } | null {
   const rng = createRng((world.seed ^ Math.imul(world.time.totalDays + 17 + salt, 0x9e3779b9)) >>> 0);
-  for (let i = 0; i < 16; i++) {
-    const angle = (i / 16) * Math.PI * 2 + rng() * 0.25;
-    const dist = 230 + (i % 3) * 65;
-    const x = Math.max(120, Math.min(world.map.width - 120, Math.round(anchor.centerX + Math.cos(angle) * dist)));
-    const y = Math.max(220, Math.min(world.map.height - 120, Math.round(anchor.centerY + Math.sin(angle) * dist)));
-    if (!isPointInWater(x, y, world.map, 24)) return { x, y };
+  const radii = [230, 300, 380, 480, 600, 740, 150, 95];
+  for (const dist of radii) {
+    const offset = rng() * 0.25;
+    for (let i = 0; i < 20; i++) {
+      const angle = (i / 20) * Math.PI * 2 + offset;
+      const x = Math.max(120, Math.min(world.map.width - 120, Math.round(anchor.centerX + Math.cos(angle) * dist)));
+      const y = Math.max(220, Math.min(world.map.height - 120, Math.round(anchor.centerY + Math.sin(angle) * dist)));
+      if (!isPointInWater(x, y, world.map, 24)) return { x, y };
+    }
   }
-  return { x: anchor.centerX + 80, y: anchor.centerY };
+  if (!isPointInWater(anchor.centerX, anchor.centerY, world.map, 24)) {
+    return { x: Math.round(anchor.centerX), y: Math.round(anchor.centerY) };
+  }
+  return null;
 }
 
 interface PreparedWordOfGodAction {
@@ -626,13 +736,35 @@ function prepareActionAgainstWorld(
       if (target.status !== 'ok') return { ok: false, reason: target.reason };
       const mode = action.mode === 'afflict' ? 'afflict' : 'heal';
       const v = target.village;
+      if (mode === 'afflict') {
+        const eligibleVictims = world.agents.filter(
+          (a) =>
+            a.alive &&
+            a.species === 'human' &&
+            a.villageId === v.id &&
+            !a.inDungeonId &&
+            !a.captiveInStructureId &&
+            a.action !== 'captive' &&
+            a.lifeStage !== 'child' &&
+            !a.condition
+        );
+        if (eligibleVictims.length === 0) {
+          return { ok: false, reason: `Nenhum adulto saudável disponível em ${v.name} para afligir.` };
+        }
+      }
       return {
         ok: true,
         prepared: {
           action,
           run: () => {
             const residents = world.agents.filter(
-              (a) => a.alive && a.species === 'human' && a.villageId === v.id && !a.inDungeonId
+              (a) =>
+                a.alive &&
+                a.species === 'human' &&
+                a.villageId === v.id &&
+                !a.inDungeonId &&
+                !a.captiveInStructureId &&
+                a.action !== 'captive'
             );
             if (mode === 'heal') {
               let healed = 0;
@@ -731,17 +863,39 @@ function prepareActionAgainstWorld(
 
     case 'purify_statue': {
       ensureLostGodStatuesInWorld(world);
-      const targetStatue = (world.lostGodStatues ?? []).find(
-        (s) => s.desecratedByVillageId && (!action.aspect || s.aspect === action.aspect)
+      let resolvedVillage: Village | null = null;
+      if (action.villageId) {
+        const vRes = resolveVillageRef(world, action.villageId, false);
+        if (vRes.status !== 'ok') {
+          return { ok: false, reason: vRes.reason };
+        }
+        resolvedVillage = vRes.village;
+      }
+      const matchingStatues = (world.lostGodStatues ?? []).filter(
+        (s) =>
+          Boolean(s.desecratedByVillageId) &&
+          (!action.aspect || s.aspect === action.aspect) &&
+          (!resolvedVillage?.primaryFaith || action.aspect || s.aspect === resolvedVillage.primaryFaith)
       );
-      if (!targetStatue) {
+      if (matchingStatues.length === 0) {
         return { ok: false, reason: 'Não há estátua profanada correspondente para purificar.' };
       }
-      const v = action.villageId ? resolveVillageRef(world, action.villageId, true) : null;
-      const prophet =
-        v?.status === 'ok'
-          ? getVillageLivingProphet(world, v.village.id)
-          : world.agents.find((a) => a.alive && a.species === 'human' && Boolean(a.prophet));
+      if (matchingStatues.length > 1 && !action.aspect && !resolvedVillage) {
+        return { ok: false, reason: 'Há múltiplas estátuas profanadas — especifique o aspecto ou o reino.' };
+      }
+      const targetStatue = matchingStatues[0];
+      const prophet = resolvedVillage
+        ? getVillageLivingProphet(world, resolvedVillage.id)
+        : world.agents.find(
+            (a) =>
+              a.alive &&
+              a.species === 'human' &&
+              Boolean(a.prophet) &&
+              a.prophet?.aspect === targetStatue.aspect &&
+              !a.unconscious &&
+              !a.inDungeonId &&
+              !a.captiveInStructureId
+          );
       return {
         ok: true,
         prepared: {
@@ -852,8 +1006,7 @@ function prepareActionAgainstWorld(
       const statue = (world.lostGodStatues ?? []).find(
         (s) =>
           (!action.aspect || s.aspect === action.aspect) &&
-          s.aspect !== aRes.village.primaryFaith &&
-          !s.desecratedByVillageId
+          isStatueEligibleForDesecration(world, s, aRes.village.id)
       );
       if (!statue) {
         return { ok: false, reason: 'Nenhuma estátua elegível para profanação encontrada.' };
@@ -1097,21 +1250,20 @@ function prepareActionAgainstWorld(
 
     case 'summon_creature': {
       if (!action.species) return { ok: false, reason: 'Criatura não suportada neste mundo.' };
-      const anchorRes = action.villageId
-        ? resolveVillageRef(world, action.villageId, true)
-        : resolveVillageRef(world, undefined, true);
-      const anchor =
-        anchorRes.status === 'ok' ? anchorRes.village : world.villages[0] ?? null;
-      if (!anchor) return { ok: false, reason: 'Nenhuma vila encontrada para ancorar a invocação.' };
-      if (action.villageId && anchorRes.status !== 'ok') {
+      const anchorRes = resolveVillageRef(world, action.villageId, true);
+      if (anchorRes.status !== 'ok') {
         return { ok: false, reason: anchorRes.reason };
       }
+      const anchor = anchorRes.village;
       return {
         ok: true,
         prepared: {
           action,
           run: () => {
             const spot = findSafeSpawnPointNear(world, anchor, salt);
+            if (!spot) {
+              return { ok: false, message: `Não há terra seca livre perto de ${anchor.name} para invocar a criatura.` };
+            }
             const r = summonDivineCreature(
               world,
               action.species!,
@@ -1197,7 +1349,7 @@ export function executeWordOfGodPlan(
   const currentFaith = Math.max(0, Math.floor(world.divineFaith ?? 100));
   const freeMode = Boolean(options?.freeFaithMode ?? world.freeFaithMode);
 
-  if (!markAndCheckNonce(world, options?.requestId)) {
+  if (isNonceProcessed(world, options?.requestId)) {
     return {
       ok: false,
       faithCost: 0,
@@ -1270,12 +1422,16 @@ export function executeWordOfGodPlan(
     };
   }
 
+  // Só registra o requestId após passar validação de schema, alvos e saldo de Fé
+  recordProcessedNonce(world, options?.requestId);
+
   // Debita Fé uma única vez antes da execução das ações validadas
   if (!freeMode && faithCost > 0) {
     world.divineFaith = Math.max(0, currentFaith - faithCost);
   }
 
   const manifested: string[] = [];
+  const succeededActions: WordOfGodAction[] = [];
   let isMilestone = false;
   let primaryTarget: WorldEventTarget | undefined;
 
@@ -1283,6 +1439,7 @@ export function executeWordOfGodPlan(
     const r = p.run();
     if (r.ok) {
       manifested.push(r.message);
+      succeededActions.push(p.action);
       if (!primaryTarget && r.target) primaryTarget = r.target;
       if (
         MILESTONE_WORD_OF_GOD_ACTIONS.has(p.action.type) ||
@@ -1314,12 +1471,18 @@ export function executeWordOfGodPlan(
     };
   }
 
+  // Tarifa justa pós-execução: recalcula Fé somente sobre as ações efetivamente manifestadas
+  const actualFaithCost = computeWordOfGodFaithCost(succeededActions, freeMode);
+  if (!freeMode && actualFaithCost < faithCost) {
+    world.divineFaith = Math.max(0, currentFaith - actualFaithCost);
+  }
+
   const summary = `Palavra de Deus: ${manifested.join(' · ')}`.slice(0, 240);
   options?.emitEvent?.('divine', summary, primaryTarget, { isMilestone });
 
   return {
     ok: true,
-    faithCost,
+    faithCost: actualFaithCost,
     remainingFaith: Math.round(world.divineFaith ?? 100),
     manifested,
     rejected,
@@ -1336,21 +1499,62 @@ function detectAspect(norm: string): LostGodAspect | undefined {
   return undefined;
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function findMentionedVillages(world: WorldState, normText: string): Village[] {
+  const candidates = [...(world.villages ?? [])]
+    .map((v) => ({ v, vn: normalizeText(v.name) }))
+    .filter((entry) => entry.vn.length >= 3)
+    .sort((a, b) => b.vn.length - a.vn.length);
+
+  let masked = normText;
   const hits: Array<{ v: Village; pos: number }> = [];
-  for (const v of world.villages ?? []) {
-    const vn = normalizeText(v.name);
-    if (vn.length >= 3) {
-      const idx = normText.indexOf(vn);
-      if (idx >= 0) {
-        hits.push({ v, pos: idx });
-        continue;
-      }
+  for (const { v, vn } of candidates) {
+    const rx = new RegExp(`(^|[^a-z0-9])(${escapeRegex(vn)})(?![a-z0-9])`);
+    const match = rx.exec(masked);
+    if (match) {
+      const start = match.index + match[1].length;
+      const end = start + match[2].length;
+      hits.push({ v, pos: start });
+      masked = `${masked.slice(0, start)}${' '.repeat(end - start)}${masked.slice(end)}`;
     }
   }
   hits.sort((a, b) => a.pos - b.pos);
   return hits.map((h) => h.v);
 }
+
+const PROPHET_STOPWORDS = new Set([
+  'um',
+  'uma',
+  'novo',
+  'nova',
+  'outro',
+  'outra',
+  'alguem',
+  'morador',
+  'habitante',
+  'profeta',
+  'iluminado',
+  'iluminada',
+  'luz',
+  'chama',
+  'fogo',
+  'natureza',
+  'sombra',
+  'vila',
+  'reino',
+  'aldeia',
+  'para',
+  'como',
+  'pela',
+  'pelo',
+  'esta',
+  'este',
+  'esse',
+  'essa',
+]);
 
 /**
  * Fallback determinístico offline em PT-BR: segue a mesma regra de não adivinhar alvos ambíguos
@@ -1375,20 +1579,80 @@ export function parseWordOfGodOffline(world: WorldState, rawText: string): WordO
         : undefined;
   const aspect = detectAspect(norm);
 
-  // Pedidos sabidamente inexistentes no motor
+  // Trabalha sobre `workNorm` mascarando trechos já tratados/rejeitados para evitar disparos acidentais
+  let workNorm = norm;
+
+  // 1) Pedidos sabidamente inexistentes no motor (mascarados antes das regexes genéricas)
   const unsupportedChecks: Array<[RegExp, string]> = [
-    [/\bvulcao|vulcoes|erupcao|lava\b/, 'Vulcões e erupções não existem neste mundo.'],
-    [/\bterremoto|sismo|tremor\b/, 'Terremotos não existem neste mundo.'],
-    [/\btsunami|maremoto|diluvio\b/, 'Tsunamis não existem neste mundo.'],
-    [/\bmeteor[oi]s?\s+de\s+ouro|chuva\s+de\s+ouro\b/, 'Chuva de ouro não existe neste mundo.'],
-    [/\bnave|alien|ovni|carro|aviao|arma\s+de\s+fogo\b/, 'Tecnologia moderna não existe neste mundo.'],
+    [/\b(?:vulcao|vulcoes|erupcao|lava)\b/g, 'Vulcões e erupções não existem neste mundo.'],
+    [/\b(?:terremoto|sismo|tremor)\b/g, 'Terremotos não existem neste mundo.'],
+    [/\b(?:tsunami|maremoto|diluvio)\b/g, 'Tsunamis não existem neste mundo.'],
+    [/\b(?:meteor[oi]s?\s+de\s+ouro|chuva\s+de\s+ouro)\b/g, 'Chuva de ouro não existe neste mundo.'],
+    [/\b(?:nave|alien|ovni|carro|aviao|arma\s+de\s+fogo)\b/g, 'Tecnologia moderna não existe neste mundo.'],
   ];
   for (const [rx, msg] of unsupportedChecks) {
-    if (rx.test(norm)) unsupportedRequests.push(msg);
+    if (rx.test(workNorm)) {
+      unsupportedRequests.push(msg);
+      workNorm = workNorm.replace(rx, ' ');
+    }
   }
 
-  // Geopolítica
-  if (/\bguerra\s+santa|cruzada|jihad\b/.test(norm)) {
+  // 2) Verbos hostis contra goblins não disparam invasão goblin
+  const antiGoblinRx =
+    /\b(?:matar|matem|destruir|destruam|eliminar|eliminem|exterminar|exterminem|acabar\s+com|expulsar|derrotar)\s+(?:os\s+|todos\s+os\s+)?goblins?\b/g;
+  if (antiGoblinRx.test(workNorm)) {
+    unsupportedRequests.push('Extermínio direto de goblins não é uma ação disponível na Palavra de Deus.');
+    workNorm = workNorm.replace(antiGoblinRx, ' ');
+  }
+
+  // 3) Frases negativas explícitas de guerra/ações (rejeitar com aviso claro em vez de executar o oposto)
+  const negWarRx =
+    /\b(?:nao\s+(?:quero|queremos|faca|facam|declare|declarem|traga|tragam|crie|criem|haja|tenha|deixe|deixem)\s+(?:mais\s+)?(?:uma\s+)?guerra(?:\s+santa)?|sem\s+guerra(?:\s+santa)?|evitar\s+guerra(?:\s+santa)?|impedir\s+guerra(?:\s+santa)?)\b/g;
+  if (negWarRx.test(workNorm)) {
+    unsupportedRequests.push('Pedido negativo sobre guerra ignorado; para encerrar conflitos, peça paz ou trégua.');
+    workNorm = workNorm.replace(negWarRx, ' ');
+  }
+
+  const negGenericRx =
+    /\bnao\s+(?:quero|queremos|faca|facam|traga|tragam|invoque|invoquem|mande|mandem)\s+(?:um\s+|uma\s+|o\s+|a\s+)?(?:inverno|verao|outono|primavera|chuva|tempestade|furacao|seca|dragao|lich|golem|troll|lobo|javali|praga|lua\s+de\s+sangue|alianca|paz)\b/g;
+  if (negGenericRx.test(workNorm)) {
+    unsupportedRequests.push('Ordens negativas não são executadas automaticamente; descreva o efeito desejado.');
+    workNorm = workNorm.replace(negGenericRx, ' ');
+  }
+
+  // 4) Eventos específicos antes de estações ("febre de inverno" antes de "inverno")
+  const winterFeverRx = /\b(?:febre\s+de\s+inverno|epidemia)\b/g;
+  if (winterFeverRx.test(workNorm)) {
+    actions.push({ type: 'trigger_world_event', eventKind: 'winter_fever_outbreak' });
+    workNorm = workNorm.replace(winterFeverRx, ' ');
+  }
+
+  // 5) "parar chuva" / "acabar com a chuva" / "céu limpo" ANTES de "chuva"
+  const clearWeatherRx =
+    /\b(?:parar\s+(?:a\s+)?chuva|acabar\s+com\s+(?:a\s+)?chuva|cessar\s+(?:a\s+)?chuva|dissipar\s+(?:a\s+)?(?:chuva|tempestade)|ceu\s+limpo|limpar\s+(?:o\s+)?ceu|sem\s+chuva)\b/g;
+  let weatherMatched = false;
+  if (clearWeatherRx.test(workNorm)) {
+    actions.push({ type: 'set_weather', weather: 'clear' });
+    workNorm = workNorm.replace(clearWeatherRx, ' ');
+    weatherMatched = true;
+  }
+
+  // 6) "sem fome" / "acabar com a fome" ANTES do parser de recursos negativos
+  const endHungerRx =
+    /\b(?:sem\s+fome|acabar\s+com\s+(?:a\s+)?fome|acabar\s+fome|matar\s+(?:a\s+)?fome|tirar\s+(?:a\s+)?fome|aliviar\s+(?:a\s+)?fome|saciar\s+(?:a\s+)?fome)\b/g;
+  let handledFoodPositively = false;
+  if (endHungerRx.test(workNorm)) {
+    actions.push({
+      type: 'adjust_village_resources',
+      ...(singleVillage ? { villageId: singleVillage } : {}),
+      foodDelta: 60,
+    });
+    workNorm = workNorm.replace(endHungerRx, ' ');
+    handledFoodPositively = true;
+  }
+
+  // 7) Geopolítica (atalho automático apenas quando world.villages.length === 2; 3+ exige menção)
+  if (/\b(?:guerra\s+santa|cruzada|jihad)\b/.test(workNorm)) {
     if (mentioned.length >= 2) {
       actions.push({ type: 'force_holy_war', villageId: mentioned[0].id, targetVillageId: mentioned[1].id });
     } else if (world.villages.length === 2) {
@@ -1396,7 +1660,7 @@ export function parseWordOfGodOffline(world: WorldState, rawText: string): WordO
     } else {
       unsupportedRequests.push('Guerra Santa precisa citar dois reinos distintos.');
     }
-  } else if (/\bguerra\b/.test(norm)) {
+  } else if (/\bguerra\b/.test(workNorm)) {
     if (mentioned.length >= 2) {
       actions.push({ type: 'force_war', villageId: mentioned[0].id, targetVillageId: mentioned[1].id });
     } else if (world.villages.length === 2) {
@@ -1406,7 +1670,7 @@ export function parseWordOfGodOffline(world: WorldState, rawText: string): WordO
     }
   }
 
-  if (/\b(paz|tregua|armisticio)\b/.test(norm)) {
+  if (/\b(?:paz|tregua|armisticio)\b/.test(workNorm)) {
     if (mentioned.length >= 2) {
       actions.push({ type: 'force_peace', villageId: mentioned[0].id, targetVillageId: mentioned[1].id, truceDays: 8 });
     } else if (world.villages.length === 2) {
@@ -1416,8 +1680,8 @@ export function parseWordOfGodOffline(world: WorldState, rawText: string): WordO
     }
   }
 
-  if (/\balianca|pacto\s+comercial\b/.test(norm)) {
-    const kind = /pacto\s+comercial/.test(norm) ? 'trade_pact' : 'defensive_alliance';
+  if (/\b(?:alianca|pacto\s+comercial)\b/.test(workNorm)) {
+    const kind = /pacto\s+comercial/.test(workNorm) ? 'trade_pact' : 'defensive_alliance';
     if (mentioned.length >= 2) {
       actions.push({ type: 'force_alliance', villageId: mentioned[0].id, targetVillageId: mentioned[1].id, allianceKind: kind });
     } else if (world.villages.length === 2) {
@@ -1427,21 +1691,69 @@ export function parseWordOfGodOffline(world: WorldState, rawText: string): WordO
     }
   }
 
-  // Religião & política interna
-  if (/\bprofeta|iluminado\b/.test(norm)) {
-    actions.push({
-      type: 'consecrate_or_replace_prophet',
-      ...(singleVillage ? { villageId: singleVillage } : {}),
-      ...(aspect ? { aspect } : {}),
+  // 8) Religião & política interna
+  if (/\b(?:profeta|iluminad[oa])\b/.test(workNorm)) {
+    const scopedAgents = world.agents.filter(
+      (a) =>
+        a.alive &&
+        a.species === 'human' &&
+        a.lifeStage !== 'child' &&
+        (!singleVillage || a.villageId === singleVillage)
+    );
+    const matchedAgents = scopedAgents.filter((a) => {
+      const an = normalizeText(a.name);
+      if (an.length < 3) return false;
+      const rx = new RegExp(`(^|[^a-z0-9])${escapeRegex(an)}(?![a-z0-9])`);
+      return rx.test(workNorm);
     });
+
+    if (matchedAgents.length === 1) {
+      const chosen = matchedAgents[0];
+      actions.push({
+        type: 'consecrate_or_replace_prophet',
+        villageId: singleVillage ?? chosen.villageId,
+        agentId: chosen.id,
+        ...(aspect ? { aspect } : {}),
+      });
+    } else if (matchedAgents.length > 1) {
+      unsupportedRequests.push('Mais de um morador citado para Profeta — especifique apenas um nome.');
+    } else {
+      // Verifica se o texto citou explicitamente o nome (1 ou 2 palavras) de um morador inexistente
+      const namedBefore =
+        /\b(?:consagr\w*|torn\w*|faz\w*|nome\w*|escolh\w*|ung\w*)\s+(?:o\s+|a\s+)?([a-z]{3,}(?:\s+[a-z]{3,})?)\s+(?:como\s+|em\s+|para\s+)?(?:o\s+|a\s+)?(?:novo\s+|nova\s+)?(?:profeta|iluminad[oa])\b/.exec(
+          workNorm
+        );
+      const namedAfter =
+        /\b(?:profeta|iluminad[oa])\s+(?:seja|sera|chamado|chamada|de\s+nome)\s+([a-z]{3,}(?:\s+[a-z]{3,})?)\b/.exec(
+          workNorm
+        );
+      const citedRaw = (namedBefore?.[1] ?? namedAfter?.[1] ?? '').trim();
+      const citedWords = citedRaw ? citedRaw.split(/\s+/) : [];
+      const firstWord = citedWords[0] ?? '';
+      const isVillageToken = citedRaw
+        ? (world.villages ?? []).some((v) => {
+            const vn = normalizeText(v.name);
+            return vn.includes(citedRaw) || (firstWord.length >= 3 && vn.includes(firstWord));
+          })
+        : false;
+      if (citedRaw && !PROPHET_STOPWORDS.has(firstWord) && !isVillageToken) {
+        unsupportedRequests.push(`Morador "${citedRaw}" citado para Profeta não foi encontrado.`);
+      } else {
+        actions.push({
+          type: 'consecrate_or_replace_prophet',
+          ...(singleVillage ? { villageId: singleVillage } : {}),
+          ...(aspect ? { aspect } : {}),
+        });
+      }
+    }
   }
-  if (/\b(destruir|derrubar|demolir)\s+(o\s+)?(santuario|templo)\b/.test(norm)) {
+  if (/\b(?:destruir|derrubar|demolir)\s+(?:o\s+)?(?:santuario|templo)\b/.test(workNorm)) {
     actions.push({
       type: 'damage_or_destroy_shrine',
       ...(singleVillage ? { villageId: singleVillage } : {}),
       mode: 'destroy',
     });
-  } else if (/\b(erguer|construir|criar)\s+(um\s+)?(santuario|templo)\b/.test(norm)) {
+  } else if (/\b(?:erguer|construir|criar)\s+(?:um\s+)?(?:santuario|templo)\b/.test(workNorm)) {
     actions.push({
       type: 'build_or_complete_shrine',
       ...(singleVillage ? { villageId: singleVillage } : {}),
@@ -1449,20 +1761,20 @@ export function parseWordOfGodOffline(world: WorldState, rawText: string): WordO
       completeImmediately: true,
     });
   }
-  if (/\b(derrubar|dissolver|renovar)\s+(o\s+)?conselho\b/.test(norm)) {
+  if (/\b(?:derrubar|dissolver|renovar)\s+(?:o\s+)?conselho\b/.test(workNorm)) {
     actions.push({
       type: 'overthrow_council',
       ...(singleVillage ? { villageId: singleVillage } : {}),
-      reelect: /\brenovar\b/.test(norm),
+      reelect: /\brenovar\b/.test(workNorm),
     });
   }
-  if (/\brixa\s+de\s+sangue|vendetta|duelo\s+de\s+clas\b/.test(norm)) {
+  if (/\b(?:rixa\s+de\s+sangue|vendetta|duelo\s+de\s+clas)\b/.test(workNorm)) {
     actions.push({
       type: 'ignite_blood_feud',
       ...(singleVillage ? { villageId: singleVillage } : {}),
     });
   }
-  if (/\b(mudar|trocar|alterar)\s+(a\s+)?fe\b/.test(norm) && aspect) {
+  if (/\b(?:mudar|trocar|alterar)\s+(?:a\s+)?fe\b/.test(workNorm) && aspect) {
     actions.push({
       type: 'override_primary_faith',
       ...(singleVillage ? { villageId: singleVillage } : {}),
@@ -1470,61 +1782,74 @@ export function parseWordOfGodOffline(world: WorldState, rawText: string): WordO
     });
   }
 
-  // Estações
-  if (/\bprimavera\b/.test(norm)) actions.push({ type: 'set_season', season: 'Primavera' });
-  else if (/\bverao\b/.test(norm)) actions.push({ type: 'set_season', season: 'Verão' });
-  else if (/\boutono\b/.test(norm)) actions.push({ type: 'set_season', season: 'Outono' });
-  else if (/\binverno\b/.test(norm)) actions.push({ type: 'set_season', season: 'Inverno' });
+  // 9) Estações (após "febre de inverno" já ter sido mascarada)
+  if (/\bprimavera\b/.test(workNorm)) actions.push({ type: 'set_season', season: 'Primavera' });
+  else if (/\bverao\b/.test(workNorm)) actions.push({ type: 'set_season', season: 'Verão' });
+  else if (/\boutono\b/.test(workNorm)) actions.push({ type: 'set_season', season: 'Outono' });
+  else if (/\binverno\b/.test(workNorm)) actions.push({ type: 'set_season', season: 'Inverno' });
 
-  // Eventos globais
-  if (/\blua\s+de\s+sangue\b/.test(norm)) actions.push({ type: 'trigger_world_event', eventKind: 'blood_moon' });
-  else if (/\bestacao\s+farta|colheita\s+farta|abundancia\b/.test(norm)) {
+  // 10) Demais eventos globais
+  if (/\blua\s+de\s+sangue\b/.test(workNorm)) {
+    actions.push({ type: 'trigger_world_event', eventKind: 'blood_moon' });
+  }
+  if (/\b(?:estacao\s+farta|colheita\s+farta|abundancia)\b/.test(workNorm)) {
     actions.push({ type: 'trigger_world_event', eventKind: 'bountiful_season' });
-  } else if (/\bpraga\b/.test(norm)) {
+  }
+  if (/\bpraga\b/.test(workNorm)) {
     actions.push({ type: 'trigger_world_event', eventKind: 'crop_blight' });
-  } else if (/\bfebre\s+de\s+inverno|epidemia\b/.test(norm)) {
-    actions.push({ type: 'trigger_world_event', eventKind: 'winter_fever_outbreak' });
   }
 
-  // Clima
-  if (/\bchuva\s+fertil|chuva\b/.test(norm)) actions.push({ type: 'set_weather', weather: 'fertile_rain' });
-  else if (/\bfuracao\b/.test(norm)) actions.push({ type: 'set_weather', weather: 'passing_hurricane' });
-  else if (/\bseca|onda\s+de\s+calor\b/.test(norm)) actions.push({ type: 'set_weather', weather: 'heatwave_drought' });
-  else if (/\btempestade\s+severa\b/.test(norm)) actions.push({ type: 'set_weather', weather: 'severe_storm' });
-  else if (/\btempestade\b/.test(norm)) actions.push({ type: 'set_weather', weather: 'controlled_storm' });
-  else if (/\bceu\s+limpo|parar\s+chuva\b/.test(norm)) actions.push({ type: 'set_weather', weather: 'clear' });
-
-  // Recursos / Cura
-  if (/\b(comida|alimento|fome)\b/.test(norm)) {
-    const delta = /\b(tirar|drenar|secar|retirar|reduzir|sem)\b/.test(norm) ? -40 : 60;
-    actions.push({
-      type: 'adjust_village_resources',
-      ...(singleVillage ? { villageId: singleVillage } : {}),
-      foodDelta: delta,
-    });
-  } else if (/\b(ferro|minerio)\b/.test(norm)) {
-    const delta = /\b(tirar|drenar|retirar|reduzir)\b/.test(norm) ? -10 : 12;
-    actions.push({
-      type: 'adjust_village_resources',
-      ...(singleVillage ? { villageId: singleVillage } : {}),
-      ironOreDelta: delta,
-    });
-  } else if (/\bmadeira\b/.test(norm)) {
-    const delta = /\b(tirar|drenar|retirar|reduzir)\b/.test(norm) ? -25 : 40;
-    actions.push({
-      type: 'adjust_village_resources',
-      ...(singleVillage ? { villageId: singleVillage } : {}),
-      woodDelta: delta,
-    });
+  // 11) Clima (só se "parar chuva" / "céu limpo" ainda não tiver sido aplicado)
+  if (!weatherMatched) {
+    if (/\b(?:chuva\s+fertil|chuva)\b/.test(workNorm)) actions.push({ type: 'set_weather', weather: 'fertile_rain' });
+    else if (/\bfuracao\b/.test(workNorm)) actions.push({ type: 'set_weather', weather: 'passing_hurricane' });
+    else if (/\b(?:seca|onda\s+de\s+calor)\b/.test(workNorm)) actions.push({ type: 'set_weather', weather: 'heatwave_drought' });
+    else if (/\btempestade\s+severa\b/.test(workNorm)) actions.push({ type: 'set_weather', weather: 'severe_storm' });
+    else if (/\btempestade\b/.test(workNorm)) actions.push({ type: 'set_weather', weather: 'controlled_storm' });
   }
 
-  if (/\b(curar|curem|cura|sanar|restaurar)\b/.test(norm)) {
+  // 12) Recursos (sem else-if para suportar múltiplos recursos no mesmo decreto, combinando no mesmo alvo)
+  const negativeResourceVerb = /\b(?:tirar|drenar|secar|retirar|reduzir|remover)\b/.test(workNorm);
+  const resourceAction: WordOfGodAction = {
+    type: 'adjust_village_resources',
+    ...(singleVillage ? { villageId: singleVillage } : {}),
+  };
+  let hasResourceDelta = false;
+  if (!handledFoodPositively && /\b(?:comida|alimento|fome)\b/.test(workNorm)) {
+    resourceAction.foodDelta =
+      negativeResourceVerb || /\b(?:causar|trazer|lancar)\s+(?:a\s+)?fome\b/.test(workNorm)
+        ? -40
+        : 60;
+    hasResourceDelta = true;
+  }
+  if (/\b(?:ferro|minerio)\b/.test(workNorm)) {
+    resourceAction.ironOreDelta = negativeResourceVerb ? -10 : 12;
+    hasResourceDelta = true;
+  }
+  if (/\bmadeira\b/.test(workNorm)) {
+    resourceAction.woodDelta = negativeResourceVerb ? -25 : 40;
+    hasResourceDelta = true;
+  }
+  if (hasResourceDelta) {
+    const existingResAction = actions.find(
+      (a) => a.type === 'adjust_village_resources' && a.villageId === resourceAction.villageId
+    );
+    if (existingResAction) {
+      if (resourceAction.foodDelta !== undefined) existingResAction.foodDelta = resourceAction.foodDelta;
+      if (resourceAction.woodDelta !== undefined) existingResAction.woodDelta = resourceAction.woodDelta;
+      if (resourceAction.ironOreDelta !== undefined) existingResAction.ironOreDelta = resourceAction.ironOreDelta;
+    } else {
+      actions.push(resourceAction);
+    }
+  }
+
+  if (/\b(?:curar|curem|cura|sanar|restaurar)\b/.test(workNorm)) {
     actions.push({
       type: 'heal_or_afflict_village',
       ...(singleVillage ? { villageId: singleVillage } : {}),
       mode: 'heal',
     });
-  } else if (/\b(adoecer|ferir|amaldiçoar|amaldicoar)\b/.test(norm)) {
+  } else if (/\b(?:adoecer|ferir|amaldicoar)\b/.test(workNorm)) {
     actions.push({
       type: 'heal_or_afflict_village',
       ...(singleVillage ? { villageId: singleVillage } : {}),
@@ -1533,36 +1858,44 @@ export function parseWordOfGodOffline(world: WorldState, rawText: string): WordO
     });
   }
 
-  // Ameaças e criaturas
+  // 13) Ameaças e criaturas (sem break para permitir múltiplas criaturas; mascara o trecho para evitar lobo alfa -> lobo)
   const creatureMap: Array<[RegExp, SummonCreatureId]> = [
-    [/\bdragao|dragoes\b/, 'dragon'],
-    [/\blich\b/, 'lich'],
-    [/\bgolem\b/, 'golem'],
-    [/\btroll\b/, 'troll'],
-    [/\blobo\s+alfa\b/, 'alpha_wolf'],
-    [/\blobo\b/, 'wolf'],
-    [/\bjavali\b/, 'boar'],
-    [/\bcavaleiro\s+esqueleto\b/, 'skeleton_knight'],
-    [/\besqueleto\b/, 'skeleton'],
-    [/\bzumbi\b/, 'zombie'],
-    [/\brei\s+slime\b/, 'king_slime'],
-    [/\baranha\s+matriarca\b/, 'spider_matriarch'],
+    [/\b(?:dragao|dragoes)\b/g, 'dragon'],
+    [/\blich\b/g, 'lich'],
+    [/\bgolem\b/g, 'golem'],
+    [/\btroll\b/g, 'troll'],
+    [/\blobo\s+alfa\b/g, 'alpha_wolf'],
+    [/\blobo\b/g, 'wolf'],
+    [/\bjavali\b/g, 'boar'],
+    [/\bcavaleiro\s+esqueleto\b/g, 'skeleton_knight'],
+    [/\besqueleto\b/g, 'skeleton'],
+    [/\bzumbi\b/g, 'zombie'],
+    [/\brei\s+slime\b/g, 'king_slime'],
+    [/\baranha\s+matriarca\b/g, 'spider_matriarch'],
   ];
+  let creatureNorm = workNorm;
   for (const [rx, species] of creatureMap) {
-    if (rx.test(norm)) {
+    if (rx.test(creatureNorm)) {
       actions.push({
         type: 'summon_creature',
         species,
         ...(singleVillage ? { villageId: singleVillage } : {}),
       });
-      break;
+      creatureNorm = creatureNorm.replace(rx, ' ');
     }
   }
-  if (/\b(invasao|ataque|raid)\s+(de\s+)?goblin|goblins\b/.test(norm)) {
+  if (/\b(?:(?:invasao|ataque|raid)\s+(?:de\s+)?goblins?|goblins?)\b/.test(workNorm)) {
     actions.push({ type: 'trigger_goblin_raid' });
   }
-  if (/\bbando\s+(de\s+)?bandid|bandidos\b/.test(norm)) {
+  if (/\b(?:bando\s+(?:de\s+)?bandid\w*|bandidos)\b/.test(workNorm)) {
     actions.push({ type: 'spawn_bandit_camp' });
+  }
+
+  if (actions.length > WORD_OF_GOD_MAX_ACTIONS) {
+    const dropped = actions.length - WORD_OF_GOD_MAX_ACTIONS;
+    unsupportedRequests.push(
+      `Limite máximo de ${WORD_OF_GOD_MAX_ACTIONS} ações por decreto atingido (${dropped} ação(ões) excedente(s) ignorada(s)).`
+    );
   }
 
   const deduped = actions.slice(0, WORD_OF_GOD_MAX_ACTIONS);

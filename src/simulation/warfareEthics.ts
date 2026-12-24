@@ -467,6 +467,15 @@ export function evaluateBloodFeudDuelsDaily(
       targetClanId = clanAId;
     }
 
+    const reservedTargetIds = new Set<string>();
+    for (let k = 0; k < world.agents.length; k++) {
+      const ag = world.agents[k];
+      if (ag.alive && ag.vendettaMission) {
+        reservedTargetIds.add(ag.id);
+        reservedTargetIds.add(ag.vendettaMission.targetAgentId);
+      }
+    }
+
     const isEligibleChallenger = (a: Agent): boolean =>
       a.alive &&
       a.species === 'human' &&
@@ -474,6 +483,7 @@ export function evaluateBloodFeudDuelsDaily(
       a.lifeStage === 'adult' &&
       !a.isInsideHouse &&
       !isAgentBusyInExclusiveMission(a) &&
+      !reservedTargetIds.has(a.id) &&
       !isSacredProphet(a) &&
       a.needs.hunger < 80 &&
       a.hp > a.maxHp * 0.4;
@@ -485,6 +495,7 @@ export function evaluateBloodFeudDuelsDaily(
       a.lifeStage === 'adult' &&
       !a.isInsideHouse &&
       !isAgentBusyInExclusiveMission(a) &&
+      !reservedTargetIds.has(a.id) &&
       !isSacredProphet(a) &&
       Boolean(a.villageId);
 
@@ -537,11 +548,32 @@ export function evaluateBloodFeudDuelsDaily(
   return dispatched;
 }
 
+function clearVendettaMission(agent: Agent, actionLabel?: string): void {
+  agent.vendettaMission = undefined;
+  if (agent.alive && !agent.unconscious && !agent.inDungeonId && !agent.captiveInStructureId) {
+    agent.action = 'wandering';
+    agent.targetId = null;
+    agent.targetPos = null;
+    if (actionLabel) {
+      agent.actionLabel = actionLabel;
+    }
+  }
+}
+
 function findProphetForDuel(world: WorldState, a: Agent, b: Agent): Agent | null {
   let fallback: Agent | null = null;
   for (let i = 0; i < world.agents.length; i++) {
     const ag = world.agents[i];
-    if (!ag.alive || ag.species !== 'human' || !isSacredProphet(ag)) continue;
+    if (
+      !ag.alive ||
+      ag.species !== 'human' ||
+      ag.unconscious ||
+      ag.inDungeonId ||
+      ag.captiveInStructureId ||
+      !isSacredProphet(ag)
+    ) {
+      continue;
+    }
     const dA = Math.hypot(ag.x - a.x, ag.y - a.y);
     const dB = Math.hypot(ag.x - b.x, ag.y - b.y);
     if (dA <= 280 || dB <= 280) {
@@ -572,7 +604,7 @@ export function stepVendettaMissions(
     if (!challenger.alive || !mission) continue;
 
     if (challenger.unconscious || challenger.inDungeonId || challenger.captiveInStructureId) {
-      challenger.vendettaMission = undefined;
+      clearVendettaMission(challenger);
       continue;
     }
 
@@ -596,8 +628,7 @@ export function stepVendettaMissions(
       challenger.needs.hunger >= 85 || challenger.hp <= challenger.maxHp * 0.25;
 
     if (mission.expiresSec <= 0 || invalidTarget || abortedNeeds) {
-      challenger.vendettaMission = undefined;
-      challenger.actionLabel = 'Retornando da jornada';
+      clearVendettaMission(challenger, 'Retornando da jornada');
       continue;
     }
 
@@ -605,8 +636,7 @@ export function stepVendettaMissions(
       !bridgeActive &&
       !arePointsSameSideOfRiver(challenger.x, challenger.y, target.x, target.y, world.map)
     ) {
-      challenger.vendettaMission = undefined;
-      challenger.actionLabel = 'Duelo adiado — rio intransponível';
+      clearVendettaMission(challenger, 'Duelo adiado — rio intransponível');
       continue;
     }
 
@@ -628,6 +658,23 @@ export function stepVendettaMissions(
           mission.prophetInterceded = true;
         } else {
           mission.blessedByAspect = prophet.prophet.aspect;
+          if (
+            prophet.villageId &&
+            challenger.villageId === prophet.villageId &&
+            target.villageId !== prophet.villageId
+          ) {
+            mission.blessedAgentId = challenger.id;
+          } else if (
+            prophet.villageId &&
+            target.villageId === prophet.villageId &&
+            challenger.villageId !== prophet.villageId
+          ) {
+            mission.blessedAgentId = target.id;
+          } else {
+            const dCh = Math.hypot(prophet.x - challenger.x, prophet.y - challenger.y);
+            const dTg = Math.hypot(prophet.x - target.x, prophet.y - target.y);
+            mission.blessedAgentId = dCh <= dTg ? challenger.id : target.id;
+          }
         }
       }
 
@@ -669,8 +716,7 @@ export function stepVendettaMissions(
         }
         addMoodMemory(challenger, 'vengeance_settled', world.time.totalDays);
         addMoodMemory(target, 'war_mercy', world.time.totalDays);
-        challenger.vendettaMission = undefined;
-        challenger.actionLabel = 'Honra paga em wergild';
+        clearVendettaMission(challenger, 'Honra paga em wergild');
         emitEvent?.(
           'clan',
           mission.prophetInterceded && prophet
@@ -694,7 +740,7 @@ export function stepVendettaMissions(
         });
         if (camp) {
           addMoodMemory(challenger, 'vengeance_settled', world.time.totalDays);
-          challenger.vendettaMission = undefined;
+          clearVendettaMission(challenger, 'Rival fugiu para o exílio');
           emitEvent?.(
             'clan',
             `${target.name} fugiu para o exílio diante do duelo de vingança de ${challenger.name}.`,
@@ -727,7 +773,12 @@ export function stepVendettaMissions(
     }
 
     const duelRng = makeSubRng(world, `duel:${challenger.id}:${target.id}:${Math.floor(mission.expiresSec)}`);
-    const blessBonus = mission.blessedByAspect ? 2 : 0;
+    const challengerBlessBonus =
+      mission.blessedByAspect && (!mission.blessedAgentId || mission.blessedAgentId === challenger.id)
+        ? 2
+        : 0;
+    const targetBlessBonus =
+      mission.blessedByAspect && mission.blessedAgentId === target.id ? 2 : 0;
 
     if ((challenger.combatCooldown ?? 0) <= 0 && !target.unconscious && target.alive) {
       resolveAgentVsAgentAttack(
@@ -737,8 +788,8 @@ export function stepVendettaMissions(
         duelRng,
         {
           isDuel: true,
-          extraAttackBonus: blessBonus,
-          extraDamageBonus: blessBonus,
+          extraAttackBonus: challengerBlessBonus,
+          extraDamageBonus: challengerBlessBonus,
         },
         emitEvent
       );
@@ -753,8 +804,8 @@ export function stepVendettaMissions(
         duelRng,
         {
           isDuel: true,
-          extraAttackBonus: blessBonus,
-          extraDamageBonus: blessBonus,
+          extraAttackBonus: targetBlessBonus,
+          extraDamageBonus: targetBlessBonus,
         },
         emitEvent
       );
@@ -768,8 +819,10 @@ export function stepVendettaMissions(
       if (challenger.clanId && target.clanId && challenger.clanId !== target.clanId) {
         adjustClanRelation(world, challenger.clanId, target.clanId, 10, 'duel');
       }
-      challenger.vendettaMission = undefined;
-      winner.actionLabel = `Venceu duelo contra ${loser.name}`;
+      clearVendettaMission(challenger);
+      if (winner.alive && !winner.unconscious) {
+        winner.actionLabel = `Venceu duelo contra ${loser.name}`;
+      }
       emitEvent?.(
         'clan',
         `${winner.name} venceu o duelo de vingança contra ${loser.name}!`,
@@ -985,6 +1038,34 @@ export function tryDesecrateNearbyRivalStatue(
   return false;
 }
 
+function clearPendingDesecrationIfNoActiveForPair(
+  world: WorldState,
+  desecratorVillageId: string
+): void {
+  if (!world.diplomacy) return;
+  const statues = world.lostGodStatues ?? [];
+  const today = world.time.totalDays;
+  for (const rel of Object.values(world.diplomacy)) {
+    if (rel.pendingSacredReason !== 'desecration') continue;
+    if (rel.villageAId !== desecratorVillageId && rel.villageBId !== desecratorVillageId) continue;
+    const victimVillageId =
+      rel.villageAId === desecratorVillageId ? rel.villageBId : rel.villageAId;
+    const victimV = world.villages.find((v) => v.id === victimVillageId);
+    const hasAnotherActiveDesecration = statues.some(
+      (st) =>
+        st.desecratedByVillageId === desecratorVillageId &&
+        (st.desecratedUntilDay ?? 0) > today &&
+        (st.discoveredByVillageIds.includes(victimVillageId) ||
+          (victimV?.primaryFaith && st.aspect === victimV.primaryFaith))
+    );
+    if (!hasAnotherActiveDesecration) {
+      delete rel.pendingSacredCouncilReview;
+      delete rel.pendingSacredVillageId;
+      delete rel.pendingSacredReason;
+    }
+  }
+}
+
 /**
  * Purifica uma estátua profanada por ação do Profeta sagrado de uma vila veneradora.
  */
@@ -995,13 +1076,25 @@ export function tryPurifyStatueByProphet(
   emitEvent?: WarfareEventEmitter
 ): boolean {
   if (!statue.desecratedByVillageId) return false;
-  if (!prophet.alive || !isSacredProphet(prophet) || !prophet.villageId) return false;
+  if (
+    !prophet.alive ||
+    prophet.unconscious ||
+    prophet.inDungeonId ||
+    prophet.captiveInStructureId ||
+    !isSacredProphet(prophet) ||
+    !prophet.villageId
+  ) {
+    return false;
+  }
+  if (prophet.prophet?.aspect !== statue.aspect) return false;
   if (!statue.discoveredByVillageIds.includes(prophet.villageId)) return false;
   if (statue.desecratedByVillageId === prophet.villageId) return false;
 
+  const prevDesecratorId = statue.desecratedByVillageId;
   delete statue.desecratedByVillageId;
   delete statue.desecratedDay;
   delete statue.desecratedUntilDay;
+  clearPendingDesecrationIfNoActiveForPair(world, prevDesecratorId);
 
   const village = world.villages.find((v) => v.id === prophet.villageId);
   if (village) {
@@ -1045,7 +1138,16 @@ export function stepStatuePurificationByProphets(
     if (!s.desecratedByVillageId) continue;
     for (let j = 0; j < world.agents.length; j++) {
       const a = world.agents[j];
-      if (!a.alive || !isSacredProphet(a)) continue;
+      if (
+        !a.alive ||
+        a.unconscious ||
+        a.inDungeonId ||
+        a.captiveInStructureId ||
+        !isSacredProphet(a) ||
+        a.prophet?.aspect !== s.aspect
+      ) {
+        continue;
+      }
       if (Math.hypot(a.x - s.x, a.y - s.y) <= STATUE_PURIFICATION_RADIUS) {
         if (tryPurifyStatueByProphet(world, s, a, emitEvent)) {
           break;
@@ -1068,9 +1170,11 @@ export function expireDesecratedStatuesDaily(
     const s = statues[i];
     if (!s.desecratedByVillageId) continue;
     if (world.time.totalDays >= (s.desecratedUntilDay ?? 0)) {
+      const prevDesecratorId = s.desecratedByVillageId;
       delete s.desecratedByVillageId;
       delete s.desecratedDay;
       delete s.desecratedUntilDay;
+      clearPendingDesecrationIfNoActiveForPair(world, prevDesecratorId);
       expired++;
       emitEvent?.(
         'discovery',
@@ -1096,9 +1200,11 @@ export function igniteClanBloodFeud(
     return world.agents.some((a) => a.alive && a.species === 'human' && a.clanId === c.id);
   });
 
-  let clanA = opts?.clanAId ? getClanById(world, opts.clanAId) : activeClans[0] ?? null;
-  let clanB = opts?.clanBId
-    ? getClanById(world, opts.clanBId)
+  const clanA = opts?.clanAId
+    ? activeClans.find((c) => c.id === opts.clanAId) ?? null
+    : activeClans[0] ?? null;
+  const clanB = opts?.clanBId
+    ? activeClans.find((c) => c.id === opts.clanBId) ?? null
     : activeClans.find((c) => c.id !== clanA?.id) ?? null;
 
   if (!clanA || !clanB || clanA.id === clanB.id || clanA.extinct || clanB.extinct) {

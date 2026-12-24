@@ -113,7 +113,7 @@ export function ChronicleBookModal({
 
   return (
     <div
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[#1D1611]/65 p-2.5 sm:p-4 backdrop-blur-[2px]"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[#1D1611]/65 p-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-[max(0.625rem,env(safe-area-inset-bottom))] pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] sm:p-4 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="chronicle-book-title"

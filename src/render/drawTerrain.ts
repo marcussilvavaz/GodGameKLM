@@ -104,7 +104,7 @@ function getLoadedTerrainTexture(key: TerrainTextureKey): HTMLImageElement | nul
   if (existing) return existing;
 
   const retryInfo = terrainTextureRetries.get(key);
-  if (retryInfo && (retryInfo.count >= 3 || Date.now() < retryInfo.nextRetryAt)) {
+  if (retryInfo && Date.now() < retryInfo.nextRetryAt) {
     return null;
   }
 
@@ -127,9 +127,10 @@ function getLoadedTerrainTexture(key: TerrainTextureKey): HTMLImageElement | nul
       requestedTerrainTextures.delete(key);
       const prev = terrainTextureRetries.get(key);
       const count = (prev?.count ?? 0) + 1;
+      const backoffMs = Math.min(30000, 1500 * Math.pow(2, Math.min(count - 1, 5)));
       terrainTextureRetries.set(key, {
         count,
-        nextRetryAt: Date.now() + Math.min(30000, 1500 * Math.pow(2, count - 1)),
+        nextRetryAt: Date.now() + backoffMs,
       });
     };
     img.onload = () => {
@@ -3163,6 +3164,69 @@ export function drawTerrain(
   drawTerritorialBorders(ctx, world, viewBounds);
 }
 
+interface TerritorialBorderCacheEntry {
+  chunksSnapshot: string[];
+  /** Segmentos externos pré-calculados em grupos de 4: [x0, y0, x1, y1, ...] */
+  edges: number[];
+}
+
+const territorialBorderCacheByVillage = new Map<string, TerritorialBorderCacheEntry>();
+
+export function clearTerritorialBorderCache(): void {
+  territorialBorderCacheByVillage.clear();
+}
+
+function getCachedTerritorialBorderEdges(villageId: string, chunks: string[]): number[] {
+  const existing = territorialBorderCacheByVillage.get(villageId);
+  if (existing && existing.chunksSnapshot.length === chunks.length) {
+    let same = true;
+    for (let i = 0; i < chunks.length; i++) {
+      if (existing.chunksSnapshot[i] !== chunks[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) {
+      return existing.edges;
+    }
+  }
+
+  const owned = new Set(chunks);
+  const edges: number[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const parts = chunks[i].split(',');
+    if (parts.length !== 2) continue;
+    const col = Number(parts[0]);
+    const row = Number(parts[1]);
+    if (!Number.isFinite(col) || !Number.isFinite(row)) continue;
+
+    const x0 = col * CHUNK_WIDTH + 6;
+    const y0 = row * CHUNK_HEIGHT + 6;
+    const x1 = (col + 1) * CHUNK_WIDTH - 6;
+    const y1 = (row + 1) * CHUNK_HEIGHT - 6;
+
+    // Apenas arestas externas (onde o vizinho não pertence à mesma vila)
+    if (!owned.has(`${col},${row - 1}`)) {
+      edges.push(x0, y0, x1, y0);
+    }
+    if (!owned.has(`${col + 1},${row}`)) {
+      edges.push(x1, y0, x1, y1);
+    }
+    if (!owned.has(`${col},${row + 1}`)) {
+      edges.push(x0, y1, x1, y1);
+    }
+    if (!owned.has(`${col - 1},${row}`)) {
+      edges.push(x0, y0, x0, y1);
+    }
+  }
+
+  territorialBorderCacheByVillage.set(villageId, {
+    chunksSnapshot: chunks.slice(),
+    edges,
+  });
+  return edges;
+}
+
 function drawTerritorialBorders(
   ctx: CanvasRenderingContext2D,
   world: WorldState,
@@ -3187,41 +3251,27 @@ function drawTerritorialBorders(
     // Só desenha fronteira discreta quando a vila expandiu além de 1 chunk ou quando há múltiplas vilas
     if (world.villages.length === 1 && chunks.length <= 1) continue;
 
-    const owned = new Set(chunks);
+    const edges = getCachedTerritorialBorderEdges(village.id, chunks);
+    if (edges.length === 0) continue;
+
     ctx.strokeStyle = getVillageRealmIdentity(village, world.villages).borderRgba;
     ctx.beginPath();
 
-    for (let i = 0; i < chunks.length; i++) {
-      const parts = chunks[i].split(',');
-      if (parts.length !== 2) continue;
-      const col = Number(parts[0]);
-      const row = Number(parts[1]);
-      if (!Number.isFinite(col) || !Number.isFinite(row)) continue;
-
-      const x0 = col * CHUNK_WIDTH + 6;
-      const y0 = row * CHUNK_HEIGHT + 6;
-      const x1 = (col + 1) * CHUNK_WIDTH - 6;
-      const y1 = (row + 1) * CHUNK_HEIGHT - 6;
-
-      if (x1 < vLeft || x0 > vRight || y1 < vTop || y0 > vBottom) continue;
-
-      // Apenas arestas externas (onde o vizinho não pertence à mesma vila)
-      if (!owned.has(`${col},${row - 1}`)) {
-        ctx.moveTo(x0, y0);
-        ctx.lineTo(x1, y0);
+    for (let i = 0; i < edges.length; i += 4) {
+      const x0 = edges[i];
+      const y0 = edges[i + 1];
+      const x1 = edges[i + 2];
+      const y1 = edges[i + 3];
+      if (
+        Math.max(x0, x1) < vLeft ||
+        Math.min(x0, x1) > vRight ||
+        Math.max(y0, y1) < vTop ||
+        Math.min(y0, y1) > vBottom
+      ) {
+        continue;
       }
-      if (!owned.has(`${col + 1},${row}`)) {
-        ctx.moveTo(x1, y0);
-        ctx.lineTo(x1, y1);
-      }
-      if (!owned.has(`${col},${row + 1}`)) {
-        ctx.moveTo(x0, y1);
-        ctx.lineTo(x1, y1);
-      }
-      if (!owned.has(`${col - 1},${row}`)) {
-        ctx.moveTo(x0, y0);
-        ctx.lineTo(x0, y1);
-      }
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
     }
 
     ctx.stroke();

@@ -306,9 +306,16 @@ test('v0.40.0 (4): Guerra Santa soberana fura trégua, sobrevive tick + save/loa
   assert.equal(loadedRel.holyWarReason, 'divine_decree');
   assert.equal(loadedRel.holyWarInitiatorId, vA.id);
 
-  // Comportamento honesto documentado: war_raid em trânsito pode não persistir após reload
+  // v0.40.2: war_raid em trânsito com alvo válido deve persistir após save/load (zero-RNG)
   const raidsAfterLoad = loaded.agents.filter((a) => a.diplomaticMission?.kind === 'war_raid');
-  assert.ok(Array.isArray(raidsAfterLoad), 'Estado pós-load deve permanecer consistente');
+  assert.ok(
+    raidsAfterLoad.length >= 2,
+    `war_raid em trânsito deve persistir após reload (obtido ${raidsAfterLoad.length})`
+  );
+  assert.ok(
+    raidsAfterLoad.every((a) => a.diplomaticMission?.targetVillageId === vB.id),
+    'war_raid persistido deve apontar para a vila alvo válida'
+  );
 
   // Paz forçada limpa holyWar* e aborta incursões ativas
   const peaceRes = forceDiplomaticState(world, vA.id, vB.id, 'neutral', { truceDays: 6 });

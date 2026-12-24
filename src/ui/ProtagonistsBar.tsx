@@ -24,6 +24,7 @@ export interface ProtagonistSummary {
   name: string;
   alive: boolean;
   isInsideHouse: boolean;
+  isResting?: boolean;
   health: number;
   inDanger: boolean;
   tunicColor: string;
@@ -139,7 +140,7 @@ export function ProtagonistsBar({
                     ? `Acompanhar ${p.name}`
                     : `${p.name} (In memoriam)`
               }
-              className="flex items-center gap-1.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934] rounded-sm"
+              className="flex min-h-[36px] sm:min-h-0 items-center gap-1.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934] rounded-sm"
             >
               {p.crest ? (
                 <ClanCrestSvg crest={p.crest} size={15} title={p.name} />
@@ -179,7 +180,7 @@ export function ProtagonistsBar({
                 ) : p.isInsideHouse ? (
                   <span className="mt-0.5 flex items-center gap-0.5 whitespace-nowrap text-[9.5px] font-medium text-[#527446]">
                     <Home className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                    <span>Em casa · zZ</span>
+                    <span>{p.isResting ? 'Em casa · zZ' : 'Em casa'}</span>
                   </span>
                 ) : (
                   <div
@@ -208,10 +209,12 @@ export function ProtagonistsBar({
                 }}
                 aria-label={`${p.unreadCount} alertas no diário de ${p.name}`}
                 data-testid={`protagonist-alert-${p.id}`}
-                className="flex h-4 min-w-4 items-center justify-center gap-0.5 rounded-full bg-[#C25934] px-1 text-[9.5px] font-bold text-[#FFFDF8] tabular-nums animate-pulse cursor-pointer focus-visible:outline-2 focus-visible:outline-[#3B2F24]"
+                className="flex h-9 min-w-9 -my-2 -mr-1.5 sm:my-0 sm:mr-0 sm:h-5 sm:min-w-5 shrink-0 items-center justify-center cursor-pointer focus-visible:outline-2 focus-visible:outline-[#3B2F24]"
               >
-                <Bell className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                <span>{p.unreadCount}</span>
+                <span className="flex h-4 min-w-4 items-center justify-center gap-0.5 rounded-full bg-[#C25934] px-1 text-[9.5px] font-bold text-[#FFFDF8] tabular-nums animate-pulse">
+                  <Bell className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                  <span>{p.unreadCount}</span>
+                </span>
               </button>
             )}
 

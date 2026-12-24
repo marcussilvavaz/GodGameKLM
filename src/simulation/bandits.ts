@@ -464,26 +464,44 @@ export function updateBanditCampsDaily(
   for (const camp of world.banditCamps) {
     if (camp.state !== 'active') continue;
     const alive = getBanditsOfCamp(world, camp.id, true);
-    if (alive.length === 0) {
+    if (alive.length === 0 || alive.length === 1) {
       camp.state = 'destroyed';
       camp.destroyedDay = today;
       world.lastBanditRespawnDay = today;
-      // Remove tendas abandonadas do acampamento destruído
+      // Remove tendas abandonadas do acampamento destruído/dissolvido
       world.structures = world.structures.filter((s) => !(s.kind === 'bandit_tent' && s.villageId === camp.id));
-      emitEvent?.('raid', `O ${camp.name} foi desmantelado e seus salteadores fugiram da região!`, {
-        x: camp.centerX,
-        y: camp.centerY,
-      });
+      for (const lone of alive) {
+        clearBanditTransientState(lone);
+        lone.alive = false;
+        lone.vx = 0;
+        lone.vy = 0;
+      }
+      emitEvent?.(
+        'raid',
+        alive.length === 1
+          ? `Sem forças para manter o bando, o último sobrevivente do ${camp.name} abandonou o acampamento e fugiu da região.`
+          : `O ${camp.name} foi desmantelado e seus salteadores fugiram da região!`,
+        {
+          x: camp.centerX,
+          y: camp.centerY,
+        }
+      );
     } else {
       activeCount++;
+      // Reorganização diária do bando sobrevivente (>= 2): reajusta baseline para sair do recuo eterno
+      if (camp.initialBandSize > alive.length) {
+        camp.initialBandSize = alive.length;
+      }
       // Recuperação leve de HP no acampamento durante a virada do dia
       for (const b of alive) {
         if (b.hp < b.maxHp) {
           b.hp = Math.min(b.maxHp, b.hp + Math.ceil(b.maxHp * 0.25));
           syncAgentHealthPct(b);
         }
-        if (b.banditState === 'retreating' && alive.length >= 2) {
+        if (b.banditState === 'retreating' && b.hp > b.maxHp * 0.22) {
           b.banditState = 'patrolling';
+          b.action = 'wandering';
+          b.actionLabel = 'Patrulhando a área';
         }
       }
     }
@@ -574,14 +592,34 @@ export function tryMigrateNomadicBanditCamp(
     tents[0].y = nextSite.y;
   }
   if (tents[1]) {
-    const t2x = nextSite.x + 88;
-    const t2y = nextSite.y + 30;
-    if (!isPointInWater(t2x, t2y, world.map, 45)) {
-      tents[1].x = t2x;
-      tents[1].y = t2y;
-    } else {
-      tents[1].x = nextSite.x - 76;
-      tents[1].y = nextSite.y + 22;
+    const otherStructures = world.structures.filter((s) => s.id !== tents[1].id);
+    const candidateOffsets: ReadonlyArray<[number, number]> = [
+      [88, 30],
+      [-76, 22],
+      [76, -30],
+      [-76, -30],
+      [0, 82],
+      [0, -82],
+    ];
+    let placedTent2 = false;
+    for (const [ox, oy] of candidateOffsets) {
+      const cx = nextSite.x + ox;
+      const cy = nextSite.y + oy;
+      if (
+        !isPointInWater(cx, cy, world.map, 45) &&
+        !overlapsBuiltObjects(cx, cy, 'bandit_tent', otherStructures, world.farmPlots)
+      ) {
+        clearNaturalObstaclesInFootprint(world, cx, cy, 'bandit_tent');
+        tents[1].x = cx;
+        tents[1].y = cy;
+        placedTent2 = true;
+        break;
+      }
+    }
+    if (!placedTent2) {
+      // Remove 2ª tenda se nenhum ponto seco e livre existir no novo pouso
+      world.structures = world.structures.filter((s) => s.id !== tents[1].id);
+      camp.tentIds = camp.tentIds.filter((id) => id !== tents[1].id);
     }
   }
 
@@ -712,15 +750,34 @@ export function attemptBanditExtortion(
   victim: Agent,
   camp: BanditCamp | null
 ): 'paid' | 'fight' {
+  // Revalida elegibilidade física e distância antes de cobrar moedas
+  if (
+    !victim.alive ||
+    victim.unconscious ||
+    victim.species !== 'human' ||
+    victim.lifeStage === 'child' ||
+    victim.lifeStage === 'youth' ||
+    victim.isInsideHouse ||
+    victim.captiveInStructureId ||
+    victim.action === 'captive' ||
+    victim.inDungeonId ||
+    Math.hypot(victim.x - bandit.x, victim.y - bandit.y) > BANDIT_AGGRO_RADIUS
+  ) {
+    return 'fight';
+  }
   const nearbyArmedDefenders = world.agents.filter(
     (a) =>
       a.alive &&
+      !a.unconscious &&
       a.id !== victim.id &&
       a.species === 'human' &&
       a.lifeStage !== 'child' &&
       a.lifeStage !== 'youth' &&
       a.personality !== 'Pacífico' &&
       !a.isInsideHouse &&
+      !a.captiveInStructureId &&
+      a.action !== 'captive' &&
+      !a.inDungeonId &&
       a.needs.health > 40 &&
       Math.hypot(a.x - victim.x, a.y - victim.y) <= 180
   );
@@ -860,9 +917,31 @@ export function tryBanditAmbushCaravan(
   }
 
   const demandedToll = 12;
-  // Se não houver escolta e a caravana tiver moedas, exige pedágio (não mata automaticamente)
+  // Se não houver escolta e a caravana tiver moedas, conclui o pedágio pacificamente
   if (caravan && !caravan.escortPartyId && caravan.coins >= demandedToll) {
-    return { bandits: chosen, demandedToll, paid: false };
+    caravan.coins -= demandedToll;
+    chosen[0].coins += demandedToll;
+    const camp = (world.banditCamps ?? []).find((c) => c.id === chosen[0].banditCampId);
+    if (camp) {
+      camp.plunder += demandedToll;
+      camp.lastExtortDay = world.time.totalDays;
+    }
+    for (const b of chosen) {
+      b.banditExtortCooldownUntilDay = world.time.totalDays + 1;
+      b.banditState = 'retreating';
+      b.action = 'retreating';
+      b.actionLabel = 'Recuando com o pedágio';
+      b.speech = { text: 'Pedágio da estrada pago! Sigam viagem.', timer: 3.6, priority: 6 };
+      clearBanditTransientState(b);
+    }
+    return { bandits: chosen, demandedToll, paid: true };
+  }
+  // Com escolta ou sem moedas suficientes: emboscada hostil imediata
+  for (const b of chosen) {
+    b.banditState = 'fighting';
+    b.action = 'raiding';
+    b.actionLabel = 'Emboscar caravana';
+    b.speech = { text: 'Então vamos tomar à força!', timer: 3.4, priority: 6 };
   }
   return { bandits: chosen, demandedToll, paid: false };
 }
@@ -985,8 +1064,14 @@ export function stepBanditWorld(
         const nearbyVictim = world.agents.find(
           (a) =>
             a.alive &&
+            !a.unconscious &&
             a.species === 'human' &&
+            a.lifeStage !== 'child' &&
+            a.lifeStage !== 'youth' &&
             !a.isInsideHouse &&
+            !a.captiveInStructureId &&
+            a.action !== 'captive' &&
+            !a.inDungeonId &&
             Math.hypot(a.x - bandit.x, a.y - bandit.y) <= BANDIT_AGGRO_RADIUS
         );
         if (!nearbyVictim) {
@@ -998,10 +1083,23 @@ export function stepBanditWorld(
         session = extortSessionByBandit.get(bandit)!;
       }
 
-      const victim = world.agents.find((a) => a.id === session!.targetId && a.alive && !a.isInsideHouse);
+      const victim = world.agents.find(
+        (a) =>
+          a.id === session!.targetId &&
+          a.alive &&
+          !a.unconscious &&
+          a.lifeStage !== 'child' &&
+          a.lifeStage !== 'youth' &&
+          !a.isInsideHouse &&
+          !a.captiveInStructureId &&
+          a.action !== 'captive' &&
+          !a.inDungeonId &&
+          Math.hypot(a.x - bandit.x, a.y - bandit.y) <= BANDIT_AGGRO_RADIUS
+      );
       if (!victim) {
         extortSessionByBandit.delete(bandit);
         bandit.banditState = 'patrolling';
+        bandit.action = 'wandering';
         continue;
       }
       bandit.facing = victim.x >= bandit.x ? 1 : -1;
@@ -1134,8 +1232,14 @@ export function stepBanditWorld(
           const h = world.agents[i];
           if (
             h.alive &&
+            !h.unconscious &&
             h.species === 'human' &&
+            h.lifeStage !== 'child' &&
+            h.lifeStage !== 'youth' &&
             !h.isInsideHouse &&
+            !h.captiveInStructureId &&
+            h.action !== 'captive' &&
+            !h.inDungeonId &&
             h.personality !== 'Pacífico' &&
             Math.hypot(h.x - bandit.x, h.y - bandit.y) <= 140
           ) {
@@ -1332,11 +1436,20 @@ export function stepBanditWorld(
     if (!bandit.targetPos || Math.hypot(bandit.targetPos.x - bandit.x, bandit.targetPos.y - bandit.y) < 18) {
       const originX = camp?.centerX ?? bandit.x;
       const originY = camp?.centerY ?? bandit.y;
-      const angle = rng() * Math.PI * 2;
-      const radius = 60 + rng() * 140;
-      const tx = Math.max(200, Math.min(world.map.width - 200, originX + Math.cos(angle) * radius));
-      const ty = Math.max(MOUNTAIN_BAND_Y + 120, Math.min(world.map.height - 200, originY + Math.sin(angle) * radius));
-      bandit.targetPos = { x: Math.round(tx), y: Math.round(ty) };
+      let chosenX = Math.round(originX);
+      let chosenY = Math.round(originY);
+      for (let tries = 0; tries < 8; tries++) {
+        const angle = rng() * Math.PI * 2;
+        const radius = 60 + rng() * 140;
+        const tx = Math.max(200, Math.min(world.map.width - 200, originX + Math.cos(angle) * radius));
+        const ty = Math.max(MOUNTAIN_BAND_Y + 120, Math.min(world.map.height - 200, originY + Math.sin(angle) * radius));
+        if (!isPointInWater(tx, ty, world.map, 18)) {
+          chosenX = Math.round(tx);
+          chosenY = Math.round(ty);
+          break;
+        }
+      }
+      bandit.targetPos = { x: chosenX, y: chosenY };
     }
     moveBanditToward(world, bandit, bandit.targetPos.x, bandit.targetPos.y, 26, dt);
   }

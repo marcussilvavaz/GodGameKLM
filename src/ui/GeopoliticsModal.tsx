@@ -22,6 +22,7 @@ import { ClanCrestSvg } from './ClanCrestSvg';
 export interface GeopoliticsModalProps {
   isOpen: boolean;
   world: WorldState | null;
+  worldEpoch?: number;
   initialTab?: 'clans' | 'kingdoms';
   onClose: () => void;
   onSelectClan?: (clan: Clan) => void;
@@ -39,6 +40,7 @@ const DIPLOMATIC_STATE_META: Record<DiplomaticState, { label: string; colorClass
 export const GeopoliticsModal = memo(function GeopoliticsModal({
   isOpen,
   world,
+  worldEpoch = 0,
   initialTab = 'clans',
   onClose,
   onSelectClan,
@@ -48,6 +50,23 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
   const [mobileTab, setMobileTab] = useState<'clans' | 'kingdoms'>(initialTab);
   const [villageFilterId, setVillageFilterId] = useState<string>('all');
   const [expandedDiaryVillageId, setExpandedDiaryVillageId] = useState<string | null>(null);
+
+  const villages = world?.villages ?? [];
+  const effectiveVillageFilterId =
+    villageFilterId === 'all' || villages.some((v) => v.id === villageFilterId)
+      ? villageFilterId
+      : 'all';
+
+  useEffect(() => {
+    setVillageFilterId('all');
+    setExpandedDiaryVillageId(null);
+  }, [worldEpoch]);
+
+  useEffect(() => {
+    if (villageFilterId !== 'all' && !villages.some((v) => v.id === villageFilterId)) {
+      setVillageFilterId('all');
+    }
+  }, [villageFilterId, villages]);
 
   useEffect(() => {
     if (isOpen) {
@@ -72,13 +91,12 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
   const activeClans = useMemo(() => {
     if (!world) return [];
     return getActiveClans(world).filter((c) => {
-      if (villageFilterId === 'all') return true;
+      if (effectiveVillageFilterId === 'all') return true;
       const vid = c.villageId ?? world.villages[0]?.id;
-      return vid === villageFilterId;
+      return vid === effectiveVillageFilterId;
     });
-  }, [world, villageFilterId]);
+  }, [world, effectiveVillageFilterId]);
 
-  const villages = world?.villages ?? [];
   const caravans = world?.interVillageCaravans ?? [];
 
   if (!isOpen || !world) return null;
@@ -93,7 +111,7 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
         {villages.length > 1 && (
           <select
             aria-label="Filtrar clãs por vila"
-            value={villageFilterId}
+            value={effectiveVillageFilterId}
             onChange={(e) => setVillageFilterId(e.target.value)}
             className="min-h-[44px] lg:min-h-[36px] rounded-md border border-[#C9B390] bg-[#FAF5E8] px-2 py-1 text-[11px] font-semibold text-[#2D241E]"
           >
@@ -115,7 +133,7 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
         <div className="space-y-2">
           {activeClans.map((clan) => {
             const members = getLivingClanMembers(world, clan.id);
-            const leader = world.agents.find((a) => a.id === clan.leaderId);
+            const leader = world.agents.find((a) => a.id === clan.leaderId && a.alive);
             const cohesion = getClanCohesion(world, clan);
             const village = villages.find((v) => v.id === (clan.villageId ?? villages[0]?.id));
             const originClan = clan.originClanId
@@ -565,7 +583,7 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end lg:items-center justify-center bg-black/50 p-2 lg:p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-end lg:items-center justify-center bg-black/50 p-2 pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.5rem,env(safe-area-inset-bottom))] pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] lg:p-4 backdrop-blur-[1px]"
       role="dialog"
       aria-modal="true"
       aria-label="Painel de Clãs e Geopolítica"

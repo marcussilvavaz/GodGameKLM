@@ -78,21 +78,27 @@ export async function requestPrayerReplyAsync(
   world: WorldState,
   prayer: PrayerRequest,
   rawPlayerMessage: string,
-  shortcutId?: PrayerShortcutId
+  shortcutId?: PrayerShortcutId,
+  options?: { signal?: AbortSignal }
 ): Promise<PrayerReplyServiceResult> {
   const playerMessage = rawPlayerMessage.trim().slice(0, PRAYER_MAX_MESSAGE_LENGTH);
   const offlineFallback = buildOfflinePrayerReply(prayer, playerMessage, shortcutId);
 
-  if (typeof fetch !== 'function' || getWorldRules(world).aiChatterEnabled === false) {
+  if (
+    typeof fetch !== 'function' ||
+    getWorldRules(world).aiChatterEnabled === false ||
+    options?.signal?.aborted
+  ) {
     return { reply: offlineFallback, source: 'offline' };
   }
 
   const agent = world.agents.find((a) => a.id === prayer.agentId);
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer =
-    controller && typeof window !== 'undefined'
-      ? window.setTimeout(() => controller.abort(), PRAYER_API_TIMEOUT_MS)
-      : null;
+  const onExternalAbort = () => controller?.abort();
+  options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = controller
+    ? globalThis.setTimeout(() => controller.abort(), PRAYER_API_TIMEOUT_MS)
+    : null;
 
   try {
     const resp = await fetch('/api/ai/prayer-reply', {
@@ -114,7 +120,7 @@ export async function requestPrayerReplyAsync(
       }),
     });
 
-    if (!resp.ok) {
+    if (options?.signal?.aborted || !resp.ok) {
       return { reply: offlineFallback, source: 'offline' };
     }
 
@@ -125,7 +131,7 @@ export async function requestPrayerReplyAsync(
       reply?: unknown;
     };
 
-    if (!payload?.ok) {
+    if (options?.signal?.aborted || !payload?.ok) {
       return { reply: offlineFallback, source: 'offline' };
     }
 
@@ -143,8 +149,9 @@ export async function requestPrayerReplyAsync(
   } catch {
     return { reply: offlineFallback, source: 'offline' };
   } finally {
-    if (timer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(timer);
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
     }
+    options?.signal?.removeEventListener('abort', onExternalAbort);
   }
 }

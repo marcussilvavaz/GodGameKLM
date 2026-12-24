@@ -365,7 +365,7 @@ test('6. v0.29.0c: Bandido em extorting não é atacado prematuramente e após p
   assert.ok(camp);
   const bandit = world.agents.find((a) => a.species === 'bandit' && a.banditCampId === camp!.id)!;
   const humans = world.agents.filter((a) => a.species === 'human' && a.alive);
-  const victim = humans[0];
+  const victim = humans.find((a) => a.lifeStage === 'adult')!;
   victim.x = world.villages[0].centerX;
   victim.y = world.villages[0].centerY;
   victim.coins = 25;
@@ -375,9 +375,10 @@ test('6. v0.29.0c: Bandido em extorting não é atacado prematuramente e após p
   victim.isInsideHouse = false;
 
   // Afasta os demais humanos para testar pagamento real de pedágio
-  for (let i = 1; i < humans.length; i++) {
-    humans[i].x = world.villages[0].centerX + 420;
-    humans[i].y = world.villages[0].centerY;
+  for (const other of humans) {
+    if (other.id === victim.id) continue;
+    other.x = world.villages[0].centerX + 420;
+    other.y = world.villages[0].centerY;
   }
 
   bandit.x = victim.x + 60;

@@ -496,7 +496,18 @@ export function castWhisperInduceMeeting(
       message: 'Apenas habitantes vivos podem participar de encontros.',
     };
   }
-  if (agent.inDungeonId || agent.captiveInStructureId) {
+  const isUnavailableForMeeting = (ag: Agent): boolean =>
+    Boolean(
+      ag.inDungeonId ||
+      ag.captiveInStructureId ||
+      ag.action === 'captive' ||
+      ag.unconscious ||
+      ag.partyId ||
+      ag.diplomaticMission ||
+      ag.vendettaMission
+    );
+
+  if (isUnavailableForMeeting(agent)) {
     return {
       ok: false,
       kind: 'whisper',
@@ -515,7 +526,11 @@ export function castWhisperInduceMeeting(
 
   if (agent.partnerId) {
     const partner = world.agents.find(
-      (p) => p.id === agent.partnerId && p.alive && p.species === agent.species
+      (p) =>
+        p.id === agent.partnerId &&
+        p.alive &&
+        p.species === agent.species &&
+        !isUnavailableForMeeting(p)
     );
     if (partner && !isExtremeRival(agent, partner)) {
       companion = partner;
@@ -525,7 +540,7 @@ export function castWhisperInduceMeeting(
   if (!companion) {
     const candidates = world.agents.filter((other) => {
       if (other.id === agent.id || !other.alive) return false;
-      if (other.inDungeonId || other.captiveInStructureId) return false;
+      if (isUnavailableForMeeting(other)) return false;
       if (other.species !== agent.species) return false;
       if (agent.species === 'goblin' && other.goblinCampId !== agent.goblinCampId) return false;
       if (isExtremeRival(agent, other)) return false;
@@ -851,6 +866,7 @@ export function castMapControlledStorm(
   for (const agent of world.agents) {
     if (
       !agent.alive ||
+      agent.unconscious ||
       agent.isInsideHouse ||
       agent.inDungeonId ||
       agent.captiveInStructureId ||
@@ -940,18 +956,42 @@ export function summonDivineCreature(
   const rand = rng ?? getDivineRng(world, 73);
   let pos = clampWorldPoint(world, wx, wy);
 
-  // Evita spawn dentro de lagos profundos ou rio
+  // Evita spawn dentro de lagos profundos ou rio buscando em raios crescentes;
+  // se não encontrar terreno seco, retorna falha controlada sem gastar Fé.
   if (isPointInWater(pos.x, pos.y, world.map, 16)) {
-    const angles = [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5, Math.PI * 0.25, Math.PI * 0.75];
-    for (const a of angles) {
-      const candX = pos.x + Math.cos(a) * 64;
-      const candY = pos.y + Math.sin(a) * 64;
-      if (!isPointInWater(candX, candY, world.map, 14)) {
-        pos = clampWorldPoint(world, candX, candY);
-        break;
+    const radii = [64, 112, 176, 256, 352, 464];
+    const angleSteps = 16;
+    let foundDry = false;
+    for (let ri = 0; ri < radii.length && !foundDry; ri++) {
+      const r = radii[ri];
+      for (let ai = 0; ai < angleSteps; ai++) {
+        const a = (ai / angleSteps) * Math.PI * 2;
+        const cand = clampWorldPoint(world, pos.x + Math.cos(a) * r, pos.y + Math.sin(a) * r);
+        if (!isPointInWater(cand.x, cand.y, world.map, 16)) {
+          pos = cand;
+          foundDry = true;
+          break;
+        }
       }
     }
+    if (!foundDry) {
+      return {
+        ok: false,
+        kind: 'map',
+        blockedReason: 'invalid_terrain',
+        message: 'Não há terreno seco disponível para invocar esta criatura neste local.',
+      };
+    }
   }
+
+  const hasActiveLivingBossThreat = (): boolean =>
+    Boolean(
+      world.activeBossThreat &&
+        world.activeBossThreat.state !== 'defeated' &&
+        (world.monsters ?? []).some(
+          (m) => m.id === world.activeBossThreat?.bossId && m.state !== 'dead' && m.hp > 0
+        )
+    );
 
   const currentDay = world.time.totalDays;
 
@@ -1037,12 +1077,7 @@ export function summonDivineCreature(
     s.stateTimer = 0;
     world.monsters.push(z, s);
 
-    const hasLivingBossThreat = Boolean(
-      world.activeBossThreat &&
-        world.activeBossThreat.state !== 'defeated' &&
-        world.monsters.some((m) => m.id === world.activeBossThreat?.bossId && m.state !== 'dead' && m.hp > 0)
-    );
-    if (!hasLivingBossThreat) {
+    if (!hasActiveLivingBossThreat()) {
       world.activeBossThreat = {
         bossId: lich.id,
         species: 'lich',
@@ -1056,7 +1091,9 @@ export function summonDivineCreature(
         lastWaveDay: currentDay,
       };
     }
-    world.lastLichDay = currentDay;
+    if (!options?.ignoreCooldown) {
+      world.lastLichDay = currentDay;
+    }
 
     recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, false);
     pushVisualEffectSafe(world, { kind: 'storm_bolt', x: pos.x, y: pos.y, color: '#A855F7' });
@@ -1089,12 +1126,8 @@ export function summonDivineCreature(
   world.monsters = world.monsters ?? [];
   world.monsters.push(monster);
 
-  // Se for Chefe Tier 4 (Golem ou Dragão) e não houver ameaça ativa de chefe, registra como ameaça
-  if (
-    monster.isBoss &&
-    monster.dangerTier >= 4 &&
-    (!world.activeBossThreat || world.activeBossThreat.state === 'defeated')
-  ) {
+  // Se for Chefe Tier 4 (Golem ou Dragão) e não houver chefe vivo em activeBossThreat, registra como ameaça
+  if (monster.isBoss && monster.dangerTier >= 4 && !hasActiveLivingBossThreat()) {
     world.activeBossThreat = {
       bossId: monster.id,
       species,
@@ -1170,9 +1203,8 @@ export function summonDivineWeather(
   const currentDay = world.time.totalDays;
 
   if (
-    (kind === 'heatwave_drought' && world.divineWeather?.kind === 'fertile_rain') ||
-    ((kind === 'severe_storm' || kind === 'passing_hurricane') &&
-      world.divineWeather?.kind === 'controlled_storm')
+    world.divineWeather &&
+    (kind === 'heatwave_drought' || kind === 'severe_storm' || kind === 'passing_hurricane')
   ) {
     world.divineWeather = null;
   }
@@ -1184,7 +1216,9 @@ export function summonDivineWeather(
     intensity: 1.0,
     startedDay: currentDay,
   };
-  world.lastNaturalWeatherDay = currentDay;
+  if (!options?.ignoreCooldown) {
+    world.lastNaturalWeatherDay = currentDay;
+  }
 
   const village = world.villages[0];
   const target = village ? { x: village.centerX, y: village.centerY } : undefined;

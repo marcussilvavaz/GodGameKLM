@@ -8,7 +8,7 @@ import {
 } from '../simulation/wordOfGod';
 import { getWorldRules } from '../simulation/worldRules';
 
-const WORD_OF_GOD_API_TIMEOUT_MS = 13_000;
+const WORD_OF_GOD_API_TIMEOUT_MS = 14_500;
 
 export interface WordOfGodTranslationResult {
   plan: WordOfGodPlan;
@@ -25,7 +25,7 @@ export function createWordOfGodRequestId(): string {
 
 /**
  * Envia o decreto em texto livre + snapshot compacto (<= 3 KB) para `/api/ai/word-of-god`,
- * com timeout de 13s e fallback determinístico offline se indisponível.
+ * com timeout de 14.5s (acima do orçamento de 13.5s do servidor) e fallback determinístico offline.
  */
 export async function translateWordOfGodAsync(
   world: WorldState,
@@ -38,7 +38,8 @@ export async function translateWordOfGodAsync(
   if (
     !text ||
     typeof fetch !== 'function' ||
-    getWorldRules(world).aiChatterEnabled === false
+    getWorldRules(world).aiChatterEnabled === false ||
+    options?.signal?.aborted
   ) {
     return { plan: offlinePlan, source: 'offline' };
   }
@@ -49,9 +50,7 @@ export async function translateWordOfGodAsync(
   options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
   const timer =
-    controller && typeof window !== 'undefined'
-      ? window.setTimeout(() => controller.abort(), WORD_OF_GOD_API_TIMEOUT_MS)
-      : null;
+    controller ? globalThis.setTimeout(() => controller.abort(), WORD_OF_GOD_API_TIMEOUT_MS) : null;
 
   try {
     const resp = await fetch('/api/ai/word-of-god', {
@@ -65,7 +64,7 @@ export async function translateWordOfGodAsync(
       }),
     });
 
-    if (!resp.ok) {
+    if (options?.signal?.aborted || !resp.ok) {
       return { plan: offlinePlan, source: 'offline' };
     }
 
@@ -76,7 +75,7 @@ export async function translateWordOfGodAsync(
       plan?: unknown;
     };
 
-    if (!payload?.ok) {
+    if (options?.signal?.aborted || !payload?.ok) {
       return { plan: offlinePlan, source: 'offline' };
     }
 
@@ -95,8 +94,8 @@ export async function translateWordOfGodAsync(
   } catch {
     return { plan: offlinePlan, source: 'offline' };
   } finally {
-    if (timer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(timer);
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
     }
     options?.signal?.removeEventListener('abort', onExternalAbort);
   }

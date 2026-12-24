@@ -1490,6 +1490,16 @@ export function tryTriggerCaravanAmbush(
 
   // 1) Prioriza patrulha real de Bandidos (Passo 6B.2)
   const banditAmbush = tryBanditAmbushCaravan(world, caravan.x, caravan.y);
+  if (banditAmbush && banditAmbush.paid) {
+    caravan.ambushedDay = world.time.totalDays;
+    caravanAmbushedLegByRef.set(caravan, legIdx);
+    emitEvent?.(
+      'trade',
+      `A Caravana de ${caravan.merchantName} pagou ${banditAmbush.demandedToll} moedas de pedágio aos salteadores e seguiu viagem em segurança.`,
+      { x: caravan.x, y: caravan.y }
+    );
+    return { triggered: false, ambusherCount: 0 };
+  }
   if (banditAmbush && banditAmbush.bandits.length > 0) {
     spawned += banditAmbush.bandits.length;
   }
@@ -1701,7 +1711,9 @@ export function stepMerchantCaravan(
         (g) => Math.hypot(g.x - caravan.x, g.y - caravan.y) <= closeHostileDist + 16
       );
       const engagingBandits = nearbyBandits.filter(
-        (b) => Math.hypot(b.x - caravan.x, b.y - caravan.y) <= closeHostileDist + 24
+        (b) =>
+          b.banditState !== 'extorting' &&
+          Math.hypot(b.x - caravan.x, b.y - caravan.y) <= closeHostileDist + 24
       );
       caravan.travelerCombatCooldown = Math.max(0, (caravan.travelerCombatCooldown ?? 0) - dt);
       if (

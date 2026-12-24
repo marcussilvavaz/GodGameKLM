@@ -135,6 +135,7 @@ export function WorldMenuModal({
   onToggleDivineEye,
 }: WorldMenuModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const copySeedTimerRef = useRef<number | null>(null);
   const [activeTab, setActiveTab] = useState<WorldMenuTab>('mundo');
   const [confirmingNew, setConfirmingNew] = useState(false);
   const [newWorldStoryteller, setNewWorldStoryteller] = useState<StorytellerId>(storytellerId);
@@ -146,6 +147,15 @@ export function WorldMenuModal({
     text: string;
   } | null>(null);
   const [importing, setImporting] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (copySeedTimerRef.current !== null) {
+        window.clearTimeout(copySeedTimerRef.current);
+        copySeedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) {
@@ -172,7 +182,13 @@ export function WorldMenuModal({
     try {
       await navigator.clipboard.writeText(seedCode);
       setCopiedSeed(true);
-      setTimeout(() => setCopiedSeed(false), 2000);
+      if (copySeedTimerRef.current !== null) {
+        window.clearTimeout(copySeedTimerRef.current);
+      }
+      copySeedTimerRef.current = window.setTimeout(() => {
+        setCopiedSeed(false);
+        copySeedTimerRef.current = null;
+      }, 2000);
       setStatusMessage({ kind: 'success', text: `Semente "${seedCode}" copiada!` });
     } catch {
       setStatusMessage({ kind: 'error', text: 'Não foi possível copiar para a área de transferência.' });
@@ -225,7 +241,7 @@ export function WorldMenuModal({
 
   return (
     <div
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[#1D1611]/55 p-3 backdrop-blur-[2px]"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[#1D1611]/55 p-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="world-menu-title"
@@ -522,19 +538,30 @@ export function WorldMenuModal({
                             : 'bg-[#EDE4D0] text-[#7A6856]'
                     }`}
                   >
-                    {!macroDirectorEnabled && !aiChronicleEnabled
-                      ? 'Motor Local Offline'
-                      : macroDirector?.lastStatus === 'online'
-                        ? `Online · ${macroDirector.lastModel ?? macroDirector.lastProvider ?? 'Proxy IA'}`
-                        : macroDirector?.lastStatus === 'disabled'
-                          ? macroDirector.lastErrorReason === 'missing_key'
-                            ? 'IA Indisponível (Sem Chave)'
-                            : 'IA Desativada'
-                          : macroDirector?.lastStatus === 'cooldown'
-                            ? 'Cooldown · Fallback Local'
-                            : macroDirector?.lastStatus === 'fallback'
-                              ? 'Fallback Determinístico'
-                              : 'Aguardando 1ª Avaliação'}
+                    {(() => {
+                      const aiChatterActive = (worldRules?.aiChatterEnabled ?? DEFAULT_WORLD_RULES.aiChatterEnabled) !== false;
+                      if (!macroDirectorEnabled && !aiChronicleEnabled && !aiChatterActive) {
+                        return 'Motor Local Offline';
+                      }
+                      if (!macroDirectorEnabled) {
+                        return 'IA Parcial (Diretor Desligado)';
+                      }
+                      if (macroDirector?.lastStatus === 'online') {
+                        return `Online · ${macroDirector.lastModel ?? macroDirector.lastProvider ?? 'Proxy IA'}`;
+                      }
+                      if (macroDirector?.lastStatus === 'disabled') {
+                        return macroDirector.lastErrorReason === 'missing_key'
+                          ? 'IA Indisponível (Sem Chave)'
+                          : 'IA Desativada';
+                      }
+                      if (macroDirector?.lastStatus === 'cooldown') {
+                        return 'Cooldown · Fallback Local';
+                      }
+                      if (macroDirector?.lastStatus === 'fallback') {
+                        return 'Fallback Determinístico';
+                      }
+                      return 'Aguardando 1ª Avaliação';
+                    })()}
                   </span>
                 </div>
 
@@ -554,9 +581,21 @@ export function WorldMenuModal({
                   <div>
                     <span className="font-semibold text-[#2D241E]">Última Aplicação: </span>
                     <span className="tabular-nums">
-                      {macroDirector?.lastAppliedAtDay
-                        ? `Dia ${macroDirector.lastAppliedAtDay} (Ano ${year}, ${season})`
-                        : `Ano ${year}, ${season} (Dia ${dayOfSeason})`}
+                      {(() => {
+                        const appliedDay = macroDirector?.lastAppliedAtDay;
+                        if (typeof appliedDay === 'number' && appliedDay > 0) {
+                          const SEASONS_ORDER: Season[] = ['Primavera', 'Verão', 'Outono', 'Inverno'];
+                          const DAYS_IN_SEASON = 8;
+                          const DAYS_IN_YEAR = DAYS_IN_SEASON * SEASONS_ORDER.length;
+                          const zeroIdx = Math.max(0, Math.floor(appliedDay) - 1);
+                          const histYear = Math.floor(zeroIdx / DAYS_IN_YEAR) + 1;
+                          const histSeason =
+                            SEASONS_ORDER[Math.floor((zeroIdx % DAYS_IN_YEAR) / DAYS_IN_SEASON)] ??
+                            'Primavera';
+                          return `Dia ${appliedDay} (Ano ${histYear}, ${histSeason})`;
+                        }
+                        return `Ano ${year}, ${season} (Dia ${dayOfSeason})`;
+                      })()}
                     </span>
                   </div>
                   {macroDirector?.lastErrorReason && macroDirector.lastStatus !== 'online' && (

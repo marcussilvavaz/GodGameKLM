@@ -92,8 +92,12 @@ import {
   MAX_STALL_TENTS,
   SPECIAL_ITEM_PRICE,
 } from '../simulation/economy';
-import { getVillageCouncilFocusLabel } from '../simulation/council';
-import { getOrCreateDiplomaticRelation, RACE_PROFILES } from '../simulation/diplomacy';
+import {
+  FAITH_DISPUTE_UI_RECENCY_DAYS,
+  getVillageCouncilFocusLabel,
+} from '../simulation/council';
+import { findSacredLandDisputes, RACE_PROFILES } from '../simulation/diplomacy';
+import { getReadOnlyDiplomaticRelation } from './diplomacyView';
 import { getAgentRace, getRaceProfile } from '../simulation/races';
 import {
   getRacialHouseLabel,
@@ -2451,13 +2455,54 @@ export function InspectorPanel({
                       const shrine = (world?.structures ?? []).find(
                         (s) => s.villageId === village.id && s.kind === 'faith_shrine'
                       );
+                      const shrineDivergent = Boolean(
+                        shrine &&
+                          village.primaryFaith &&
+                          shrine.shrineAspect &&
+                          shrine.shrineAspect !== village.primaryFaith
+                      );
                       const dispute = council?.lastFaithDispute;
                       const showDispute =
                         Boolean(dispute) &&
                         Boolean(world) &&
-                        (world?.time.totalDays ?? 0) - (dispute?.day ?? -999) <= 12;
+                        (world?.time.totalDays ?? 0) - (dispute?.day ?? -999) <=
+                          FAITH_DISPUTE_UI_RECENCY_DAYS;
                       const tension = Math.max(0, Math.min(3, council?.faithTension ?? 0));
-                      if (!faithAspect && !shrine && !showDispute && tension <= 0) return null;
+                      const diplomacyEntries = Object.values(world?.diplomacy ?? {}).filter(
+                        (r) => r.villageAId === village.id || r.villageBId === village.id
+                      );
+                      const holyWarRel = diplomacyEntries.find(
+                        (r) => r.state === 'war' && r.holyWar
+                      );
+                      const pendingRel = diplomacyEntries.find(
+                        (r) =>
+                          r.pendingSacredCouncilReview &&
+                          (!r.pendingSacredVillageId || r.pendingSacredVillageId === village.id)
+                      );
+                      const recentSacredRel = diplomacyEntries.find(
+                        (r) =>
+                          r.lastSacredIncidentDay !== undefined &&
+                          (world?.time.totalDays ?? 0) - r.lastSacredIncidentDay <=
+                            FAITH_DISPUTE_UI_RECENCY_DAYS
+                      );
+                      if (
+                        !faithAspect &&
+                        !shrine &&
+                        !showDispute &&
+                        tension <= 0 &&
+                        !holyWarRel &&
+                        !pendingRel &&
+                        !recentSacredRel
+                      ) {
+                        return null;
+                      }
+                      const shrineStatusLabel = !shrine
+                        ? 'Sem santuário'
+                        : shrineDivergent && shrine.shrineAspect
+                          ? `Santuário divergente (${LOST_GOD_STATUE_CATALOG[shrine.shrineAspect].aspectLabel})`
+                          : shrine.complete
+                            ? 'Santuário ativo'
+                            : `Santuário ${Math.round(shrine.buildProgress)}%`;
                       return (
                         <div
                           className="rounded-md border border-[#E2D4B5] bg-[#FBF6EA] px-2 py-1.5 space-y-1 text-[10.5px]"
@@ -2483,12 +2528,12 @@ export function InspectorPanel({
                                   : 'Sem fé ancorada'}
                               </span>
                             </span>
-                            <span className="text-[10px] font-medium text-[#7A6856]">
-                              {shrine
-                                ? shrine.complete
-                                  ? 'Santuário ativo'
-                                  : `Santuário ${Math.round(shrine.buildProgress)}%`
-                                : 'Sem santuário'}
+                            <span
+                              className={`text-[10px] font-medium ${
+                                shrineDivergent ? 'text-[#9B3B2B]' : 'text-[#7A6856]'
+                              }`}
+                            >
+                              {shrineStatusLabel}
                             </span>
                           </div>
                           {showDispute && dispute && (
@@ -2512,37 +2557,18 @@ export function InspectorPanel({
                               </div>
                             </div>
                           )}
-                          {(() => {
-                            const diplomacyEntries = Object.values(world?.diplomacy ?? {}).filter(
-                              (r) => r.villageAId === village.id || r.villageBId === village.id
-                            );
-                            const holyWarRel = diplomacyEntries.find(
-                              (r) => r.state === 'war' && r.holyWar
-                            );
-                            const pendingRel = diplomacyEntries.find(
-                              (r) =>
-                                r.pendingSacredCouncilReview &&
-                                (!r.pendingSacredVillageId || r.pendingSacredVillageId === village.id)
-                            );
-                            const recentSacredRel = diplomacyEntries.find(
-                              (r) =>
-                                r.lastSacredIncidentDay !== undefined &&
-                                (world?.time.totalDays ?? 0) - r.lastSacredIncidentDay <= 12
-                            );
-                            if (!holyWarRel && !pendingRel && !recentSacredRel) return null;
-                            return (
-                              <div
-                                className="border-t border-[#EAE0C8] pt-1 text-[10px] font-medium text-[#7A3524] truncate"
-                                data-testid="inspector-sacred-geopolitics"
-                              >
-                                {holyWarRel
-                                  ? 'Guerra Santa ativa'
-                                  : pendingRel
-                                    ? 'Agravante sagrado · aguardando avaliação do Conselho'
-                                    : 'Tensão sagrada recente (Terra Santa/profanação)'}
-                              </div>
-                            );
-                          })()}
+                          {(holyWarRel || pendingRel || recentSacredRel) && (
+                            <div
+                              className="border-t border-[#EAE0C8] pt-1 text-[10px] font-medium text-[#7A3524] truncate"
+                              data-testid="inspector-sacred-geopolitics"
+                            >
+                              {holyWarRel
+                                ? 'Guerra Santa ativa'
+                                : pendingRel
+                                  ? 'Agravante sagrado · aguardando avaliação do Conselho'
+                                  : 'Tensão sagrada recente (Terra Santa/profanação)'}
+                            </div>
+                          )}
                         </div>
                       );
                     })()}
@@ -2678,9 +2704,13 @@ export function InspectorPanel({
                           Tratados Regionais
                         </div>
                         {otherVillages.map((otherV) => {
-                          const rel = world ? getOrCreateDiplomaticRelation(world, village.id, otherV.id) : null;
+                          const rel = world ? getReadOnlyDiplomaticRelation(world, village.id, otherV.id) : null;
                           const state = rel?.state ?? 'neutral';
                           const trust = rel?.trust ?? 0;
+                          const isHolyWar = state === 'war' && Boolean(rel?.holyWar);
+                          const hasSacredLand = world
+                            ? findSacredLandDisputes(world, village, otherV).length > 0
+                            : false;
                           const stateBadges: Record<
                             DiplomaticState,
                             { label: string; bg: string; text: string }
@@ -2690,7 +2720,9 @@ export function InspectorPanel({
                             defensive_alliance: { label: 'Aliança Defensiva', bg: 'bg-[#D1ECF1]', text: 'text-[#0C5460]' },
                             war: { label: 'Em Guerra', bg: 'bg-[#F8D7DA]', text: 'text-[#721C24]' },
                           };
-                          const badge = stateBadges[state];
+                          const badge = isHolyWar
+                            ? { label: 'Guerra Santa', bg: 'bg-[#F5D2CC]', text: 'text-[#7A1F16]' }
+                            : stateBadges[state];
                           const otherRaceProfile = RACE_PROFILES[otherV.race ?? 'human'] ?? RACE_PROFILES.human;
 
                           return (
@@ -2714,6 +2746,12 @@ export function InspectorPanel({
                                   {badge.label}
                                 </span>
                               </div>
+                              {hasSacredLand && (
+                                <div className="flex items-center gap-1 text-[9.5px] font-semibold text-[#8E3526]">
+                                  <Sparkles className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                                  <span>Disputa de Terra Santa</span>
+                                </div>
+                              )}
                               <div className="flex items-center justify-between text-[10px] text-[#7A6248]">
                                 <span>Confiança: <b className="tabular-nums font-semibold">{trust > 0 ? `+${trust}` : trust}</b></span>
                                 {state === 'war' && rel && (
@@ -3134,7 +3172,11 @@ export function InspectorPanel({
                       className="rounded-md border border-[#D8C9AE] bg-[#F2E9D6] px-2 py-0.5 text-xs font-semibold text-[#2D241E] transition-colors hover:bg-[#E6D9BE] cursor-pointer"
                     >
                       {merchant.name}
-                      {merchant.isInsideHouse ? ' · zZ' : ''}
+                      {merchant.isInsideHouse
+                        ? merchant.action === 'resting'
+                          ? ' · zZ'
+                          : ' · Em casa'
+                        : ''}
                     </button>
                   ) : (
                     <span className="rounded-md border border-[#E1D3B9] bg-[#F4ECE0] px-2 py-0.5 text-[11px] font-medium text-[#8C6D46]">
@@ -3184,7 +3226,13 @@ export function InspectorPanel({
                     >
                       {res.name}
                       {res.species === 'goblin' ? ` · ${getGoblinRoleLabel(res.goblinRole)}` : ''}
-                      {res.isInsideHouse ? ' · zZ' : ''}
+                      {res.isInsideHouse
+                        ? res.action === 'resting'
+                          ? ' · zZ'
+                          : res.species === 'goblin'
+                            ? ' · Abrigo'
+                            : ' · Em casa'
+                        : ''}
                     </button>
                   ))}
                 </div>

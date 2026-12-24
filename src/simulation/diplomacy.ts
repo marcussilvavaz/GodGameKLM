@@ -224,7 +224,7 @@ export function abortWarRaidMissionsForPair(
       (ag.villageId === villageBId && m.targetVillageId === villageAId);
     if (!isPair) continue;
     ag.diplomaticMission = undefined;
-    if (!ag.unconscious && !ag.inDungeonId) {
+    if (ag.alive && !ag.unconscious && !ag.inDungeonId && !ag.captiveInStructureId) {
       ag.action = 'wandering';
       ag.actionLabel = 'Retornando após a paz';
       ag.targetPos = null;
@@ -235,6 +235,33 @@ export function abortWarRaidMissionsForPair(
   clearSquadRuntime(world, `dip_war_raid::${villageAId}::${villageBId}`);
   clearSquadRuntime(world, `dip_war_raid::${villageBId}::${villageAId}`);
   return aborted;
+}
+
+/**
+ * Cancela ou faz retornar imediatamente caravanas inter-vilas de um par que entrou em guerra.
+ */
+function cancelInterVillageCaravansForPair(
+  world: WorldState,
+  villageAId: string,
+  villageBId: string
+): void {
+  const caravans = world.interVillageCaravans;
+  if (!caravans || caravans.length === 0) return;
+  for (let i = caravans.length - 1; i >= 0; i--) {
+    const c = caravans[i];
+    const isPair =
+      (c.fromVillageId === villageAId && c.toVillageId === villageBId) ||
+      (c.fromVillageId === villageBId && c.toVillageId === villageAId);
+    if (!isPair) continue;
+    if (!c.returning) {
+      if (c.progress <= 0.05) {
+        caravans.splice(i, 1);
+      } else {
+        c.returning = true;
+        c.progress = Math.max(0, 1 - c.progress);
+      }
+    }
+  }
 }
 
 export function getDiplomaticKey(idA: string, idB: string): string {
@@ -309,6 +336,7 @@ export function forceDiplomaticState(
     rel.trust = Math.min(rel.trust, -60);
     rel.warExhaustion = 0;
     rel.lastSkirmishDay = totalDays;
+    cancelInterVillageCaravansForPair(world, villageAId, villageBId);
     if (opts?.holyWar) {
       const initiatorId =
         opts.initiatorId === villageAId || opts.initiatorId === villageBId
@@ -317,6 +345,9 @@ export function forceDiplomaticState(
       rel.holyWar = true;
       rel.holyWarInitiatorId = initiatorId;
       rel.holyWarReason = opts.holyWarReason ?? 'divine_decree';
+      delete rel.pendingSacredCouncilReview;
+      delete rel.pendingSacredVillageId;
+      delete rel.pendingSacredReason;
       pushVillageHistory(
         vA,
         `Ano ${world.time.year}: Guerra Santa contra ${vB.name} (${HOLY_WAR_REASON_LABELS[rel.holyWarReason]}).`.slice(0, 115)
@@ -358,8 +389,16 @@ export function forceDiplomaticState(
 
   if (state === 'neutral') {
     rel.trust = Math.max(-20, rel.trust);
-    const truceDays = Math.max(0, Math.round(opts?.truceDays ?? (wasWar ? 8 : 0)));
-    rel.truceUntilDay = truceDays > 0 ? totalDays + truceDays : 0;
+    let truceDays = 0;
+    if (opts?.truceDays !== undefined) {
+      truceDays = Math.max(0, Math.round(opts.truceDays));
+      rel.truceUntilDay = truceDays > 0 ? totalDays + truceDays : 0;
+    } else if (wasWar) {
+      truceDays = 8;
+      rel.truceUntilDay = totalDays + truceDays;
+    } else {
+      truceDays = Math.max(0, (rel.truceUntilDay ?? 0) - totalDays);
+    }
     if (wasWar) {
       pushVillageHistory(vA, `Ano ${world.time.year}: Paz imposta com ${vB.name} (trégua de ${truceDays}d).`);
       pushVillageHistory(vB, `Ano ${world.time.year}: Paz imposta com ${vA.name} (trégua de ${truceDays}d).`);
@@ -797,6 +836,9 @@ export function updateDiplomacyDaily(
           delete rel.holyWar;
           delete rel.holyWarInitiatorId;
           delete rel.holyWarReason;
+          delete rel.pendingSacredCouncilReview;
+          delete rel.pendingSacredVillageId;
+          delete rel.pendingSacredReason;
           rel.truceUntilDay = world.time.totalDays + 16 + Math.floor(rng() * 8);
           rel.lastStateChangeDay = world.time.totalDays;
           abortWarRaidMissionsForPair(world, vA.id, vB.id);
@@ -855,6 +897,9 @@ export function updateDiplomacyDaily(
               rel.holyWar = true;
               rel.holyWarInitiatorId = initiatorId;
               rel.holyWarReason = reason;
+              delete rel.pendingSacredCouncilReview;
+              delete rel.pendingSacredVillageId;
+              delete rel.pendingSacredReason;
               const initiatorV = initiatorId === vA.id ? vA : vB;
               const targetV = initiatorId === vA.id ? vB : vA;
               const reasonText = HOLY_WAR_REASON_LABELS[reason];
@@ -900,6 +945,7 @@ export function updateDiplomacyDaily(
           rel.warExhaustion = 0;
           rel.lastStateChangeDay = world.time.totalDays;
           rel.lastSkirmishDay = world.time.totalDays;
+          cancelInterVillageCaravansForPair(world, vA.id, vB.id);
           emitEvent?.(
             'settlement',
             `Declaração de Guerra! Tensões fronteiriças inflamaram combate entre ${vA.name} e ${vB.name}.`,
@@ -1342,7 +1388,9 @@ export function stepDiplomaticMissions(
       (mission.kind === 'war_raid' && !areVillagesAtWar(world, ag.villageId, mission.targetVillageId))
     ) {
       ag.diplomaticMission = undefined;
-      ag.action = 'wandering';
+      if (ag.alive && !ag.unconscious && !ag.inDungeonId && !ag.captiveInStructureId) {
+        ag.action = 'wandering';
+      }
       ag.targetPos = null;
       ag.targetId = null;
       continue;
@@ -1387,7 +1435,9 @@ export function stepDiplomaticMissions(
         const distHome = Math.hypot(ag.x - homeVillage.centerX, ag.y - homeVillage.centerY);
         if (distHome <= 160) {
           ag.diplomaticMission = undefined;
-          ag.action = 'wandering';
+          if (ag.alive && !ag.unconscious && !ag.inDungeonId && !ag.captiveInStructureId) {
+            ag.action = 'wandering';
+          }
           ag.targetPos = null;
           ag.targetId = null;
           continue;
@@ -1607,7 +1657,11 @@ export function stepDiplomaticMissions(
               const isHostileRaider =
                 candidate.species === 'human' &&
                 candidate.diplomaticMission?.kind === 'war_raid' &&
-                candidate.diplomaticMission.targetVillageId === targetVillage.id;
+                candidate.diplomaticMission.targetVillageId === targetVillage.id &&
+                candidate.villageId !== ag.villageId &&
+                (!ag.villageId ||
+                  !candidate.villageId ||
+                  !areVillagesAllied(world, ag.villageId, candidate.villageId));
               if (!isHostileGoblin && !isHostileRaider) continue;
               const d = Math.hypot(candidate.x - ag.x, candidate.y - ag.y);
               if (d < bestDist) {
@@ -1651,6 +1705,8 @@ export function stepDiplomaticMissions(
   if (world.diplomacy) {
     const isFreeWarrior = (a: Agent, villageId: string): boolean =>
       a.alive &&
+      !a.unconscious &&
+      a.hp > a.maxHp * 0.25 &&
       a.species === 'human' &&
       a.lifeStage === 'adult' &&
       a.villageId === villageId &&
@@ -1795,6 +1851,17 @@ export function stepInterVillageCaravans(
       continue;
     }
 
+    // Se o par entrou em guerra enquanto o comboio ia ao destino, aborta entrega e retorna imediatamente
+    if (!caravan.returning && areVillagesAtWar(world, fromV.id, toV.id)) {
+      if (caravan.progress <= 0.05) {
+        world.interVillageCaravans.splice(idx, 1);
+      } else {
+        caravan.returning = true;
+        caravan.progress = Math.max(0, 1 - caravan.progress);
+      }
+      continue;
+    }
+
     const startX = caravan.returning ? toV.centerX : fromV.centerX;
     const startY = caravan.returning ? toV.centerY : fromV.centerY;
     const destX = caravan.returning ? fromV.centerX : toV.centerX;
@@ -1833,11 +1900,13 @@ export function stepInterVillageCaravans(
 
     if (caravan.progress >= 1) {
       if (!caravan.returning) {
-        // Chegou ao destino: entrega carga e inicia retorno
+        // Chegou ao destino: revalida que não estão em guerra antes de entregar carga ou somar +4 trust
+        const rel = getOrCreateDiplomaticRelation(world, fromV.id, toV.id);
         caravan.returning = true;
         caravan.progress = 0;
-
-        const rel = getOrCreateDiplomaticRelation(world, fromV.id, toV.id);
+        if (rel.state === 'war') {
+          continue;
+        }
         rel.trust = Math.min(100, rel.trust + 4);
 
         // Entrega recursos na vila de destino (garante `materials` e abastece Botica para ervas)

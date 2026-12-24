@@ -145,6 +145,19 @@ function resolveSoilSpriteKey(stage: FarmPlot['stage'], season: Season): SpriteK
   return 'soil_tilled_watered';
 }
 
+export function isFarmBlockInView(
+  block: FarmBlockLayout,
+  viewBounds: { left: number; right: number; top: number; bottom: number },
+  margin = 90
+): boolean {
+  return (
+    block.originX + block.width >= viewBounds.left - margin &&
+    block.originX <= viewBounds.right + margin &&
+    block.originY + block.height >= viewBounds.top - margin &&
+    block.originY <= viewBounds.bottom + margin
+  );
+}
+
 /**
  * Desenha os solos contínuos (sem fresta) e as plantações sazonais de um bloco retangular de horta.
  */
@@ -152,12 +165,15 @@ export function drawFarmBlockSoilAndCrops(
   ctx: CanvasRenderingContext2D,
   block: FarmBlockLayout,
   animTime: number,
-  season: Season
+  season: Season,
+  isPlotVisible?: (plot: FarmPlot) => boolean
 ): void {
   const drySoil = getLoadedSprite('soil_tilled_dry');
   if (!drySoil) {
     for (let i = 0; i < block.plots.length; i++) {
-      drawFarmPlot(ctx, block.plots[i], animTime, season);
+      const plot = block.plots[i];
+      if (isPlotVisible && !isPlotVisible(plot)) continue;
+      drawFarmPlot(ctx, plot, animTime, season);
     }
     return;
   }
@@ -165,6 +181,7 @@ export function drawFarmBlockSoilAndCrops(
   ctx.save();
   for (let i = 0; i < block.plots.length; i++) {
     const plot = block.plots[i];
+    if (isPlotVisible && !isPlotVisible(plot)) continue;
     const col = i % block.cols;
     const row = Math.floor(i / block.cols);
     const tx = block.originX + col * FARM_TILE_SIZE;

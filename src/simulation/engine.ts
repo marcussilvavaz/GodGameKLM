@@ -184,6 +184,7 @@ import {
   getAnimalCombatProfile,
   getHunterWeapon,
   grantCharacterXp,
+  isValidHealingAlly,
   isWorldCooldownTickManaged,
   pushCombatTextCue,
   recoverFromUnconscious,
@@ -4407,12 +4408,9 @@ function updateAgent(
       const patient = world.agents.find(
         (a) =>
           a.id === agent.targetId &&
-          a.alive &&
-          a.species === agent.species &&
-          !a.isInsideHouse &&
-          !a.inDungeonId &&
-          !a.captiveInStructureId &&
+          isValidHealingAlly(agent, a, world) &&
           !a.diplomaticMission &&
+          !a.vendettaMission &&
           !a.partyId
       );
       const patientFarInCombat =
@@ -6382,7 +6380,16 @@ function triggerAgentAttackedResponse(
   attacker: CombatAttackerRef,
   rng: () => number
 ): void {
-  if (!victim.alive || victim.species !== 'human' || victim.unconscious || victim.captiveInStructureId) {
+  if (
+    !victim.alive ||
+    victim.species !== 'human' ||
+    victim.unconscious ||
+    victim.captiveInStructureId ||
+    victim.inDungeonId ||
+    victim.partyId ||
+    victim.diplomaticMission ||
+    victim.vendettaMission
+  ) {
     return;
   }
 
@@ -6454,6 +6461,10 @@ function triggerAgentAttackedResponse(
         a.id !== victim.id &&
         !a.unconscious &&
         !a.captiveInStructureId &&
+        !a.inDungeonId &&
+        !a.partyId &&
+        !a.diplomaticMission &&
+        !a.vendettaMission &&
         Math.hypot(a.x - victim.x, a.y - victim.y) <= DISTRESS_HELP_RADIUS
     )
     .sort((a, b) => {
@@ -6502,7 +6513,8 @@ function triggerAgentAttackedResponse(
     // Curandeiro próximo prioriza curar aliado ferido antes de apoiar o combate
     if (
       ally.profession === 'Curandeiro' &&
-      ally.needs.health > DISTRESS_FLEE_HEALTH_PCT
+      ally.needs.health > DISTRESS_FLEE_HEALTH_PCT &&
+      isValidHealingAlly(ally, victim, world)
     ) {
       if (
         victim.needs.health < 75 &&
@@ -7588,10 +7600,14 @@ function updateHumanDefenseVsMonsters(
     if (
       !h.alive ||
       h.species !== 'human' ||
+      h.unconscious ||
       h.action !== 'defending' ||
       h.isInsideHouse ||
       h.inDungeonId ||
-      h.partyId
+      h.captiveInStructureId ||
+      h.partyId ||
+      h.diplomaticMission ||
+      h.vendettaMission
     ) {
       continue;
     }
@@ -7792,11 +7808,12 @@ function updateHumanDefenseVsMonsters(
       if (h.profession === 'Curandeiro') {
         const woundedAlly = world.agents.find(
           (a) =>
-            a.alive &&
-            a.species === 'human' &&
             a.id !== h.id &&
-            !a.isInsideHouse &&
+            isValidHealingAlly(h, a, world) &&
             !a.unconscious &&
+            !a.partyId &&
+            !a.diplomaticMission &&
+            !a.vendettaMission &&
             a.needs.health < 75 &&
             (a.healCooldown ?? 0) <= 0 &&
             Math.hypot(a.x - h.x, a.y - h.y) <= 220
@@ -7981,9 +7998,13 @@ function updateHumanDefenseVsMonsters(
     if (
       !h.alive ||
       h.species !== 'human' ||
+      h.unconscious ||
       h.isInsideHouse ||
       h.inDungeonId ||
+      h.captiveInStructureId ||
       h.partyId ||
+      h.diplomaticMission ||
+      h.vendettaMission ||
       h.action === 'resting' ||
       (h.action === 'eating' && h.needs.hunger >= 60)
     ) {
@@ -8048,6 +8069,7 @@ function updateHumanDefenseVsMonsters(
           !h.unconscious &&
           !h.captiveInStructureId &&
           !h.diplomaticMission &&
+          !h.vendettaMission &&
           h.lifeStage !== 'child' &&
           h.personality !== 'Pacífico' &&
           h.action !== 'defending' &&

@@ -602,7 +602,10 @@ export function shouldWakeMacroDirector(
  * Executa a avaliação assíncrona fora do loop de 60 FPS:
  * Proxy server-side (/api/ai/directive: Gemini Cascade -> OpenAI compatível) com fallback local determinístico.
  */
-export async function requestMacroDirectiveAsync(world: WorldState): Promise<{
+export async function requestMacroDirectiveAsync(
+  world: WorldState,
+  options?: { signal?: AbortSignal }
+): Promise<{
   directive: MacroDirective;
   provider: string;
   model: string;
@@ -612,6 +615,16 @@ export async function requestMacroDirectiveAsync(world: WorldState): Promise<{
 }> {
   const now = Date.now();
   const summary = extractWorldMacroSummary(world);
+
+  if (options?.signal?.aborted) {
+    return {
+      directive: buildDeterministicMacroDirective(world),
+      provider: 'local-fallback',
+      model: 'deterministic-v1',
+      status: 'fallback',
+      reason: 'aborted',
+    };
+  }
 
   if (typeof fetch !== 'function') {
     return {
@@ -636,6 +649,8 @@ export async function requestMacroDirectiveAsync(world: WorldState): Promise<{
 
   let failureReason = 'api_error';
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), CLIENT_SERVER_TIMEOUT_MS);
   try {
     const response = await fetch('/api/ai/directive', {
@@ -648,6 +663,16 @@ export async function requestMacroDirectiveAsync(world: WorldState): Promise<{
       signal: controller.signal,
     });
 
+    if (options?.signal?.aborted) {
+      return {
+        directive: buildDeterministicMacroDirective(world),
+        provider: 'local-fallback',
+        model: 'deterministic-v1',
+        status: 'fallback',
+        reason: 'aborted',
+      };
+    }
+
     if (response.ok) {
       const payload = (await response.json()) as {
         ok?: boolean;
@@ -655,6 +680,15 @@ export async function requestMacroDirectiveAsync(world: WorldState): Promise<{
         model?: string;
         directive?: Record<string, unknown>;
       };
+      if (options?.signal?.aborted) {
+        return {
+          directive: buildDeterministicMacroDirective(world),
+          provider: 'local-fallback',
+          model: 'deterministic-v1',
+          status: 'fallback',
+          reason: 'aborted',
+        };
+      }
       if (payload.ok && payload.directive && typeof payload.directive === 'object') {
         serverDirectiveBackoffUntil = 0;
         directiveInvalidPayloadStreak = 0;
@@ -688,11 +722,21 @@ export async function requestMacroDirectiveAsync(world: WorldState): Promise<{
       serverDirectiveBackoffUntil = Date.now() + retryMs;
     }
   } catch (err) {
+    if (options?.signal?.aborted) {
+      return {
+        directive: buildDeterministicMacroDirective(world),
+        provider: 'local-fallback',
+        model: 'deterministic-v1',
+        status: 'fallback',
+        reason: 'aborted',
+      };
+    }
     failureReason =
       err instanceof Error && err.name === 'AbortError' ? 'timeout' : 'network_error';
     serverDirectiveBackoffUntil = Date.now() + CLIENT_SERVER_BACKOFF_MS;
   } finally {
     clearTimeout(timer);
+    options?.signal?.removeEventListener('abort', onExternalAbort);
   }
 
   const mappedStatus: MacroDirectorStatus =
@@ -809,9 +853,10 @@ export function buildDeterministicChronicleChapter(
  */
 export async function requestChronicleRefinementAsync(
   world: WorldState,
-  chapter: ChronicleChapter
+  chapter: ChronicleChapter,
+  options?: { signal?: AbortSignal }
 ): Promise<ChronicleChapter | null> {
-  if (!world.macroDirector?.aiChronicleEnabled) {
+  if (!world.macroDirector?.aiChronicleEnabled || options?.signal?.aborted) {
     lastChronicleFailureTransient = false;
     return null;
   }
@@ -825,6 +870,8 @@ export async function requestChronicleRefinementAsync(
   }
 
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), CLIENT_SERVER_TIMEOUT_MS);
   try {
     const response = await fetch('/api/ai/chronicle', {
@@ -840,6 +887,11 @@ export async function requestChronicleRefinementAsync(
       }),
       signal: controller.signal,
     });
+
+    if (options?.signal?.aborted) {
+      lastChronicleFailureTransient = false;
+      return null;
+    }
 
     if (!response.ok) {
       let retryMs = CLIENT_SERVER_BACKOFF_MS;
@@ -867,6 +919,10 @@ export async function requestChronicleRefinementAsync(
       ok?: boolean;
       chapter?: { title?: unknown; summary?: unknown };
     };
+    if (options?.signal?.aborted) {
+      lastChronicleFailureTransient = false;
+      return null;
+    }
     if (!payload.ok || !payload.chapter) {
       serverChronicleBackoffUntil = Date.now() + CLIENT_SERVER_BACKOFF_MS;
       lastChronicleFailureTransient = false;
@@ -892,11 +948,16 @@ export async function requestChronicleRefinementAsync(
       aiRefined: true,
     };
   } catch {
+    if (options?.signal?.aborted) {
+      lastChronicleFailureTransient = false;
+      return null;
+    }
     serverChronicleBackoffUntil = Date.now() + CLIENT_SERVER_BACKOFF_MS;
     lastChronicleFailureTransient = true;
     return null;
   } finally {
     clearTimeout(timer);
+    options?.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -956,7 +1017,7 @@ export function applyMacroDirective(
 export function clearExpiredMacroDirective(world: WorldState): void {
   if (
     world.macroDirector?.activeDirective &&
-    world.macroDirector.activeDirective.expiresDay < world.time.totalDays
+    world.macroDirector.activeDirective.expiresDay <= world.time.totalDays
   ) {
     world.macroDirector.activeDirective = null;
   }

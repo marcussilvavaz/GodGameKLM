@@ -1237,6 +1237,13 @@ export function applyHitToUnconsciousAgent(
   if (!agent.deathSaves) {
     agent.deathSaves = { successes: 0, failures: 0, stable: false, rollTimer: 2.2 };
   }
+  // Golpe direto desfaz estabilização para que o agente volte a rolar salvaguardas se sobreviver
+  if (agent.deathSaves.stable) {
+    agent.deathSaves.stable = false;
+    if (agent.deathSaves.successes >= 3) {
+      agent.deathSaves.successes = 0;
+    }
+  }
   agent.deathSaves.failures = Math.min(3, agent.deathSaves.failures + (isCrit ? 2 : 1));
   pushCombatTextCue(world, {
     x: agent.x,
@@ -2260,6 +2267,59 @@ export function prepareGuildClassSkillOnAttack(params: {
 }
 
 /**
+ * Verifica se `candidate` é um aliado humano elegível para cura por `healer`:
+ * mesma vila ou aliança defensiva, nunca inimigo em `war_raid`, nunca cativo,
+ * e respeitando isolamento de masmorra (`allowSameDungeonRoom`).
+ */
+export function isValidHealingAlly(
+  healer: Agent,
+  candidate: Agent,
+  world: WorldState,
+  options?: { allowSameDungeonRoom?: boolean; roomMemberIds?: string[] }
+): boolean {
+  if (!candidate.alive || candidate.species !== 'human' || candidate.isInsideHouse) {
+    return false;
+  }
+  if (candidate.captiveInStructureId) {
+    return false;
+  }
+  if (options?.allowSameDungeonRoom) {
+    if (!healer.inDungeonId || candidate.inDungeonId !== healer.inDungeonId) return false;
+    if (options.roomMemberIds && !options.roomMemberIds.includes(candidate.id)) return false;
+  } else {
+    if (candidate.inDungeonId) return false;
+  }
+
+  const healerVid = healer.villageId;
+  const candVid = candidate.villageId;
+  const sameVillage =
+    Boolean(healerVid && candVid && healerVid === candVid) || (!healerVid && !candVid);
+  const defensiveAlliance =
+    !sameVillage &&
+    Boolean(healerVid && candVid) &&
+    Boolean(
+      world.diplomacy &&
+        Object.values(world.diplomacy).some(
+          (rel) =>
+            rel.state === 'defensive_alliance' &&
+            ((rel.villageAId === healerVid && rel.villageBId === candVid) ||
+              (rel.villageBId === healerVid && rel.villageAId === candVid))
+        )
+    );
+  if (!sameVillage && !defensiveAlliance) {
+    return false;
+  }
+  // Nunca curar inimigos em incursão war_raid
+  if (
+    candidate.diplomaticMission?.kind === 'war_raid' &&
+    (!sameVillage || candidate.diplomaticMission.targetVillageId === healerVid)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Habilidade ativa do Clérigo: Prece de Cura (CD 10s, cura 1d8 + mod(COR) no aliado mais ferido a <= 180px).
  */
 export function tryCastClericHealingPrayer(
@@ -2291,18 +2351,15 @@ export function tryCastClericHealingPrayer(
 
   for (const ally of world.agents) {
     if (
-      !ally.alive ||
-      ally.species !== 'human' ||
-      ally.isInsideHouse
+      !isValidHealingAlly(cleric, ally, world, {
+        allowSameDungeonRoom: allowDungeonRoom,
+        roomMemberIds: options?.roomMemberIds,
+      })
     ) {
       continue;
     }
-    if (allowDungeonRoom) {
-      if (!cleric.inDungeonId || ally.inDungeonId !== cleric.inDungeonId) continue;
-      if (options?.roomMemberIds && !options.roomMemberIds.includes(ally.id)) continue;
-    } else {
-      if (ally.inDungeonId) continue;
-      if (Math.hypot(ally.x - cleric.x, ally.y - cleric.y) > 180) continue;
+    if (!allowDungeonRoom && Math.hypot(ally.x - cleric.x, ally.y - cleric.y) > 180) {
+      continue;
     }
     const maxHp = Math.max(1, ally.maxHp);
     const ratio = ally.unconscious ? -1 : ally.hp / maxHp;

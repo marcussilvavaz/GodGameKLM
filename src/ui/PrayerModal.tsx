@@ -24,6 +24,7 @@ export interface PrayerModalProps {
   isOpen: boolean;
   prayers: PrayerRequest[];
   world: WorldState | null;
+  worldEpoch?: number;
   isSubmitting: boolean;
   onSubmitReply: (
     prayerId: string,
@@ -38,13 +39,14 @@ export function PrayerModal({
   isOpen,
   prayers,
   world,
+  worldEpoch = 0,
   isSubmitting,
   onSubmitReply,
   onFocusAgent,
   onClose,
 }: PrayerModalProps) {
   const [selectedPrayerId, setSelectedPrayerId] = useState<string | null>(null);
-  const [message, setMessage] = useState('');
+  const [draftsByPrayerId, setDraftsByPrayerId] = useState<Record<string, string>>({});
 
   const activePrayer = useMemo(() => {
     if (prayers.length === 0) return null;
@@ -56,10 +58,28 @@ export function PrayerModal({
   }, [prayers, selectedPrayerId]);
 
   useEffect(() => {
+    setDraftsByPrayerId({});
+    setSelectedPrayerId(null);
+  }, [worldEpoch]);
+
+  useEffect(() => {
     if (!isOpen) {
-      setMessage('');
+      setDraftsByPrayerId({});
       return;
     }
+    const validIds = new Set(prayers.map((p) => p.id));
+    setDraftsByPrayerId((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [id, value] of Object.entries(prev)) {
+        if (validIds.has(id)) {
+          next[id] = value;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
     if (prayers.length > 0 && (!selectedPrayerId || !prayers.some((p) => p.id === selectedPrayerId))) {
       setSelectedPrayerId(prayers[0].id);
     }
@@ -83,12 +103,22 @@ export function PrayerModal({
   const clan = agent ? getClanById(world, agent.clanId) : null;
   const isClanLeader = Boolean(agent && clan && clan.leaderId === agent.id);
   const goalLabel = agent ? getLifeGoalLabel(agent.lifeGoal) : null;
+  const message = draftsByPrayerId[activePrayer.id] ?? '';
   const remainingChars = PRAYER_MAX_MESSAGE_LENGTH - message.length;
+
+  const clearDraftFor = (prayerId: string) => {
+    setDraftsByPrayerId((prev) => {
+      if (!(prayerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[prayerId];
+      return next;
+    });
+  };
 
   const handleShortcut = (shortcutId: PrayerShortcutId) => {
     if (isSubmitting) return;
     onSubmitReply(activePrayer.id, '', shortcutId);
-    setMessage('');
+    clearDraftFor(activePrayer.id);
   };
 
   const handleFormSubmit = (e: React.FormEvent) => {
@@ -97,12 +127,12 @@ export function PrayerModal({
     const trimmed = message.trim().slice(0, PRAYER_MAX_MESSAGE_LENGTH);
     if (!trimmed) return;
     onSubmitReply(activePrayer.id, trimmed);
-    setMessage('');
+    clearDraftFor(activePrayer.id);
   };
 
   return (
     <div
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[#1D1611]/65 p-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-[max(0.625rem,env(safe-area-inset-bottom))] pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] backdrop-blur-[2px]"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-[#1D1611]/65 p-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-[max(0.625rem,env(safe-area-inset-bottom))] pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="prayer-modal-title"
@@ -280,7 +310,14 @@ export function PrayerModal({
                 value={message}
                 maxLength={PRAYER_MAX_MESSAGE_LENGTH}
                 disabled={isSubmitting}
-                onChange={(e) => setMessage(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const pid = activePrayer.id;
+                  setDraftsByPrayerId((prev) => ({ ...prev, [pid]: val }));
+                }}
+                onFocus={(e) => {
+                  e.currentTarget.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                }}
                 placeholder="Ex.: Erga a forja, tenha coragem, proteja a vila..."
                 data-testid="prayer-reply-input"
                 className="min-h-[44px] min-w-0 flex-1 rounded-lg border border-[#C9B390] bg-[#FAF5E8] px-3 text-sm text-[#2D241E] placeholder:text-[#9A8874] focus:border-[#C25934] focus:outline-none"

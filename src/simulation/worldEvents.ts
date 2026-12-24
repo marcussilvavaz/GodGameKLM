@@ -357,7 +357,8 @@ export function maybeSpawnStrayPeripheralWomanForCamp(
 export function triggerBountifulSeasonEvent(
   world: WorldState,
   rng: () => number,
-  emitEvent?: WorldEventEmitter
+  emitEvent?: WorldEventEmitter,
+  _options?: { force?: boolean }
 ): ActiveWorldEventState | null {
   const villages = world.villages ?? [];
   const village = villages[0];
@@ -441,9 +442,7 @@ export function triggerCropBlightEvent(
     expiresDay: world.time.totalDays + 3,
   };
   world.activeWorldEvent = evt;
-  if (!options?.force) {
-    markMajorCrisisTriggered(world, rng);
-  }
+  markMajorCrisisTriggered(world, rng);
 
   let firstAffectedPlot: (typeof world.farmPlots)[number] | null = null;
   for (let i = 0; i < world.farmPlots.length; i++) {
@@ -483,15 +482,6 @@ export function triggerWinterFeverOutbreakEvent(
   const village = world.villages[0];
   if (!village) return null;
 
-  const evt: ActiveWorldEventState = {
-    kind: 'winter_fever_outbreak',
-    expiresDay: world.time.totalDays + 4,
-  };
-  world.activeWorldEvent = evt;
-  if (!options?.force) {
-    markMajorCrisisTriggered(world, rng);
-  }
-
   const healthyAdults = world.agents.filter(
     (a) =>
       a.alive &&
@@ -500,8 +490,12 @@ export function triggerWinterFeverOutbreakEvent(
       a.lifeStage !== 'youth' &&
       !a.condition &&
       !a.unconscious &&
-      !a.inDungeonId
+      !a.inDungeonId &&
+      !a.captiveInStructureId
   );
+  if (healthyAdults.length === 0) {
+    return null;
+  }
   // Embaralhamento determinístico para distribuir o surto entre vilas e raças sem viciar em `villages[0]`
   for (let i = healthyAdults.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
@@ -528,6 +522,17 @@ export function triggerWinterFeverOutbreakEvent(
     });
     infected++;
   }
+  if (infected === 0) {
+    return null;
+  }
+
+  const evt: ActiveWorldEventState = {
+    kind: 'winter_fever_outbreak',
+    expiresDay: world.time.totalDays + 4,
+  };
+  world.activeWorldEvent = evt;
+  markMajorCrisisTriggered(world, rng);
+
   const outbreakVillage =
     (firstVictim ? getAgentVillage(world, firstVictim) : null) ?? village;
 
@@ -563,9 +568,7 @@ export function triggerBloodMoonEvent(
     expiresDay: world.time.totalDays + 2,
   };
   world.activeWorldEvent = evt;
-  if (!options?.force) {
-    markMajorCrisisTriggered(world, rng);
-  }
+  markMajorCrisisTriggered(world, rng);
 
   emitEvent?.(
     'monster',

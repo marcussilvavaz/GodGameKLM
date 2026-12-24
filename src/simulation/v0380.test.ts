@@ -214,7 +214,7 @@ test('v0.38.0 (1b): clearOrphanPartyIds e detachAgentFromParty limpam agente unc
   assert.equal(downed.partyId, null);
 });
 
-test('v0.38.0 (1c): cenário com 2 membros unconscious=true — documenta despertar remoto do 2º caído e zero partyId órfão', () => {
+test('v0.38.0 (1c): cenário com 2 membros unconscious=true — sem despertar remoto do 2º caído e zero partyId órfão', () => {
   const { world, guild, adults } = makeWorldWithGuildAndAdults(38003, 4);
   const [carrier, guard, fallen1, fallen2] = adults;
 
@@ -260,10 +260,10 @@ test('v0.38.0 (1c): cenário com 2 membros unconscious=true — documenta desper
 
   stepAdventurerParties(world, 0.5, rng, () => {});
 
-  // Comportamento real documentado (v0.38.0 Cut 1):
+  // Comportamento real corrigido (v0.40.1):
   // - grupo se dissolve quando os consciousMembers alcançam <= 110px da Guilda
   // - ZERO partyId órfão em todos os 4 membros
-  // - fallen2 é despertado remotamente pela rotina de chegada mesmo estando > 200px da Guilda
+  // - fallen1 desperta na Guilda; fallen2 (> 200px) permanece inconsciente sob Death Saves reais
   assert.equal(world.adventurerParties.length, 0);
   for (const m of [carrier, guard, fallen1, fallen2]) {
     assert.equal(m.partyId, null, `${m.name} não pode ficar com partyId órfão`);
@@ -271,12 +271,12 @@ test('v0.38.0 (1c): cenário com 2 membros unconscious=true — documenta desper
   assert.equal(fallen1.unconscious, false, '1º caído desperta na entrega à Guilda');
   assert.equal(
     fallen2.unconscious,
-    false,
-    'Comportamento real atual: 2º caído também desperta remotamente ao chegarem os conscientes'
+    true,
+    '2º caído deixado longe da Guilda permanece inconsciente sob Death Saves reais (sem despertar remoto)'
   );
   assert.ok(
     Math.hypot(fallen2.x - guild.x, fallen2.y - guild.y) > 200,
-    'Comportamento real atual: 2º caído não é teletransportado para a Guilda ao despertar'
+    '2º caído permanece no ponto de queda até novo resgate'
   );
 });
 

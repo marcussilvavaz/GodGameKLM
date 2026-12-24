@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   ChevronDown,
@@ -35,11 +35,30 @@ export function WorldLog({
   onInteract,
 }: WorldLogProps) {
   // No mobile (< 640px) ou paisagem baixa (<= 500px), começa recolhida em 1 linha compacta para liberar o mapa
-  const [collapsed, setCollapsed] = useState(
-    () =>
-      typeof window !== 'undefined' &&
-      (window.innerWidth < 640 || window.innerHeight <= 500)
-  );
+  const shouldAutoCollapse = () =>
+    typeof window !== 'undefined' &&
+    (window.innerWidth < 640 || window.innerHeight <= 500);
+  const [collapsed, setCollapsed] = useState(shouldAutoCollapse);
+  const userToggledRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncCollapseForViewport = () => {
+      if (userToggledRef.current) return;
+      setCollapsed(shouldAutoCollapse());
+    };
+    window.addEventListener('resize', syncCollapseForViewport);
+    window.addEventListener('orientationchange', syncCollapseForViewport);
+    return () => {
+      window.removeEventListener('resize', syncCollapseForViewport);
+      window.removeEventListener('orientationchange', syncCollapseForViewport);
+    };
+  }, []);
+
+  const toggleCollapsedManually = (next: boolean) => {
+    userToggledRef.current = true;
+    setCollapsed(next);
+  };
   const recent = events.slice(0, 8);
   const latest = recent[0] ?? null;
 
@@ -105,7 +124,7 @@ export function WorldLog({
               type="button"
               onClick={() => {
                 onInteract?.();
-                setCollapsed(false);
+                toggleCollapsedManually(false);
               }}
               className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-0.5 text-left text-xs font-semibold text-[#4A3B2F] cursor-pointer"
             >
@@ -137,7 +156,7 @@ export function WorldLog({
             type="button"
             onClick={() => {
               onInteract?.();
-              setCollapsed(false);
+              toggleCollapsedManually(false);
             }}
             aria-expanded={false}
             aria-label="Expandir Crônica do Vale"
@@ -154,7 +173,7 @@ export function WorldLog({
               type="button"
               onClick={() => {
                 onInteract?.();
-                setCollapsed(true);
+                toggleCollapsedManually(true);
               }}
               aria-expanded={true}
               className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left transition-colors hover:bg-[#F2E9D6]/80 cursor-pointer"
@@ -187,7 +206,7 @@ export function WorldLog({
                 type="button"
                 onClick={() => {
                   onInteract?.();
-                  setCollapsed(true);
+                  toggleCollapsedManually(true);
                 }}
                 aria-label="Recolher Crônica do Vale"
                 className="flex h-11 w-11 -my-2.5 -mr-2 sm:my-0 sm:mr-0 sm:h-6 sm:w-6 shrink-0 items-center justify-center rounded-md text-[#7A6856] transition-colors hover:bg-[#EFE4CC] hover:text-[#2D241E] cursor-pointer"

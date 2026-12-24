@@ -705,6 +705,7 @@ export interface Agent {
     expiresSec: number;
     phase: 'traveling' | 'dueling';
     blessedByAspect?: LostGodAspect;
+    blessedAgentId?: string;
     prophetInterceded?: boolean;
   };
   isProtagonist: boolean;
@@ -837,6 +838,8 @@ export interface Agent {
   thoughtCooldown: number;
   /** v0.36.10b: Vínculo sagrado do Primeiro Iluminado (Profeta do Deus Perdido) */
   prophet?: AgentProphetState;
+  /** v0.40.1: Marca independente de que o agente já recebeu bônus permanente de atributos de Profeta */
+  prophetStatsGranted?: boolean;
 
   appearance: AgentAppearance;
 }

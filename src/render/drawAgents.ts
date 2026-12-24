@@ -456,27 +456,7 @@ export function drawAgent(
         !(action === 'resting' && !isMoving) &&
         !(action === 'socializing' && !allowSocialBubble);
       if (isUnconscious) {
-        const ds = agent.deathSaves ?? { successes: 0, failures: 0, stable: false, nextRollTimer: 4 };
-        ctx.save();
-        ctx.translate(0, -24);
-        ctx.fillStyle = 'rgba(42, 30, 22, 0.78)';
-        ctx.beginPath();
-        ctx.roundRect(-14, -7, 28, 12, 4);
-        ctx.fill();
-        if (ds.stable) {
-          ctx.fillStyle = '#F2C249';
-          ctx.fillRect(-1.5, -4, 3, 6);
-          ctx.fillRect(-3, -2.5, 6, 3);
-        } else {
-          for (let p = 0; p < 3; p++) {
-            ctx.fillStyle =
-              p < ds.failures ? '#D64538' : p < ds.failures + ds.successes ? '#58B368' : '#7D7265';
-            ctx.beginPath();
-            ctx.arc(-7 + p * 7, -1, 2.1, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-        ctx.restore();
+        drawUnconsciousDeathSavesBadge(ctx, agent, -24);
       } else if (hasActionBubble) {
         drawActionBubble(ctx, 0, bubbleY, action, animTime);
       }
@@ -496,21 +476,38 @@ export function drawAgent(
   }
 
   // Fallback vetorial em Canvas 2D caso o Pack 2 ainda esteja carregando
+  const isUnconsciousFallback = Boolean(agent.unconscious || action === 'unconscious');
   // Sombra elíptica suave na base
   ctx.fillStyle = 'rgba(38, 30, 20, 0.28)';
   ctx.beginPath();
-  ctx.ellipse(0, 2.6, 11.4 * scale, 5.4 * scale, 0, 0, Math.PI * 2);
+  ctx.ellipse(
+    0,
+    2.6,
+    (isUnconsciousFallback ? 15.5 : 11.4) * scale,
+    (isUnconsciousFallback ? 4.4 : 5.4) * scale,
+    0,
+    0,
+    Math.PI * 2
+  );
   ctx.fill();
 
   ctx.save();
   ctx.scale(scale, scale);
+  if (isUnconsciousFallback) {
+    // Postura caída no chão (equivalente ao rig articulado em estado inconsciente)
+    ctx.translate(0, -3.5);
+    ctx.rotate(facing * Math.PI * 0.48);
+    ctx.translate(0, 10);
+  }
 
-  const restOffset = action === 'resting' && !isMoving ? 4.2 : 0;
-  const bodyBottomY = -4 - bob + restOffset;
+  const effectiveBob = isUnconsciousFallback ? 0 : bob;
+  const restOffset = !isUnconsciousFallback && action === 'resting' && !isMoving ? 4.2 : 0;
+  const bodyBottomY = -4 - effectiveBob + restOffset;
   const bodyTopY = bodyBottomY - torsoHeight;
 
-  const swing =
-    action === 'chopping' || action === 'building' || action === 'farming'
+  const swing = isUnconsciousFallback
+    ? 0
+    : action === 'chopping' || action === 'building' || action === 'farming'
       ? Math.sin(actionProgress) * 0.85
       : action === 'foraging' || action === 'healing'
         ? Math.sin(actionProgress) * 0.42
@@ -805,10 +802,11 @@ export function drawAgent(
 
   ctx.restore();
 
-  // Balão de ícone acima da cabeça (omitido quando o habitante exibe balão de fala em camada superior)
-  const bubbleY = -(torsoHeight + headRadius * 2 + 18) * scale - bob;
+  // Balão de ícone acima da cabeça (ou pips de Death Saves / cruz de estável quando inconsciente)
+  const bubbleY = -(torsoHeight + headRadius * 2 + 18) * scale - effectiveBob;
   const hasActionBubble =
     allowActionBubbles &&
+    !isUnconsciousFallback &&
     !showTextSpeech &&
     action !== 'wandering' &&
     action !== 'captive' &&
@@ -816,12 +814,14 @@ export function drawAgent(
     BUBBLE_SUPPORTED_ACTIONS.has(action) &&
     !(action === 'resting' && !isMoving) &&
     !(action === 'socializing' && !allowSocialBubble);
-  if (hasActionBubble) {
+  if (isUnconsciousFallback) {
+    drawUnconsciousDeathSavesBadge(ctx, agent, -24);
+  } else if (hasActionBubble) {
     drawActionBubble(ctx, 0, bubbleY, action, animTime);
   }
 
   if (isProtagonist && !isSelected) {
-    const starY = hasActionBubble ? bubbleY - 14 : bubbleY + 3;
+    const starY = hasActionBubble ? bubbleY - 14 : isUnconsciousFallback ? -36 : bubbleY + 3;
     drawProtagonistStar(ctx, 0, starY, animTime, inDanger);
   }
 
@@ -830,6 +830,34 @@ export function drawAgent(
     drawSelectedNameplate(ctx, agent.name, isProtagonist, inDanger, animTime);
   }
 
+  ctx.restore();
+}
+
+function drawUnconsciousDeathSavesBadge(
+  ctx: CanvasRenderingContext2D,
+  agent: Agent,
+  offsetY: number
+): void {
+  const ds = agent.deathSaves ?? { successes: 0, failures: 0, stable: false, nextRollTimer: 4 };
+  ctx.save();
+  ctx.translate(0, offsetY);
+  ctx.fillStyle = 'rgba(42, 30, 22, 0.78)';
+  ctx.beginPath();
+  ctx.roundRect(-14, -7, 28, 12, 4);
+  ctx.fill();
+  if (ds.stable) {
+    ctx.fillStyle = '#F2C249';
+    ctx.fillRect(-1.5, -4, 3, 6);
+    ctx.fillRect(-3, -2.5, 6, 3);
+  } else {
+    for (let p = 0; p < 3; p++) {
+      ctx.fillStyle =
+        p < ds.failures ? '#D64538' : p < ds.failures + ds.successes ? '#58B368' : '#7D7265';
+      ctx.beginPath();
+      ctx.arc(-7 + p * 7, -1, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
   ctx.restore();
 }
 

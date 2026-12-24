@@ -155,6 +155,7 @@ export function findHealingPatient(agent: Agent, world: WorldState): Agent | nul
       other.inDungeonId ||
       other.captiveInStructureId ||
       other.diplomaticMission ||
+      other.vendettaMission ||
       other.partyId
     ) {
       continue;

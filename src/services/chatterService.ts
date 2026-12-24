@@ -365,9 +365,10 @@ export function ingestAiChatterBatch(
 }
 
 export async function requestAiChatterBatchAsync(
-  world: WorldState
+  world: WorldState,
+  options?: { signal?: AbortSignal }
 ): Promise<IngestChatterResult> {
-  if (getWorldRules(world).aiChatterEnabled === false) {
+  if (getWorldRules(world).aiChatterEnabled === false || options?.signal?.aborted) {
     return { accepted: false, soloAdded: 0, duetsAdded: 0 };
   }
   if (typeof fetch !== 'function') {
@@ -381,6 +382,8 @@ export async function requestAiChatterBatchAsync(
   const milestoneKey = getLatestChatterMilestoneKey(world);
 
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), CLIENT_CHATTER_TIMEOUT_MS);
   try {
     const response = await fetch('/api/ai/chatter', {
@@ -389,6 +392,10 @@ export async function requestAiChatterBatchAsync(
       body: JSON.stringify({ summary }),
       signal: controller.signal,
     });
+
+    if (options?.signal?.aborted) {
+      return { accepted: false, soloAdded: 0, duetsAdded: 0 };
+    }
 
     if (!response.ok) {
       let retryMs = CLIENT_CHATTER_BACKOFF_MS;
@@ -410,6 +417,9 @@ export async function requestAiChatterBatchAsync(
       model?: string;
       chatter?: unknown;
     };
+    if (options?.signal?.aborted) {
+      return { accepted: false, soloAdded: 0, duetsAdded: 0 };
+    }
     if (!payload.ok || !payload.chatter) {
       scheduleInvalidChatterBackoff();
       return { accepted: false, soloAdded: 0, duetsAdded: 0 };
@@ -433,10 +443,13 @@ export async function requestAiChatterBatchAsync(
     serverChatterBackoffUntil = 0;
     return ingest;
   } catch {
-    serverChatterBackoffUntil = Date.now() + CLIENT_CHATTER_BACKOFF_MS;
+    if (!options?.signal?.aborted) {
+      serverChatterBackoffUntil = Date.now() + CLIENT_CHATTER_BACKOFF_MS;
+    }
     return { accepted: false, soloAdded: 0, duetsAdded: 0 };
   } finally {
     clearTimeout(timer);
+    options?.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -546,9 +559,10 @@ export function applyProtagonistDiaryRefinement(
 export async function requestProtagonistDiaryRefinementAsync(
   world: WorldState,
   agent: Agent,
-  entry: DiaryEntry
+  entry: DiaryEntry,
+  options?: { signal?: AbortSignal }
 ): Promise<{ refined: boolean; text?: string; transientFailure: boolean }> {
-  if (getWorldRules(world).aiChatterEnabled === false) {
+  if (getWorldRules(world).aiChatterEnabled === false || options?.signal?.aborted) {
     return { refined: false, transientFailure: false };
   }
   if (typeof fetch !== 'function') {
@@ -560,6 +574,8 @@ export async function requestProtagonistDiaryRefinementAsync(
   }
 
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), CLIENT_CHATTER_TIMEOUT_MS);
   try {
     const response = await fetch('/api/ai/diary-entry', {
@@ -581,6 +597,10 @@ export async function requestProtagonistDiaryRefinementAsync(
       signal: controller.signal,
     });
 
+    if (options?.signal?.aborted) {
+      return { refined: false, transientFailure: false };
+    }
+
     if (!response.ok) {
       let retryMs = CLIENT_CHATTER_BACKOFF_MS;
       try {
@@ -596,6 +616,9 @@ export async function requestProtagonistDiaryRefinementAsync(
     }
 
     const payload = (await response.json()) as { ok?: boolean; text?: unknown };
+    if (options?.signal?.aborted) {
+      return { refined: false, transientFailure: false };
+    }
     const cleanText = payload?.ok ? sanitizeProtagonistDiaryText(payload.text) : '';
     if (!cleanText) {
       protagonistDiaryBackoffUntilMs = Date.now() + CLIENT_CHATTER_BACKOFF_MS;
@@ -606,9 +629,13 @@ export async function requestProtagonistDiaryRefinementAsync(
     protagonistDiaryNextAllowedAtMs = Date.now() + PROTAGONIST_DIARY_COOLDOWN_MS;
     return { refined: true, text: cleanText, transientFailure: false };
   } catch {
+    if (options?.signal?.aborted) {
+      return { refined: false, transientFailure: false };
+    }
     protagonistDiaryBackoffUntilMs = Date.now() + CLIENT_CHATTER_BACKOFF_MS;
     return { refined: false, transientFailure: true };
   } finally {
     clearTimeout(timer);
+    options?.signal?.removeEventListener('abort', onExternalAbort);
   }
 }

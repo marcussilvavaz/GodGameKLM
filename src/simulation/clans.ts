@@ -1043,7 +1043,14 @@ export function updateClansDaily(
   rng: () => number,
   emitEvent?: ClanEventEmitter
 ): void {
-  const alive = world.agents.filter((a) => a.alive && a.species === 'human');
+  const alive = world.agents.filter(
+    (a) =>
+      a.alive &&
+      a.species === 'human' &&
+      !a.unconscious &&
+      !a.captiveInStructureId &&
+      !a.inDungeonId
+  );
   const getVid = (ag: Agent): string =>
     getAgentVillage(world, ag)?.id ?? ag.villageId ?? world.villages[0]?.id ?? 'default';
   const hasRoomInVillage = (ag: Agent): boolean => {
@@ -1280,6 +1287,13 @@ export function tryTriggerClanCoupOrExpulsion(
     ) {
       if (!forceRoll && subRng() >= 0.35) continue;
       challenger.clanId = null;
+      if (
+        clanVillage?.council &&
+        clanVillage.council.chiefAgentId === challenger.id &&
+        clanVillage.council.chiefClanId === clan.id
+      ) {
+        clanVillage.council.chiefClanId = null;
+      }
       addClanHistoryMilestone(
         clan,
         `${challenger.name} foi expulso da casa por ${leader.name} no Ano ${world.time.year}`

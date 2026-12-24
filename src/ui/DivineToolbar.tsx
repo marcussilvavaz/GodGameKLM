@@ -272,7 +272,7 @@ export function DivineToolbar({
               role="dialog"
               aria-label="Gaveta de Invocação Divina"
               data-testid="divine-summon-drawer"
-              className="pointer-events-auto w-[335px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-132px)] overflow-y-auto rounded-2xl border border-[#C9B390] bg-[#FAF5E8]/98 p-2.5 text-[#2D241E] shadow-[0_8px_24px_rgba(45,36,30,0.24)] backdrop-blur-sm flex flex-col gap-2"
+              className="warm-scroll pointer-events-auto w-[335px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-132px)] overflow-y-auto overscroll-contain rounded-2xl border border-[#C9B390] bg-[#FAF5E8]/98 p-2.5 text-[#2D241E] shadow-[0_8px_24px_rgba(45,36,30,0.24)] backdrop-blur-sm flex flex-col gap-2"
             >
           {/* Cabeçalho da Gaveta: Título + Fé + Toggle Modo Livre + Fechar */}
           <div className="flex items-center justify-between border-b border-[#E4D5B8] pb-1.5">
@@ -364,7 +364,7 @@ export function DivineToolbar({
 
           {/* Conteúdo Aba 1: Criaturas & Chefes */}
           {summonTab === 'creatures' && (
-            <div className="grid grid-cols-2 gap-1.5 max-h-[220px] overflow-y-auto pr-0.5">
+            <div className="grid grid-cols-2 gap-1.5 pr-0.5">
               {CREATURE_CATALOG.map((creature) => {
                 const cost = freeFaithMode ? 0 : CREATURE_SUMMON_COSTS[creature.id];
                 const canAfford = freeFaithMode || divineFaith >= cost;
@@ -433,7 +433,7 @@ export function DivineToolbar({
 
           {/* Conteúdo Aba 2: Clima & Catástrofes */}
           {summonTab === 'weather' && (
-            <div className="flex flex-col gap-1.5 max-h-[220px] overflow-y-auto pr-0.5">
+            <div className="flex flex-col gap-1.5 pr-0.5">
               {WEATHER_CATALOG.map((item) => {
                 const cost = freeFaithMode ? 0 : WEATHER_SUMMON_COSTS[item.id];
                 const canAfford = freeFaithMode || divineFaith >= cost;

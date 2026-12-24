@@ -21,6 +21,7 @@ import {
 export interface WordOfGodModalProps {
   isOpen: boolean;
   world: WorldState | null;
+  worldEpoch?: number;
   divineFaith: number;
   freeFaithMode: boolean;
   isSubmitting: boolean;
@@ -33,6 +34,7 @@ export interface WordOfGodModalProps {
 export function WordOfGodModal({
   isOpen,
   world,
+  worldEpoch = 0,
   divineFaith,
   freeFaithMode,
   isSubmitting,
@@ -42,6 +44,10 @@ export function WordOfGodModal({
   onClose,
 }: WordOfGodModalProps) {
   const [text, setText] = useState('');
+
+  useEffect(() => {
+    setText('');
+  }, [worldEpoch]);
 
   useEffect(() => {
     if (!isOpen) return;

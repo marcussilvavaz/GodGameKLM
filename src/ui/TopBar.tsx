@@ -14,7 +14,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { DayPhase, Season, SimulationSpeed } from '../types/world';
 
 export interface TopBarVillageOption {
@@ -115,13 +115,29 @@ export function TopBar({
 }: TopBarProps) {
   const [isMobileExpanded, setIsMobileExpanded] = useState(false);
   const [copiedSeed, setCopiedSeed] = useState(false);
+  const copySeedTimerRef = useRef<number | null>(null);
   const hasMultipleVillages = villages.length > 1 && Boolean(onSelectVillage);
+
+  useEffect(() => {
+    return () => {
+      if (copySeedTimerRef.current !== null) {
+        window.clearTimeout(copySeedTimerRef.current);
+        copySeedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleCopySeed = async () => {
     try {
       await navigator.clipboard.writeText(seedCode);
       setCopiedSeed(true);
-      window.setTimeout(() => setCopiedSeed(false), 1800);
+      if (copySeedTimerRef.current !== null) {
+        window.clearTimeout(copySeedTimerRef.current);
+      }
+      copySeedTimerRef.current = window.setTimeout(() => {
+        setCopiedSeed(false);
+        copySeedTimerRef.current = null;
+      }, 1800);
     } catch {
       // ignore
     }

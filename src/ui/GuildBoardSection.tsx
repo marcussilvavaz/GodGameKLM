@@ -555,11 +555,13 @@ export function GuildBoardSection({
             ) : (
               sortedGuildParties.map((p) => {
                 const isExpanded = expandedPartyId === p.id;
-                const leader = agentById.get(p.leaderId);
-                const vice = p.viceLeaderId ? agentById.get(p.viceLeaderId) ?? null : null;
+                const rawLeader = agentById.get(p.leaderId);
+                const leader = rawLeader?.alive ? rawLeader : undefined;
+                const rawVice = p.viceLeaderId ? agentById.get(p.viceLeaderId) ?? null : null;
+                const vice = rawVice?.alive ? rawVice : null;
                 const contractors = p.contractorIds
                   .map((id) => agentById.get(id))
-                  .filter((a): a is NonNullable<typeof a> => Boolean(a));
+                  .filter((a): a is NonNullable<typeof a> => Boolean(a && a.alive));
                 const partyRank = getGuildPartyRank(p);
                 const statusMeta = PARTY_STATUS_LABELS_PT[p.status] ?? PARTY_STATUS_LABELS_PT.idle;
                 const activeQuest = p.activeQuestId ? questById.get(p.activeQuestId) ?? null : null;

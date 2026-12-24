@@ -1144,7 +1144,7 @@ export function registerOptionalSprite(key: SpriteKey, url: string): void {
     requestedSprites.delete(key);
     const prev = failedSpriteRetries.get(key);
     const count = (prev?.count ?? 0) + 1;
-    const backoffMs = Math.min(30000, 1500 * Math.pow(2, count - 1));
+    const backoffMs = Math.min(30000, 1500 * Math.pow(2, Math.min(count - 1, 5)));
     failedSpriteRetries.set(key, { count, nextRetryAt: Date.now() + backoffMs });
   };
 
@@ -1159,6 +1159,31 @@ export function registerOptionalSprite(key: SpriteKey, url: string): void {
   img.src = url;
 }
 
+export function resetFailedSpriteBackoff(): void {
+  failedSpriteRetries.forEach((info) => {
+    info.nextRetryAt = 0;
+  });
+}
+
+let retryRecoveryListenersAttached = false;
+function ensureRetryRecoveryListeners(): void {
+  if (retryRecoveryListenersAttached || typeof window === 'undefined') return;
+  retryRecoveryListenersAttached = true;
+  const triggerRecovery = () => {
+    if (failedSpriteRetries.size === 0) return;
+    resetFailedSpriteBackoff();
+    notifySpriteLoaded();
+  };
+  window.addEventListener('online', triggerRecovery);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        triggerRecovery();
+      }
+    });
+  }
+}
+
 export function getLoadedSprite(key: SpriteKey): ProcessedSprite | null {
   const existing = loadedSprites.get(key);
   if (existing) {
@@ -1171,7 +1196,7 @@ export function getLoadedSprite(key: SpriteKey): ProcessedSprite | null {
   // Carregamento sob demanda para sprites periféricos/bestiário listados no manifest ou fallback lazy
   if (!requestedSprites.has(key) && typeof window !== 'undefined') {
     const retryInfo = failedSpriteRetries.get(key);
-    if (retryInfo && (retryInfo.count >= 3 || Date.now() < retryInfo.nextRetryAt)) {
+    if (retryInfo && Date.now() < retryInfo.nextRetryAt) {
       const fbKey = DUNGEON_SLOT_FALLBACK_KEYS[key];
       return fbKey ? getLoadedSprite(fbKey) : null;
     }
@@ -1196,6 +1221,7 @@ export function getLoadedSpriteUrl(key: SpriteKey): string | null {
 export async function preloadOptionalSprites(): Promise<void> {
   if (preloadStarted || typeof window === 'undefined') return;
   preloadStarted = true;
+  ensureRetryRecoveryListeners();
 
   for (const [key, url] of Object.entries(DEFAULT_SPRITE_PATHS)) {
     if (typeof url === 'string' && url.trim().length > 0) {

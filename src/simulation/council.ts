@@ -428,9 +428,7 @@ export function runVillageCouncilElection(
   if (adults.length === 0) return null;
 
   const villageClans = getActiveClans(world, village.id).filter((c) =>
-    world.agents.some(
-      (a) => a.alive && a.species === 'human' && a.villageId === village.id && a.clanId === c.id
-    )
+    adults.some((a) => a.clanId === c.id)
   );
 
   // Sem clãs ativos, só forma conselho informal se a vila já tiver >= 4 adultos
@@ -479,8 +477,11 @@ export function runVillageCouncilElection(
       : COUNCIL_ELECTION_MAX_YEARS;
 
   const prevCouncil = village.council;
+  const effectiveChiefClanId = chief.clanId ?? null;
   const sameRulingClan = Boolean(
-    prevCouncil?.chiefClanId && winnerClan?.id && prevCouncil.chiefClanId === winnerClan.id
+    prevCouncil?.chiefClanId &&
+      effectiveChiefClanId &&
+      prevCouncil.chiefClanId === effectiveChiefClanId
   );
   const nextTension = sameRulingClan
     ? Math.max(0, (prevCouncil?.faithTension ?? 0) - 1)
@@ -490,7 +491,7 @@ export function runVillageCouncilElection(
     chiefAgentId: chief.id,
     marshalAgentId: marshal?.id ?? null,
     treasurerAgentId: treasurer?.id ?? null,
-    chiefClanId: winnerClan?.id ?? null,
+    chiefClanId: effectiveChiefClanId,
     nextElectionYear: world.time.year + termSpan,
     rulingFocus,
     ...(nextTension > 0 ? { faithTension: nextTension } : {}),
@@ -638,7 +639,14 @@ export function handleCouncilSuccessionForVillage(
 
   const wasChiefVacant =
     Boolean(council.chiefAgentId && !aliveSet.has(council.chiefAgentId)) ||
-    Boolean(!council.chiefAgentId && council.chiefClanId && adults.length > 0);
+    Boolean(
+      !council.chiefAgentId &&
+        adults.length > 0 &&
+        (Boolean(council.chiefClanId) ||
+          Boolean(council.marshalAgentId) ||
+          Boolean(council.treasurerAgentId) ||
+          Boolean(deceasedId))
+    );
   const isCouncilConstituted = Boolean(council.chiefAgentId || wasChiefVacant);
   const wasMarshalVacant =
     Boolean(council.marshalAgentId && !aliveSet.has(council.marshalAgentId)) ||
@@ -1066,7 +1074,10 @@ export function tryTriggerOrganicVillageSplit(
       a.species === 'human' &&
       a.villageId === motherVillage.id &&
       a.id !== chiefId &&
+      !isSacredProphet(a) &&
       !a.partyId &&
+      !a.diplomaticMission &&
+      !a.vendettaMission &&
       !a.inDungeonId &&
       !a.captiveInStructureId &&
       !a.unconscious
@@ -1249,8 +1260,11 @@ export function tryTriggerOrganicVillageSplit(
     adultDissidents[0];
 
   let foundedClan: Clan | null = null;
-  if (rivalClan && dissidentLeader && rivalClan.leaderId === dissidentLeader.id) {
-    // O clã rival inteiro migra sua sede para a nova vila
+  const isMotherChiefClan = Boolean(
+    rivalClan && motherVillage.council?.chiefClanId === rivalClan.id
+  );
+  if (rivalClan && !isMotherChiefClan && dissidentLeader && rivalClan.leaderId === dissidentLeader.id) {
+    // O clã rival inteiro migra sua sede para a nova vila (nunca migra o chiefClanId da vila-mãe)
     rivalClan.villageId = newVillage.id;
     rivalClan.rivalryScore = 15;
     rivalClan.rivalClanId = null;
@@ -1538,12 +1552,26 @@ export function evaluateProphetCouncilClashesDaily(
     }
     const aspect = getVillageAnchoredFaith(world, village) ?? prophet.prophet.aspect;
 
-    // Cooldown determinístico de 5–7 dias por vila
+    // v0.39.0 / v0.40.1: Verifica incidentes sagrados pendentes ANTES do cooldown rotineiro (5–7d)
+    // para que profanação / Terra Santa furem o cooldown e preservem pendingSacredReason/VillageId até a diplomacia consumir.
+    let pendingRel: NonNullable<WorldState['diplomacy']>[string] | null = null;
+    if (world.diplomacy) {
+      for (const rel of Object.values(world.diplomacy)) {
+        if (!rel.pendingSacredCouncilReview) continue;
+        if (rel.villageAId !== village.id && rel.villageBId !== village.id) continue;
+        if (rel.pendingSacredVillageId && rel.pendingSacredVillageId !== village.id) continue;
+        pendingRel = rel;
+        break;
+      }
+    }
+
+    // Cooldown determinístico de 5–7 dias por vila (incidentes sagrados pendentes furam o cooldown rotineiro)
     const cooldownHash = hashStringDeterministic(`${world.seed}:${village.id}:faithCd:${council.lastFaithClashDay ?? 0}`);
     const cooldownDays =
       FAITH_CLASH_MIN_COOLDOWN_DAYS +
       (cooldownHash % (FAITH_CLASH_MAX_COOLDOWN_DAYS - FAITH_CLASH_MIN_COOLDOWN_DAYS + 1));
     if (
+      !pendingRel?.pendingSacredCouncilReview &&
       council.lastFaithClashDay !== undefined &&
       totalDays - council.lastFaithClashDay < cooldownDays
     ) {
@@ -1564,18 +1592,6 @@ export function evaluateProphetCouncilClashesDaily(
       Boolean(world.activeBossThreat && world.activeBossThreat.state !== 'defeated') ||
       villageClans.some((c) => (c.rivalryScore ?? 0) >= 30) ||
       peers.some((p) => p.trust <= -20);
-
-    // v0.39.0: Prioriza agravantes sagrados pendentes (profanação / Terra Santa / v0.40.0) sem import circular
-    let pendingRel: NonNullable<WorldState['diplomacy']>[string] | null = null;
-    if (world.diplomacy) {
-      for (const rel of Object.values(world.diplomacy)) {
-        if (!rel.pendingSacredCouncilReview) continue;
-        if (rel.villageAId !== village.id && rel.villageBId !== village.id) continue;
-        if (rel.pendingSacredVillageId && rel.pendingSacredVillageId !== village.id) continue;
-        pendingRel = rel;
-        break;
-      }
-    }
 
     const clashSeed = hashStringDeterministic(`${world.seed}:${village.id}:faith:${totalDays}`);
     const altRoll = clashSeed % 100;
@@ -1602,10 +1618,9 @@ export function evaluateProphetCouncilClashesDaily(
                 : 'Zelo doutrinário da fé',
         };
       }
-      // Limpa o aviso pendente assim que o Conselho efetivamente avalia (ou confirma alinhamento em defesa)
+      // Limpa apenas a revisão do Conselho; preserva pendingSacredReason/pendingSacredVillageId
+      // para que updateDiplomacyDaily leia o gatilho de Guerra Santa no mesmo dia.
       delete pendingRel.pendingSacredCouncilReview;
-      delete pendingRel.pendingSacredVillageId;
-      delete pendingRel.pendingSacredReason;
     }
     if (!proposal) {
       proposal = resolveDoctrinalClashProposal(aspect, council.rulingFocus, {

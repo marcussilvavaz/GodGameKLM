@@ -20,6 +20,7 @@ import { base64ToUint8Array, isWorldPointExplored } from './fogOfWar';
 import { addDiaryEntry, addAcquiredTrait } from './traits';
 import { pushVillageHistory } from './villages';
 import { addClanHistoryMilestone, getClanById } from './clans';
+import { handleCouncilSuccessionForVillage, syncVillageCouncilRoles } from './council';
 import {
   clearNaturalObstaclesInFootprint,
   evaluateNaturalObstacles,
@@ -407,6 +408,20 @@ export function getVillageLivingProphet(
   return null;
 }
 
+function isEligibleProphetCandidate(agent: Agent): boolean {
+  return (
+    agent.alive &&
+    agent.species === 'human' &&
+    agent.lifeStage !== 'child' &&
+    !agent.unconscious &&
+    !agent.inDungeonId &&
+    !agent.captiveInStructureId &&
+    !agent.partyId &&
+    !agent.diplomaticMission &&
+    !agent.vendettaMission
+  );
+}
+
 /**
  * Consagra um morador como o Primeiro Iluminado (Profeta) vinculado a uma estátua.
  * Aplica bônus permanentes 1 única vez (teto 10), concede traço `'Iluminado'` protegido
@@ -418,10 +433,10 @@ export function consecrateProphet(
   world: WorldState,
   emitEvent?: LostGodEventEmitter
 ): boolean {
-  if (!agent.alive || agent.species !== 'human' || agent.lifeStage === 'child') {
+  if (!isEligibleProphetCandidate(agent)) {
     return false;
   }
-  if (agent.prophet?.statsGranted) {
+  if (isSacredProphet(agent)) {
     return false;
   }
 
@@ -434,6 +449,7 @@ export function consecrateProphet(
   }
 
   const meta = LOST_GOD_STATUE_CATALOG[statue.aspect];
+  const alreadyGrantedStats = Boolean(agent.prophetStatsGranted || agent.prophet?.statsGranted);
   const prophetState: AgentProphetState = {
     aspect: statue.aspect,
     statueId: statue.id,
@@ -441,33 +457,45 @@ export function consecrateProphet(
     statsGranted: true,
   };
   agent.prophet = prophetState;
+  agent.prophetStatsGranted = true;
 
-  agent.stats.cor = Math.min(10, Math.max(1, agent.stats.cor + 1));
-  if (meta.secondaryStat === 'ast') {
-    agent.stats.ast = Math.min(10, Math.max(1, agent.stats.ast + 1));
-  } else if (meta.secondaryStat === 'vig') {
-    agent.stats.vig = Math.min(10, Math.max(1, agent.stats.vig + 1));
-  } else {
-    agent.stats.agi = Math.min(10, Math.max(1, agent.stats.agi + 1));
+  if (!alreadyGrantedStats) {
+    agent.stats.cor = Math.min(10, Math.max(1, agent.stats.cor + 1));
+    if (meta.secondaryStat === 'ast') {
+      agent.stats.ast = Math.min(10, Math.max(1, agent.stats.ast + 1));
+    } else if (meta.secondaryStat === 'vig') {
+      agent.stats.vig = Math.min(10, Math.max(1, agent.stats.vig + 1));
+    } else {
+      agent.stats.agi = Math.min(10, Math.max(1, agent.stats.agi + 1));
+    }
   }
 
   addAcquiredTrait(agent, 'Iluminado');
 
-  // v0.38.0: Ancora a fé primária da vila e garante separação de poderes (vaga assento do Conselho)
+  // v0.38.0 / v0.40.1: Ancora a fé primária da vila e garante separação de poderes (vaga assento do Conselho e dispara sucessão)
   anchorVillagePrimaryFaith(village, statue.aspect);
+  let vacatedCouncilSeat = false;
   if (village?.council) {
     if (village.council.chiefAgentId === agent.id) {
       village.council.chiefAgentId = null;
+      vacatedCouncilSeat = true;
     }
     if (village.council.marshalAgentId === agent.id) {
       village.council.marshalAgentId = null;
+      vacatedCouncilSeat = true;
     }
     if (village.council.treasurerAgentId === agent.id) {
       village.council.treasurerAgentId = null;
+      vacatedCouncilSeat = true;
     }
   }
   if (agent.councilRole) {
     agent.councilRole = null;
+    vacatedCouncilSeat = true;
+  }
+  if (vacatedCouncilSeat && village) {
+    handleCouncilSuccessionForVillage(world, village, agent.id);
+    syncVillageCouncilRoles(world, village);
   }
 
   if (village && statue.silentUntilDayByVillage?.[village.id] !== undefined) {
@@ -528,12 +556,8 @@ function findEligibleSuccessionCandidate(
   for (let i = 0; i < world.agents.length; i++) {
     const cand = world.agents[i];
     if (
-      !cand.alive ||
-      cand.species !== 'human' ||
-      cand.lifeStage === 'child' ||
+      !isEligibleProphetCandidate(cand) ||
       cand.villageId !== villageId ||
-      cand.inDungeonId ||
-      cand.captiveInStructureId ||
       isSacredProphet(cand)
     ) {
       continue;
@@ -645,7 +669,7 @@ export function processLostGodSuccessionDaily(
     if (!hasVillageDiscoveredLostGod(village, world)) continue;
     if (getVillageLivingProphet(world, village.id)) continue;
 
-    // Prioriza a estátua da fé ancorada da vila (`primaryFaith`) para evitar troca silenciosa pela ordem do catálogo
+    // Prioriza exclusivamente a estátua da fé ancorada da vila (`primaryFaith`) quando já definida
     let chosenStatue: LostGodStatue | null = null;
     if (village.primaryFaith) {
       const anchored = statues.find(
@@ -655,8 +679,7 @@ export function processLostGodSuccessionDaily(
           world.time.totalDays >= (s.silentUntilDayByVillage?.[village.id] ?? 0)
       );
       if (anchored) chosenStatue = anchored;
-    }
-    if (!chosenStatue) {
+    } else {
       for (let j = 0; j < statues.length; j++) {
         const s = statues[j];
         if (!s.discoveredByVillageIds.includes(village.id)) continue;
@@ -682,10 +705,11 @@ export function tryCompleteSilentSuccessionAtStatue(
   world: WorldState,
   emitEvent?: LostGodEventEmitter
 ): boolean {
-  if (!agent.alive || agent.species !== 'human' || agent.lifeStage === 'child') return false;
+  if (!isEligibleProphetCandidate(agent)) return false;
   const village = getAgentVillageSafe(world, agent);
   if (!village) return false;
   if (!statue.discoveredByVillageIds.includes(village.id)) return false;
+  if (village.primaryFaith && statue.aspect !== village.primaryFaith) return false;
   if (getVillageLivingProphet(world, village.id)) return false;
   const silentUntil = statue.silentUntilDayByVillage?.[village.id] ?? 0;
   if (world.time.totalDays < silentUntil) return false;
@@ -756,7 +780,10 @@ export function updateLostGodDiscovery(
         }
       }
 
-      if (!getVillageLivingProphet(world, village.id)) {
+      if (
+        !getVillageLivingProphet(world, village.id) &&
+        (!village.primaryFaith || statue.aspect === village.primaryFaith)
+      ) {
         const silentUntil = statue.silentUntilDayByVillage?.[village.id] ?? 0;
         if (world.time.totalDays >= silentUntil) {
           const ordained = consecrateProphet(ag, statue, world, emitEvent);
@@ -811,9 +838,14 @@ export function updateLostGodDiscovery(
             { ...(explorer ? { agentId: explorer.id } : {}), x: statue.x, y: statue.y }
           );
         }
-        if (!getVillageLivingProphet(world, fallbackVillage.id)) {
+        const silentUntil = statue.silentUntilDayByVillage?.[fallbackVillage.id] ?? 0;
+        if (
+          !getVillageLivingProphet(world, fallbackVillage.id) &&
+          (!fallbackVillage.primaryFaith || statue.aspect === fallbackVillage.primaryFaith) &&
+          world.time.totalDays >= silentUntil
+        ) {
           const targetAgent =
-            explorer && explorer.lifeStage !== 'child'
+            explorer && isEligibleProphetCandidate(explorer)
               ? explorer
               : findEligibleSuccessionCandidate(world, fallbackVillage.id, null, false);
           if (targetAgent) {
@@ -1154,23 +1186,14 @@ export function replaceOrConsecrateProphet(
   if (!statue) {
     return { ok: false, message: 'Não há estátua correspondente para consagração.' };
   }
-  if (!statue.discoveredByVillageIds.includes(village.id)) {
-    statue.discoveredByVillageIds.push(village.id);
-    syncVillageDiscoveredStatues(world);
-  }
-
   const currentProphet = getVillageLivingProphet(world, village.id);
   let candidate: Agent | null = null;
   if (preferredAgentId) {
     const found = world.agents.find(
       (a) =>
         a.id === preferredAgentId &&
-        a.alive &&
-        a.species === 'human' &&
         a.villageId === village.id &&
-        a.lifeStage !== 'child' &&
-        !a.inDungeonId &&
-        !a.captiveInStructureId
+        isEligibleProphetCandidate(a)
     );
     if (!found) {
       return { ok: false, message: 'Morador indicado não está elegível para se tornar Profeta.' };
@@ -1185,6 +1208,12 @@ export function replaceOrConsecrateProphet(
       ok: false,
       message: `${village.name} não possui morador adulto elegível para ser consagrado Profeta.`,
     };
+  }
+
+  // Só revela estátua e ancora fé APÓS confirmar candidato elegível
+  if (!statue.discoveredByVillageIds.includes(village.id)) {
+    statue.discoveredByVillageIds.push(village.id);
+    syncVillageDiscoveredStatues(world);
   }
 
   // Se o escolhido já é o Profeta atual, apenas sincroniza aspecto sem duplicar bônus nem traço
@@ -1202,21 +1231,18 @@ export function replaceOrConsecrateProphet(
 
   let replaced = false;
   if (currentProphet) {
+    if (currentProphet.prophet?.statsGranted) {
+      currentProphet.prophetStatsGranted = true;
+    }
     delete currentProphet.prophet;
     currentProphet.acquiredTraits = currentProphet.acquiredTraits.filter((t) => t !== 'Iluminado');
     replaced = true;
   }
 
-  // Evita re-aplicar bônus de atributo caso o candidato já tenha sido Profeta antes
-  const hadStatsGranted = Boolean(candidate.prophet?.statsGranted);
-  if (hadStatsGranted && candidate.prophet) {
-    candidate.prophet.aspect = targetAspect;
-    candidate.prophet.statueId = statue.id;
-  } else {
-    const ok = consecrateProphet(candidate, statue, world);
-    if (!ok) {
-      return { ok: false, message: `Não foi possível consagrar ${candidate.name} como Profeta.` };
-    }
+  // consecrateProphet preserva prophetStatsGranted para não duplicar atributos ao alternar ex-Profetas
+  const ok = consecrateProphet(candidate, statue, world);
+  if (!ok) {
+    return { ok: false, message: `Não foi possível consagrar ${candidate.name} como Profeta.` };
   }
 
   if (aspect && village.primaryFaith !== aspect) {
@@ -1259,8 +1285,10 @@ export function damageOrDestroyFaithShrine(
       message: `${shrineName} em ${village.name} foi destruído.`,
     };
   }
+  const currentProgress = shrine.buildProgress ?? 100;
+  const damagedProgress = Math.min(currentProgress, Math.max(0, Math.round(currentProgress * 0.45)));
   shrine.complete = false;
-  shrine.buildProgress = Math.max(20, Math.round((shrine.buildProgress || 100) * 0.45));
+  shrine.buildProgress = damagedProgress;
   pushVillageHistory(village, `Ano ${world.time.year}: ${shrineName} foi danificado.`);
   return {
     ok: true,
