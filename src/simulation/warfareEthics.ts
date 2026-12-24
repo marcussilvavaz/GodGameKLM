@@ -1081,3 +1081,49 @@ export function expireDesecratedStatuesDaily(
   }
   return expired;
 }
+
+/**
+ * v0.40.0: Acende uma Rixa de Sangue entre dois clãs ativos (exige >= 2 clãs não-extintos),
+ * respeitando `!isSacredProphet` e `isAgentBusyInExclusiveMission` no despacho imediato.
+ */
+export function igniteClanBloodFeud(
+  world: WorldState,
+  opts?: { villageId?: string; clanAId?: string; clanBId?: string }
+): { ok: boolean; duelDispatched: number; message: string } {
+  const activeClans = (world.clans ?? []).filter((c) => {
+    if (c.extinct) return false;
+    if (opts?.villageId && c.villageId !== opts.villageId) return false;
+    return world.agents.some((a) => a.alive && a.species === 'human' && a.clanId === c.id);
+  });
+
+  let clanA = opts?.clanAId ? getClanById(world, opts.clanAId) : activeClans[0] ?? null;
+  let clanB = opts?.clanBId
+    ? getClanById(world, opts.clanBId)
+    : activeClans.find((c) => c.id !== clanA?.id) ?? null;
+
+  if (!clanA || !clanB || clanA.id === clanB.id || clanA.extinct || clanB.extinct) {
+    return {
+      ok: false,
+      duelDispatched: 0,
+      message: 'São necessários dois clãs ativos distintos para acender uma Rixa de Sangue.',
+    };
+  }
+
+  if (!world.clanRelations) {
+    world.clanRelations = {};
+  }
+  const key = clanA.id < clanB.id ? `${clanA.id}::${clanB.id}` : `${clanB.id}::${clanA.id}`;
+  const prev = world.clanRelations[key];
+  world.clanRelations[key] = {
+    score: Math.min(prev?.score ?? 0, -80),
+    lastReason: 'blood_feud',
+    lastDay: world.time.totalDays,
+    lastFeudDuelDay: -999,
+  };
+  const duelDispatched = evaluateBloodFeudDuelsDaily(world);
+  return {
+    ok: true,
+    duelDispatched,
+    message: `Rixa de Sangue acesa entre ${clanA.name} e ${clanB.name}${duelDispatched > 0 ? ' (duelo iniciado)' : ''}.`,
+  };
+}

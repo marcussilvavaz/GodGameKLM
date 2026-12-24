@@ -91,6 +91,7 @@ const HOLY_WAR_REASON_LABELS: Record<HolyWarReason, string> = {
   desecration: 'profanação de estátua sagrada',
   sacred_land: 'disputa de Terra Santa',
   zeal: 'fervor doutrinário',
+  divine_decree: 'decreto divino soberano',
 };
 
 export function areFaithsOpposed(a: LostGodAspect, b: LostGodAspect): boolean {
@@ -266,6 +267,240 @@ export function getOrCreateDiplomaticRelation(
     world.diplomacy[key] = rel;
   }
   return rel;
+}
+
+/**
+ * v0.40.0: Força transição diplomática completa mantendo invariantes de trégua, Guerra Santa e missões.
+ * - Guerra / Guerra Santa divina sempre zera `truceUntilDay = 0` para furar trégua ativa.
+ * - Guerra Santa soberana grava `holyWarReason: 'divine_decree'` (ou motivo informado) e não dispara raid automático.
+ * - Paz / Pacto / Aliança limpam `holyWar*`, zeram `warExhaustion` e abortam `war_raid` em marcha.
+ */
+export function forceDiplomaticState(
+  world: WorldState,
+  villageAId: string,
+  villageBId: string,
+  state: DiplomaticState,
+  opts?: {
+    holyWar?: boolean;
+    holyWarReason?: HolyWarReason;
+    initiatorId?: string;
+    truceDays?: number;
+  }
+): { ok: boolean; relation?: DiplomaticRelation; abortedRaids: number; message: string } {
+  if (villageAId === villageBId) {
+    return { ok: false, abortedRaids: 0, message: 'Ação diplomática exige dois reinos distintos.' };
+  }
+  const vA = world.villages.find((v) => v.id === villageAId);
+  const vB = world.villages.find((v) => v.id === villageBId);
+  if (!vA || !vB) {
+    return { ok: false, abortedRaids: 0, message: 'Um ou ambos os reinos não existem mais.' };
+  }
+
+  const rel = getOrCreateDiplomaticRelation(world, villageAId, villageBId);
+  const wasWar = rel.state === 'war';
+  const totalDays = world.time.totalDays;
+  let abortedRaids = 0;
+
+  rel.state = state;
+  rel.lastStateChangeDay = totalDays;
+
+  if (state === 'war') {
+    rel.truceUntilDay = 0;
+    rel.trust = Math.min(rel.trust, -60);
+    rel.warExhaustion = 0;
+    rel.lastSkirmishDay = totalDays;
+    if (opts?.holyWar) {
+      const initiatorId =
+        opts.initiatorId === villageAId || opts.initiatorId === villageBId
+          ? opts.initiatorId
+          : villageAId;
+      rel.holyWar = true;
+      rel.holyWarInitiatorId = initiatorId;
+      rel.holyWarReason = opts.holyWarReason ?? 'divine_decree';
+      pushVillageHistory(
+        vA,
+        `Ano ${world.time.year}: Guerra Santa contra ${vB.name} (${HOLY_WAR_REASON_LABELS[rel.holyWarReason]}).`.slice(0, 115)
+      );
+      pushVillageHistory(
+        vB,
+        `Ano ${world.time.year}: Guerra Santa contra ${vA.name} (${HOLY_WAR_REASON_LABELS[rel.holyWarReason]}).`.slice(0, 115)
+      );
+      return {
+        ok: true,
+        relation: rel,
+        abortedRaids: 0,
+        message: `Guerra Santa declarada entre ${vA.name} e ${vB.name} (sem incursão automática).`,
+      };
+    }
+    delete rel.holyWar;
+    delete rel.holyWarInitiatorId;
+    delete rel.holyWarReason;
+    pushVillageHistory(vA, `Ano ${world.time.year}: Guerra declarada contra ${vB.name}.`);
+    pushVillageHistory(vB, `Ano ${world.time.year}: Guerra declarada contra ${vA.name}.`);
+    return {
+      ok: true,
+      relation: rel,
+      abortedRaids: 0,
+      message: `Guerra declarada entre ${vA.name} e ${vB.name} (sem incursão automática).`,
+    };
+  }
+
+  delete rel.holyWar;
+  delete rel.holyWarInitiatorId;
+  delete rel.holyWarReason;
+  delete rel.pendingSacredCouncilReview;
+  delete rel.pendingSacredVillageId;
+  delete rel.pendingSacredReason;
+  rel.warExhaustion = 0;
+  if (wasWar) {
+    abortedRaids = abortWarRaidMissionsForPair(world, villageAId, villageBId);
+  }
+
+  if (state === 'neutral') {
+    rel.trust = Math.max(-20, rel.trust);
+    const truceDays = Math.max(0, Math.round(opts?.truceDays ?? (wasWar ? 8 : 0)));
+    rel.truceUntilDay = truceDays > 0 ? totalDays + truceDays : 0;
+    if (wasWar) {
+      pushVillageHistory(vA, `Ano ${world.time.year}: Paz imposta com ${vB.name} (trégua de ${truceDays}d).`);
+      pushVillageHistory(vB, `Ano ${world.time.year}: Paz imposta com ${vA.name} (trégua de ${truceDays}d).`);
+    }
+    return {
+      ok: true,
+      relation: rel,
+      abortedRaids,
+      message: wasWar
+        ? `Paz imposta entre ${vA.name} e ${vB.name}${truceDays > 0 ? ` (trégua de ${truceDays} dias)` : ''}${abortedRaids > 0 ? `, ${abortedRaids} guerreiro(s) recuado(s)` : ''}.`
+        : `${vA.name} e ${vB.name} voltaram à neutralidade.`,
+    };
+  }
+
+  rel.truceUntilDay = 0;
+  rel.trust = state === 'defensive_alliance' ? Math.max(65, rel.trust) : Math.max(30, rel.trust);
+  const label = state === 'defensive_alliance' ? 'Aliança Defensiva' : 'Pacto Comercial';
+  pushVillageHistory(vA, `Ano ${world.time.year}: ${label} firmado com ${vB.name}.`);
+  pushVillageHistory(vB, `Ano ${world.time.year}: ${label} firmado com ${vA.name}.`);
+  return {
+    ok: true,
+    relation: rel,
+    abortedRaids,
+    message: `${label} selado entre ${vA.name} e ${vB.name}.`,
+  };
+}
+
+/**
+ * v0.40.0: Despacha imediatamente uma incursão `war_raid` sem teleportar nem ressuscitar moradores.
+ */
+export function dispatchWarRaidNow(
+  world: WorldState,
+  attackerId: string,
+  defenderId: string
+): { ok: boolean; dispatched: number; message: string } {
+  if (attackerId === defenderId) {
+    return { ok: false, dispatched: 0, message: 'Ataque exige dois reinos distintos.' };
+  }
+  const attackerV = world.villages.find((v) => v.id === attackerId);
+  const defenderV = world.villages.find((v) => v.id === defenderId);
+  if (!attackerV || !defenderV) {
+    return { ok: false, dispatched: 0, message: 'Um ou ambos os reinos não existem mais.' };
+  }
+  if (!areVillagesAtWar(world, attackerId, defenderId)) {
+    return {
+      ok: false,
+      dispatched: 0,
+      message: `${attackerV.name} e ${defenderV.name} não estão em guerra.`,
+    };
+  }
+
+  const warriors = world.agents.filter(
+    (a) =>
+      a.alive &&
+      a.species === 'human' &&
+      a.villageId === attackerId &&
+      a.lifeStage === 'adult' &&
+      !a.isInsideHouse &&
+      !isAgentBusyInExclusiveMission(a) &&
+      !isSacredProphet(a) &&
+      a.needs.hunger < 75 &&
+      a.hp > a.maxHp * 0.45 &&
+      (a.guildMember ||
+        a.profession === 'Caçador' ||
+        a.profession === 'Construtor' ||
+        a.personality === 'Corajoso')
+  );
+  if (warriors.length < 2) {
+    return {
+      ok: false,
+      dispatched: 0,
+      message: `${attackerV.name} não possui ao menos 2 guerreiros livres para marchar.`,
+    };
+  }
+
+  const dist = Math.hypot(attackerV.centerX - defenderV.centerX, attackerV.centerY - defenderV.centerY);
+  const missionSec = Math.max(28, Math.min(420, Math.ceil(dist / 32) + 45));
+  const squadSize = pickDiplomaticSquadSize(warriors.length, 'war_raid');
+  const raidSquad = warriors.slice(0, squadSize);
+  const rivalStatue = pickRivalStatueForRaid(world, attackerId, defenderId);
+  clearSquadRuntime(world, `dip_war_raid::${attackerId}::${defenderId}`);
+  for (const soldier of raidSquad) {
+    soldier.diplomaticMission = {
+      kind: 'war_raid',
+      targetVillageId: defenderId,
+      expiresSec: missionSec,
+      resolved: false,
+      initialCount: squadSize,
+      arrived: false,
+      ...(rivalStatue ? { targetStatueId: rivalStatue.id } : {}),
+    };
+  }
+
+  const rel = getOrCreateDiplomaticRelation(world, attackerId, defenderId);
+  rel.lastSkirmishDay = world.time.totalDays;
+  rel.warExhaustion = Math.min(100, rel.warExhaustion + (rel.holyWar ? 4 : 5));
+  return {
+    ok: true,
+    dispatched: squadSize,
+    message: `${squadSize} guerreiros de ${attackerV.name} marcharam contra ${defenderV.name}.`,
+  };
+}
+
+/**
+ * v0.40.0: Provoca incidente controlado de Terra Santa sem mover estátuas fisicamente.
+ */
+export function triggerSacredLandIncident(
+  world: WorldState,
+  ownerVillageId: string,
+  occupierVillageId: string
+): { ok: boolean; message: string } {
+  if (ownerVillageId === occupierVillageId) {
+    return { ok: false, message: 'Terra Santa exige dois reinos distintos.' };
+  }
+  const ownerV = world.villages.find((v) => v.id === ownerVillageId);
+  const occupierV = world.villages.find((v) => v.id === occupierVillageId);
+  if (!ownerV || !occupierV) {
+    return { ok: false, message: 'Reinos não encontrados para incidente de Terra Santa.' };
+  }
+  if (!ownerV.primaryFaith) {
+    return {
+      ok: false,
+      message: `${ownerV.name} ainda não possui fé ancorada para disputa de Terra Santa.`,
+    };
+  }
+  const rel = getOrCreateDiplomaticRelation(world, ownerVillageId, occupierVillageId);
+  rel.trust = Math.max(-100, rel.trust - 10);
+  recordSacredGrievanceOnRelation(rel, ownerVillageId, 'sacred_land', world.time.totalDays);
+  const aspectLabel = LOST_GOD_STATUE_CATALOG[ownerV.primaryFaith].aspectLabel;
+  pushVillageHistory(
+    ownerV,
+    `Ano ${world.time.year}: Disputa de Terra Santa (${aspectLabel}) contra ${occupierV.name}.`.slice(0, 115)
+  );
+  pushVillageHistory(
+    occupierV,
+    `Ano ${world.time.year}: Tensão de Terra Santa com ${ownerV.name}.`.slice(0, 115)
+  );
+  return {
+    ok: true,
+    message: `Incidente de Terra Santa (${aspectLabel}) aberto entre ${ownerV.name} e ${occupierV.name}.`,
+  };
 }
 
 export function areVillagesAtWar(world: WorldState, villageAId: string, villageBId: string): boolean {

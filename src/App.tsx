@@ -125,10 +125,19 @@ import { WorldMenuModal } from './ui/WorldMenuModal';
 import { ChronicleBookModal } from './ui/ChronicleBookModal';
 import { DungeonWatchModal } from './ui/DungeonWatchModal';
 import { PrayerModal } from './ui/PrayerModal';
+import { WordOfGodModal } from './ui/WordOfGodModal';
 import { GeopoliticsModal } from './ui/GeopoliticsModal';
 import { ClanSheet } from './ui/ClanSheet';
 import { applyPrayerReply } from './simulation/prayers';
 import { requestPrayerReplyAsync } from './services/prayerService';
+import {
+  executeWordOfGodPlan,
+  type WordOfGodExecutionResult,
+} from './simulation/wordOfGod';
+import {
+  createWordOfGodRequestId,
+  translateWordOfGodAsync,
+} from './services/wordOfGodService';
 import {
   resolveWatchedDungeonRun,
   type DungeonDivinePowerResult,
@@ -801,6 +810,12 @@ export default function App() {
   const prayerModalOpenRef = useRef(false);
   const [prayerSubmitting, setPrayerSubmitting] = useState(false);
   const prayerSubmittingRef = useRef(false);
+  const [wordOfGodOpen, setWordOfGodOpen] = useState(false);
+  const [wordOfGodSubmitting, setWordOfGodSubmitting] = useState(false);
+  const [wordOfGodResult, setWordOfGodResult] = useState<WordOfGodExecutionResult | null>(null);
+  const [wordOfGodSource, setWordOfGodSource] = useState<'ai' | 'offline' | null>(null);
+  const wordOfGodInFlightRef = useRef(false);
+  const wordOfGodActiveRequestIdRef = useRef<string | null>(null);
   const [geopoliticsOpen, setGeopoliticsOpen] = useState(false);
   const [geoClanSheet, setGeoClanSheet] = useState<Clan | null>(null);
   const macroInFlightRef = useRef(false);
@@ -2828,6 +2843,75 @@ export default function App() {
     [performAutoSave, showTransientDivineNotice, syncHudNow, unlockAudio]
   );
 
+  const handleOpenWordOfGod = useCallback(() => {
+    unlockAudio();
+    setWordOfGodOpen(true);
+  }, [unlockAudio]);
+
+  const handleCloseWordOfGod = useCallback(() => {
+    // Invalida qualquer resposta em voo para evitar mutação tardia com o modal fechado
+    wordOfGodActiveRequestIdRef.current = null;
+    wordOfGodInFlightRef.current = false;
+    setWordOfGodSubmitting(false);
+    setWordOfGodOpen(false);
+  }, []);
+
+  const handleSubmitWordOfGod = useCallback(
+    async (text: string) => {
+      unlockAudio();
+      const world = worldRef.current;
+      if (!world || wordOfGodInFlightRef.current) return;
+
+      const trimmed = text.trim();
+      if (!trimmed) return;
+
+      const targetSeed = world.seed;
+      const requestId = createWordOfGodRequestId();
+      wordOfGodInFlightRef.current = true;
+      wordOfGodActiveRequestIdRef.current = requestId;
+      setWordOfGodSubmitting(true);
+
+      try {
+        const translation = await translateWordOfGodAsync(world, trimmed, { requestId });
+        const liveWorld = worldRef.current;
+        if (
+          !liveWorld ||
+          liveWorld.seed !== targetSeed ||
+          wordOfGodActiveRequestIdRef.current !== requestId
+        ) {
+          return;
+        }
+
+        const execution = executeWordOfGodPlan(liveWorld, translation.plan, {
+          requestId,
+          freeFaithMode: Boolean(liveWorld.freeFaithMode),
+          emitEvent: (type, msg, target, opts) =>
+            pushWorldEvent(liveWorld, type, msg, target, undefined, opts),
+        });
+
+        setWordOfGodSource(translation.source);
+        setWordOfGodResult(execution);
+
+        if (execution.ok) {
+          showTransientDivineNotice(
+            execution.manifested[0] ?? 'A Palavra de Deus se manifestou no vale.'
+          );
+          performAutoSave(true);
+        } else if (execution.blockedReason === 'insufficient_faith') {
+          showTransientDivineNotice('Fé insuficiente para pronunciar este decreto.');
+        }
+
+        syncHudNow();
+      } finally {
+        if (wordOfGodActiveRequestIdRef.current === requestId) {
+          wordOfGodInFlightRef.current = false;
+          setWordOfGodSubmitting(false);
+        }
+      }
+    },
+    [performAutoSave, showTransientDivineNotice, syncHudNow, unlockAudio]
+  );
+
   const handleExitFollowLifeDefault = useCallback(() => {
     handleExitFollowLife({ keepSelection: false, keepFollowing: false });
   }, [handleExitFollowLife]);
@@ -3065,6 +3149,8 @@ export default function App() {
                   onToggleFreeFaithMode={handleToggleFreeFaithMode}
                   divineEyeActive={divineEyeActive}
                   onToggleDivineEye={handleToggleDivineEye}
+                  wordOfGodActive={wordOfGodOpen}
+                  onOpenWordOfGod={handleOpenWordOfGod}
                 />
 
                 <div
@@ -3205,6 +3291,18 @@ export default function App() {
         onSubmitReply={handleSubmitPrayerReply}
         onFocusAgent={handleFocusPrayingAgent}
         onClose={handleClosePrayerModal}
+      />
+
+      <WordOfGodModal
+        isOpen={wordOfGodOpen}
+        world={worldRef.current}
+        divineFaith={hud.divineFaith}
+        freeFaithMode={hud.freeFaithMode}
+        isSubmitting={wordOfGodSubmitting}
+        lastResult={wordOfGodResult}
+        lastSource={wordOfGodSource}
+        onSubmitDecree={handleSubmitWordOfGod}
+        onClose={handleCloseWordOfGod}
       />
 
       <GeopoliticsModal

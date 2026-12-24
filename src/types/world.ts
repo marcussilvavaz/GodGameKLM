@@ -1475,7 +1475,7 @@ export interface Village {
 
 export type DiplomaticState = 'neutral' | 'trade_pact' | 'defensive_alliance' | 'war';
 
-export type HolyWarReason = 'desecration' | 'sacred_land' | 'zeal';
+export type HolyWarReason = 'desecration' | 'sacred_land' | 'zeal' | 'divine_decree';
 
 export interface DiplomaticRelation {
   villageAId: string;

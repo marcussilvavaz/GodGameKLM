@@ -429,9 +429,10 @@ export function triggerBountifulSeasonEvent(
 export function triggerCropBlightEvent(
   world: WorldState,
   rng: () => number,
-  emitEvent?: WorldEventEmitter
+  emitEvent?: WorldEventEmitter,
+  options?: { force?: boolean }
 ): ActiveWorldEventState | null {
-  if (!canStartMajorCrisis(world)) return null;
+  if (!options?.force && !canStartMajorCrisis(world)) return null;
   const village = world.villages[0];
   if (!village) return null;
 
@@ -440,7 +441,9 @@ export function triggerCropBlightEvent(
     expiresDay: world.time.totalDays + 3,
   };
   world.activeWorldEvent = evt;
-  markMajorCrisisTriggered(world, rng);
+  if (!options?.force) {
+    markMajorCrisisTriggered(world, rng);
+  }
 
   let firstAffectedPlot: (typeof world.farmPlots)[number] | null = null;
   for (let i = 0; i < world.farmPlots.length; i++) {
@@ -473,9 +476,10 @@ export function triggerCropBlightEvent(
 export function triggerWinterFeverOutbreakEvent(
   world: WorldState,
   rng: () => number,
-  emitEvent?: WorldEventEmitter
+  emitEvent?: WorldEventEmitter,
+  options?: { force?: boolean }
 ): ActiveWorldEventState | null {
-  if (!canStartMajorCrisis(world)) return null;
+  if (!options?.force && !canStartMajorCrisis(world)) return null;
   const village = world.villages[0];
   if (!village) return null;
 
@@ -484,7 +488,9 @@ export function triggerWinterFeverOutbreakEvent(
     expiresDay: world.time.totalDays + 4,
   };
   world.activeWorldEvent = evt;
-  markMajorCrisisTriggered(world, rng);
+  if (!options?.force) {
+    markMajorCrisisTriggered(world, rng);
+  }
 
   const healthyAdults = world.agents.filter(
     (a) =>
@@ -540,10 +546,11 @@ export function triggerWinterFeverOutbreakEvent(
 export function triggerBloodMoonEvent(
   world: WorldState,
   rng: () => number,
-  emitEvent?: WorldEventEmitter
+  emitEvent?: WorldEventEmitter,
+  options?: { force?: boolean }
 ): ActiveWorldEventState | null {
-  if (!getWorldRules(world).worldBossEventsEnabled) return null;
-  if (!canStartMajorCrisis(world)) return null;
+  if (!options?.force && !getWorldRules(world).worldBossEventsEnabled) return null;
+  if (!options?.force && !canStartMajorCrisis(world)) return null;
   const villages = world.villages ?? [];
   const village =
     villages.length > 1
@@ -556,7 +563,9 @@ export function triggerBloodMoonEvent(
     expiresDay: world.time.totalDays + 2,
   };
   world.activeWorldEvent = evt;
-  markMajorCrisisTriggered(world, rng);
+  if (!options?.force) {
+    markMajorCrisisTriggered(world, rng);
+  }
 
   emitEvent?.(
     'monster',

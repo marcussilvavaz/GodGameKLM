@@ -3778,7 +3778,10 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       const validVillageIds = new Set(normalizedVillages.map((v) => v.id));
       const res: Record<string, DiplomaticRelation> = {};
       const isHolyWarReason = (val: unknown): val is HolyWarReason =>
-        val === 'desecration' || val === 'sacred_land' || val === 'zeal';
+        val === 'desecration' ||
+        val === 'sacred_land' ||
+        val === 'zeal' ||
+        val === 'divine_decree';
       const currentDay =
         isRecord(rawWorld.time) && isFiniteNumber(rawWorld.time.totalDays)
           ? Math.floor(rawWorld.time.totalDays)

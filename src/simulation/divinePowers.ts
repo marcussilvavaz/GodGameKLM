@@ -921,13 +921,14 @@ export function summonDivineCreature(
   wy: number,
   isFreeMode?: boolean,
   rng?: () => number,
-  emitEvent?: DivineEventEmitter
+  emitEvent?: DivineEventEmitter,
+  options?: { skipFaithCost?: boolean; ignoreCooldown?: boolean }
 ): DivinePowerResult {
-  const effectiveFreeMode = isFreeMode ?? Boolean(world.freeFaithMode);
+  const effectiveFreeMode = options?.skipFaithCost || (isFreeMode ?? Boolean(world.freeFaithMode));
   const cost = effectiveFreeMode ? 0 : CREATURE_SUMMON_COSTS[species];
   const currentFaith = world.divineFaith ?? 100;
 
-  if (currentFaith < cost) {
+  if (!options?.skipFaithCost && currentFaith < cost) {
     return {
       ok: false,
       kind: 'map',
@@ -1149,13 +1150,14 @@ export function summonDivineWeather(
   world: WorldState,
   kind: SummonWeatherId,
   isFreeMode?: boolean,
-  emitEvent?: DivineEventEmitter
+  emitEvent?: DivineEventEmitter,
+  options?: { skipFaithCost?: boolean; ignoreCooldown?: boolean }
 ): DivinePowerResult {
-  const effectiveFreeMode = isFreeMode ?? Boolean(world.freeFaithMode);
+  const effectiveFreeMode = options?.skipFaithCost || (isFreeMode ?? Boolean(world.freeFaithMode));
   const cost = effectiveFreeMode ? 0 : WEATHER_SUMMON_COSTS[kind];
   const currentFaith = world.divineFaith ?? 100;
 
-  if (currentFaith < cost) {
+  if (!options?.skipFaithCost && currentFaith < cost) {
     return {
       ok: false,
       kind: 'map',

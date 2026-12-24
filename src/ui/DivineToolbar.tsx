@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   Flame,
+  ScrollText,
   Skull,
   Sparkles,
   Sprout,
@@ -39,6 +40,8 @@ export interface DivineToolbarProps {
   onToggleFreeFaithMode?: () => void;
   divineEyeActive?: boolean;
   onToggleDivineEye?: () => void;
+  wordOfGodActive?: boolean;
+  onOpenWordOfGod?: () => void;
 }
 
 const MAP_POWERS: Array<{
@@ -135,6 +138,8 @@ export function DivineToolbar({
   onToggleFreeFaithMode,
   divineEyeActive = false,
   onToggleDivineEye,
+  wordOfGodActive = false,
+  onOpenWordOfGod,
 }: DivineToolbarProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [isSummonOpen, setIsSummonOpen] = useState(false);
@@ -593,6 +598,28 @@ export function DivineToolbar({
               <span>Poderes</span>
               <Wand2 className="h-4 w-4 text-[#C25934]" />
             </button>
+
+            {onOpenWordOfGod && (
+              <button
+                type="button"
+                onClick={() => {
+                  closeMenus();
+                  if (activePower) onCancelPower();
+                  if (activeSummonCreature) onCancelSummonCreature?.();
+                  onOpenWordOfGod();
+                }}
+                aria-pressed={wordOfGodActive}
+                data-testid="mobile-word-of-god-btn"
+                className={`flex min-h-[44px] items-center justify-between gap-2 rounded-xl px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                  wordOfGodActive
+                    ? 'bg-[#3b2f24] text-[#FFFDF8]'
+                    : 'bg-[#FBF0D4] text-[#7C3A0B] hover:bg-[#F3E1B2]'
+                }`}
+              >
+                <span>Palavra de Deus</span>
+                <ScrollText className="h-4 w-4 shrink-0" />
+              </button>
+            )}
           </div>
         )}
         </div>
@@ -736,6 +763,31 @@ export function DivineToolbar({
           <Wand2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>Poderes</span>
         </button>
+
+        {/* Botão Palavra de Deus (v0.40.0) */}
+        {onOpenWordOfGod && (
+          <button
+            type="button"
+            onClick={() => {
+              closeMenus();
+              if (activePower) onCancelPower();
+              if (activeSummonCreature) onCancelSummonCreature?.();
+              onOpenWordOfGod();
+            }}
+            aria-pressed={wordOfGodActive}
+            aria-label="Abrir A Palavra de Deus"
+            title="A Palavra de Deus (decreto soberano em texto livre)"
+            data-testid="divine-word-of-god-toggle"
+            className={`flex h-11 lg:h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border px-2.5 text-xs font-semibold shadow-[0_6px_18px_rgba(45,36,30,0.18)] transition-colors cursor-pointer ${
+              wordOfGodActive
+                ? 'border-[#3b2f24] bg-[#3b2f24] text-[#FAF5E8]'
+                : 'border-[#D4A64A] bg-[#FBF0D4]/95 text-[#7C3A0B] hover:bg-[#F4E2B6]'
+            }`}
+          >
+            <ScrollText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Palavra</span>
+          </button>
+        )}
       </div>
     </div>
   );

@@ -1015,17 +1015,42 @@ export function findFaithShrineSite(
 export function startFaithShrineConstruction(
   world: WorldState,
   village: Village,
-  rng: () => number
+  rng: () => number,
+  options?: {
+    force?: boolean;
+    completeImmediately?: boolean;
+    aspectOverride?: LostGodAspect;
+  }
 ): Structure | null {
-  if (getVillageFaithShrine(world, village.id, false)) return null;
-  if (village.wood < FAITH_SHRINE_WOOD_COST) return null;
+  const existing = getVillageFaithShrine(world, village.id, false);
+  if (existing) {
+    if (options?.completeImmediately && !existing.complete) {
+      existing.buildProgress = 100;
+      existing.complete = true;
+      if (options.aspectOverride) {
+        const overrideMeta = LOST_GOD_STATUE_CATALOG[options.aspectOverride];
+        existing.shrineAspect = options.aspectOverride;
+        existing.name = `Santuário da ${overrideMeta.aspectLabel}`;
+        existing.roofColor = overrideMeta.accentHex;
+      }
+      return existing;
+    }
+    return null;
+  }
+  if (!options?.force && village.wood < FAITH_SHRINE_WOOD_COST) return null;
   const site = findFaithShrineSite(world, village, rng);
   if (!site) return null;
 
-  village.wood -= FAITH_SHRINE_WOOD_COST;
+  if (!options?.force) {
+    village.wood -= FAITH_SHRINE_WOOD_COST;
+  } else if (village.wood >= FAITH_SHRINE_WOOD_COST) {
+    village.wood -= FAITH_SHRINE_WOOD_COST;
+  }
   clearNaturalObstaclesInFootprint(world, site.x, site.y, 'faith_shrine', village);
-  const shrineAspect = getVillageAnchoredFaith(world, village) ?? undefined;
+  const shrineAspect =
+    options?.aspectOverride ?? getVillageAnchoredFaith(world, village) ?? undefined;
   const shrineMeta = shrineAspect ? LOST_GOD_STATUE_CATALOG[shrineAspect] : null;
+  const completeNow = Boolean(options?.completeImmediately);
   const shrine: Structure = {
     id: `str_${world.nextId++}`,
     kind: 'faith_shrine',
@@ -1033,8 +1058,8 @@ export function startFaithShrineConstruction(
     villageId: village.id,
     x: site.x,
     y: site.y,
-    buildProgress: 0,
-    complete: false,
+    buildProgress: completeNow ? 100 : 0,
+    complete: completeNow,
     level: 1,
     targetLevel: 1,
     upgrading: false,
@@ -1046,4 +1071,200 @@ export function startFaithShrineConstruction(
   };
   world.structures.push(shrine);
   return shrine;
+}
+
+/**
+ * v0.40.0: Altera a fé primária de uma vila sincronizando estátua descoberta,
+ * Santuário (`shrineAspect`/`name`/`roofColor`) e Profeta vivo (`prophet.aspect`/`statueId`)
+ * sem conceder bônus de atributo duplicado.
+ */
+export function overrideVillagePrimaryFaith(
+  world: WorldState,
+  village: Village,
+  newAspect: LostGodAspect
+): {
+  ok: boolean;
+  previousFaith?: LostGodAspect;
+  updatedShrine: boolean;
+  updatedProphet: boolean;
+  message: string;
+} {
+  ensureLostGodStatuesInWorld(world);
+  const statue = (world.lostGodStatues ?? []).find((s) => s.aspect === newAspect);
+  if (!statue) {
+    return {
+      ok: false,
+      updatedShrine: false,
+      updatedProphet: false,
+      message: 'Estátua correspondente ao aspecto não encontrada no mundo.',
+    };
+  }
+
+  const previousFaith = village.primaryFaith;
+  village.primaryFaith = newAspect;
+  if (!statue.discoveredByVillageIds.includes(village.id)) {
+    statue.discoveredByVillageIds.push(village.id);
+    syncVillageDiscoveredStatues(world);
+  }
+
+  const meta = LOST_GOD_STATUE_CATALOG[newAspect];
+  let updatedShrine = false;
+  const shrine = getVillageFaithShrine(world, village.id, false);
+  if (shrine) {
+    shrine.shrineAspect = newAspect;
+    shrine.name = `Santuário da ${meta.aspectLabel}`;
+    shrine.roofColor = meta.accentHex;
+    updatedShrine = true;
+  }
+
+  let updatedProphet = false;
+  const prophet = getVillageLivingProphet(world, village.id);
+  if (prophet?.prophet) {
+    prophet.prophet.aspect = newAspect;
+    prophet.prophet.statueId = statue.id;
+    updatedProphet = true;
+  }
+
+  pushVillageHistory(
+    village,
+    `Ano ${world.time.year}: Fé ancorada alterada para ${meta.aspectLabel} por decreto.`
+  );
+  return {
+    ok: true,
+    previousFaith,
+    updatedShrine,
+    updatedProphet,
+    message: `Fé de ${village.name} redefinida para ${meta.aspectLabel}${updatedShrine ? ' (Santuário sincronizado)' : ''}${updatedProphet ? ' (Profeta sincronizado)' : ''}.`,
+  };
+}
+
+/**
+ * v0.40.0: Consagra ou substitui o Profeta da vila garantindo teto rígido de 1 Profeta vivo
+ * por vila, vagando assento do Conselho e impedindo bônus/traços duplicados.
+ */
+export function replaceOrConsecrateProphet(
+  world: WorldState,
+  village: Village,
+  aspect?: LostGodAspect,
+  preferredAgentId?: string
+): { ok: boolean; prophet?: Agent; replaced?: boolean; message: string } {
+  ensureLostGodStatuesInWorld(world);
+  const targetAspect = aspect ?? village.primaryFaith ?? getVillageAnchoredFaith(world, village) ?? 'light';
+  const statue = (world.lostGodStatues ?? []).find((s) => s.aspect === targetAspect);
+  if (!statue) {
+    return { ok: false, message: 'Não há estátua correspondente para consagração.' };
+  }
+  if (!statue.discoveredByVillageIds.includes(village.id)) {
+    statue.discoveredByVillageIds.push(village.id);
+    syncVillageDiscoveredStatues(world);
+  }
+
+  const currentProphet = getVillageLivingProphet(world, village.id);
+  let candidate: Agent | null = null;
+  if (preferredAgentId) {
+    const found = world.agents.find(
+      (a) =>
+        a.id === preferredAgentId &&
+        a.alive &&
+        a.species === 'human' &&
+        a.villageId === village.id &&
+        a.lifeStage !== 'child' &&
+        !a.inDungeonId &&
+        !a.captiveInStructureId
+    );
+    if (!found) {
+      return { ok: false, message: 'Morador indicado não está elegível para se tornar Profeta.' };
+    }
+    candidate = found;
+  } else {
+    candidate = findEligibleSuccessionCandidate(world, village.id, currentProphet, false);
+  }
+
+  if (!candidate) {
+    return {
+      ok: false,
+      message: `${village.name} não possui morador adulto elegível para ser consagrado Profeta.`,
+    };
+  }
+
+  // Se o escolhido já é o Profeta atual, apenas sincroniza aspecto sem duplicar bônus nem traço
+  if (currentProphet && candidate.id === currentProphet.id) {
+    if (aspect && village.primaryFaith !== aspect) {
+      overrideVillagePrimaryFaith(world, village, aspect);
+    }
+    return {
+      ok: true,
+      prophet: currentProphet,
+      replaced: false,
+      message: `${currentProphet.name} permanece Profeta de ${village.name} (${LOST_GOD_STATUE_CATALOG[targetAspect].aspectLabel}).`,
+    };
+  }
+
+  let replaced = false;
+  if (currentProphet) {
+    delete currentProphet.prophet;
+    currentProphet.acquiredTraits = currentProphet.acquiredTraits.filter((t) => t !== 'Iluminado');
+    replaced = true;
+  }
+
+  // Evita re-aplicar bônus de atributo caso o candidato já tenha sido Profeta antes
+  const hadStatsGranted = Boolean(candidate.prophet?.statsGranted);
+  if (hadStatsGranted && candidate.prophet) {
+    candidate.prophet.aspect = targetAspect;
+    candidate.prophet.statueId = statue.id;
+  } else {
+    const ok = consecrateProphet(candidate, statue, world);
+    if (!ok) {
+      return { ok: false, message: `Não foi possível consagrar ${candidate.name} como Profeta.` };
+    }
+  }
+
+  if (aspect && village.primaryFaith !== aspect) {
+    overrideVillagePrimaryFaith(world, village, aspect);
+  }
+
+  const meta = LOST_GOD_STATUE_CATALOG[targetAspect];
+  return {
+    ok: true,
+    prophet: candidate,
+    replaced,
+    message: replaced
+      ? `${candidate.name} substituiu ${currentProphet!.name} como Profeta de ${meta.aspectLabel} em ${village.name}.`
+      : `${candidate.name} consagrado Profeta de ${meta.aspectLabel} em ${village.name}.`,
+  };
+}
+
+/**
+ * v0.40.0: Danifica ou destrói o Santuário da Fé (`faith_shrine`) de uma vila.
+ */
+export function damageOrDestroyFaithShrine(
+  world: WorldState,
+  village: Village,
+  mode: 'damage' | 'destroy'
+): { ok: boolean; shrineName?: string; message: string } {
+  const shrine = getVillageFaithShrine(world, village.id, false);
+  if (!shrine) {
+    return {
+      ok: false,
+      message: `${village.name} não possui um Santuário da Fé erguido.`,
+    };
+  }
+  const shrineName = shrine.name;
+  if (mode === 'destroy') {
+    world.structures = world.structures.filter((s) => s.id !== shrine.id);
+    pushVillageHistory(village, `Ano ${world.time.year}: ${shrineName} foi destruído.`);
+    return {
+      ok: true,
+      shrineName,
+      message: `${shrineName} em ${village.name} foi destruído.`,
+    };
+  }
+  shrine.complete = false;
+  shrine.buildProgress = Math.max(20, Math.round((shrine.buildProgress || 100) * 0.45));
+  pushVillageHistory(village, `Ano ${world.time.year}: ${shrineName} foi danificado.`);
+  return {
+    ok: true,
+    shrineName,
+    message: `${shrineName} em ${village.name} foi danificado (${shrine.buildProgress}%).`,
+  };
 }

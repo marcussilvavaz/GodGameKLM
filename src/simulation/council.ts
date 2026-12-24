@@ -1712,3 +1712,110 @@ export function evaluateProphetCouncilClashesDaily(
 
   return results;
 }
+
+/**
+ * v0.40.0: Derruba o Conselho da vila zerando os 3 assentos e `agent.councilRole` em todos
+ * os moradores; opcionalmente convoca nova eleição imediata (respeitando adultos >= 4 sem clãs).
+ */
+export function overthrowVillageCouncil(
+  world: WorldState,
+  village: Village,
+  reelect = false
+): { ok: boolean; reelected: boolean; message: string } {
+  const council = village.council ?? createDefaultVillageCouncil(world.time.year + 2);
+  council.chiefAgentId = null;
+  council.marshalAgentId = null;
+  council.treasurerAgentId = null;
+  council.chiefClanId = null;
+  village.council = council;
+
+  for (let i = 0; i < world.agents.length; i++) {
+    const a = world.agents[i];
+    if (a.villageId === village.id && a.councilRole) {
+      a.councilRole = null;
+    }
+  }
+
+  let reelected = false;
+  if (reelect) {
+    const nextCouncil = runVillageCouncilElection(world, village);
+    reelected = Boolean(nextCouncil?.chiefAgentId);
+  }
+  pushVillageHistory(
+    village,
+    reelected
+      ? `Ano ${world.time.year}: Conselho derrubado e renovado por decreto.`
+      : `Ano ${world.time.year}: Conselho da vila foi derrubado.`
+  );
+  return {
+    ok: true,
+    reelected,
+    message: reelected
+      ? `Conselho de ${village.name} derrubado e novas lideranças eleitas.`
+      : `Conselho de ${village.name} derrubado (assentos vagos).`,
+  };
+}
+
+/**
+ * v0.40.0: Dispara imediatamente um Choque de Rumo entre Profeta vivo e Chefe do Conselho
+ * sem criar relação diplomática fictícia.
+ */
+export function triggerImmediateCouncilClash(
+  world: WorldState,
+  village: Village,
+  requestedFocus?: CouncilRulingFocus
+): { ok: boolean; dispute?: CouncilFaithDispute; message: string } {
+  const council = village.council;
+  if (!council || !council.chiefAgentId) {
+    return { ok: false, message: `${village.name} não possui Conselho constituído.` };
+  }
+  const prophet = world.agents.find(
+    (a) => a.alive && a.species === 'human' && a.villageId === village.id && isSacredProphet(a)
+  );
+  if (!prophet?.prophet) {
+    return { ok: false, message: `${village.name} não possui Profeta vivo para confrontar o Conselho.` };
+  }
+  const chief = world.agents.find(
+    (a) =>
+      a.id === council.chiefAgentId &&
+      a.alive &&
+      a.species === 'human' &&
+      a.villageId === village.id &&
+      !isSacredProphet(a)
+  );
+  if (!chief) {
+    return { ok: false, message: `${village.name} não possui Chefe do Conselho ativo.` };
+  }
+
+  const aspect = getVillageAnchoredFaith(world, village) ?? prophet.prophet.aspect;
+  const focusBefore = council.rulingFocus;
+  const targetFocus: CouncilRulingFocus =
+    requestedFocus && requestedFocus !== focusBefore
+      ? requestedFocus
+      : focusBefore === 'defense'
+        ? 'expansion'
+        : 'defense';
+  const nextTension = Math.min(MAX_COUNCIL_FAITH_TENSION, (council.faithTension ?? 0) + 1);
+  council.faithTension = nextTension;
+  council.lastFaithClashDay = world.time.totalDays;
+  const dispute: CouncilFaithDispute = {
+    day: world.time.totalDays,
+    aspect,
+    prophetName: prophet.name.slice(0, 32),
+    requestedFocus: targetFocus,
+    councilFocusBefore: focusBefore,
+    councilFocusAfter: focusBefore,
+    outcome: 'resisted',
+    reason: 'Decreto divino inflamou o choque de rumo',
+  };
+  council.lastFaithDispute = dispute;
+  pushVillageHistory(
+    village,
+    `Dia ${world.time.totalDays}: Choque de rumo entre ${prophet.name} e Conselho (${nextTension}/3).`.slice(0, 115)
+  );
+  return {
+    ok: true,
+    dispute,
+    message: `Choque de rumo instaurado em ${village.name} (tensão ${nextTension}/${MAX_COUNCIL_FAITH_TENSION}).`,
+  };
+}

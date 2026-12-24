@@ -8,8 +8,8 @@
 
 - **Projeto:** ProjetoGod — God Game / Sandbox de simulação emergente focado em indivíduos.
 - **Stack:** React 19 + TypeScript + Express (`server.ts`) + Tailwind CSS v4 + HTML5 Canvas 2D + Web Audio API + `@google/genai` server-side (sem pixel art; estilo 2.5D Top-Down 3/4 de livro ilustrado à mão com **292 entradas no `manifest.json`** incluindo **20 rigsheets canônicos de 10 peças** (`RIG_TEMPLATE_HUMANOID` com raças, armaduras, Manto Élfico, Cota de Malha, Peles de Orc, 4 Vestes Sacerdotais `robe_priest_*_rigsheet`, Goblin, Bandido e monstros humanoides), **7 rigsheets canônicos de 7 peças** (`RIG_TEMPLATE_QUADRUPED`), **1 rigsheet de aranha de 10 peças** (`RIG_TEMPLATE_SPIDER`), **4 estátuas do Deus Perdido (`statue_lost_god_*`)**, **Santuário da Fé (`shrine_sanctuary`)**, **4 escudos heráldicos raciais pintados** (`realm_crest_human`/`_elf`/`_dwarf`/`_orc`), `weapon_halberd`, `hat_elf_hood`, cabeças femininas carecas raciais, `tool_pickaxe`, quadros do Slime e **10 texturas seamless de bioma** em `terrain/`).
-- **Versão Atual:** **v0.39.1 — Fechamento de Auditoria da v0.39.0 (Geopolítica Sagrada)**.
-- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), zero RNG global nos incidentes sagrados, zero `Math.random()` em migrações legadas, zero imports circulares, **393/393 testes determinísticos** em 48 arquivos.
+- **Versão Atual:** **v0.40.0 — A Palavra de Deus (Decretos Soberanos em Texto Livre)**.
+- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), zero cobrança dupla de Fé, zero `Math.random()` em migrações legadas, zero imports circulares, **398/398 testes determinísticos** em 49 arquivos.
 
 ---
 
@@ -240,6 +240,16 @@ Separação estrita entre **Tipos**, **Simulação (IA, Personalidade, Profissõ
 ---
 
 ## 4. Changelog
+
+### 2026-12-24 — v0.40.0 (A Palavra de Deus — Decretos Soberanos em Texto Livre)
+- **Resumo & Regras de Negócio:**
+  - **Motor Puro & Validação em 2 Passos (`src/simulation/wordOfGod.ts`):** schema JSON fechado (`WordOfGodPlan`) com 24 tipos de ação (`1..4` por decreto) + `unsupportedRequests` + `narrativeTone`; validação estrita contra o `world` vivo **antes** de mutar qualquer estado; **nunca adivinha** alvos ambíguos/inexistentes; cobra Fé uma única vez apenas sobre ações realmente aplicáveis (`20` simples / `35` maior / `45` múltiplo / `0` em `freeFaithMode`) com estorno se nenhuma ação concretizar; trava de idempotência por `requestId` (`WeakMap`, máx. 40 nonces); snapshot compacto `<= 3 KB`; fallback offline determinístico em PT-BR; 1 único evento consolidado `type: 'divine'` na Crônica.
+  - **Helpers Explícitos de Soberania:** `forceDiplomaticState` (fura trégua, suporta `holyWarReason: 'divine_decree'`, aborta `war_raid` e limpa `holyWar*` na paz), `dispatchWarRaidNow` (sem teleporte/ressurreição), `triggerSacredLandIncident`, `overrideVillagePrimaryFaith` (sincroniza vila + Profeta + `faith_shrine`), `replaceOrConsecrateProphet` (1 Profeta vivo/vila sem duplicar bônus), `damageOrDestroyFaithShrine`, `startFaithShrineConstruction` (`{ force, completeImmediately, aspectOverride }`), `overthrowVillageCouncil` (limpa `agent.councilRole` de todos os moradores), `triggerImmediateCouncilClash`, `igniteClanBloodFeud`, crises globais `{ force?: boolean }` em `worldEvents.ts` e `{ skipFaithCost?: boolean; ignoreCooldown?: boolean }` em `divinePowers.ts`.
+  - **Serviço Cliente & Rota Server-Side (`src/services/wordOfGodService.ts`, `server.ts`):** `POST /api/ai/word-of-god` reutilizando `aiGuard`, `callCascadeJson` (`DIRECTIVE_CASCADE_MODELS`), enquadramento `<dados_do_jogo>` contra prompt injection, sanitizador estrito de schema no servidor e timeout cliente de `13s` com fallback limpo offline.
+  - **UI & Proteção contra Reenvio (`src/ui/WordOfGodModal.tsx`, `src/ui/DivineToolbar.tsx`, `src/App.tsx`):** 4º botão **`Palavra`** / **`Palavra de Deus`** (desktop e menu mobile FAB), modal com `env(safe-area-inset-*)`, layout keyboard-safe (`items-start sm:items-center`, `max-h-[calc(100dvh-20px)]`, `overflow-y-auto`), alvos touch `>= 44px`, input `<= 220` chars, chips rápidos, badge `IA`/`Offline`, separação **Manifestado** vs **Impedido / Não existe neste mundo** e trava `wordOfGodInFlightRef` + `wordOfGodActiveRequestIdRef` contra duplo clique e resposta tardia após fechamento.
+- **Arquivos Afetados:** `src/types/world.ts`, `src/storage/saveManager.ts`, `src/simulation/divinePowers.ts`, `src/simulation/worldEvents.ts`, `src/simulation/diplomacy.ts`, `src/simulation/lostGod.ts`, `src/simulation/council.ts`, `src/simulation/warfareEthics.ts`, `src/simulation/wordOfGod.ts`, `src/services/wordOfGodService.ts`, `server.ts`, `src/ui/WordOfGodModal.tsx`, `src/ui/DivineToolbar.tsx`, `src/App.tsx`, `src/simulation/v0400.test.ts`, `MAPA_DESENVOLVIMENTO.md`.
+- **Banco / Save:** Estendido `HolyWarReason` com `'divine_decree'` e sanitizador `isHolyWarReason` em `saveManager.ts`; `holyWar`, `holyWarInitiatorId` e `holyWarReason` persistem com zero `Math.random()`. Incursões transitórias `war_raid` em andamento seguem o comportamento atual do formato de save (não há novo esquema de persistência para missões em trânsito).
+- **Validação:** `npx tsc --noEmit` / `lint_applet` PASS (0 erros), `compile_applet` PASS, **398/398 testes passando** em 49 arquivos (393 baseline + 5 novos em `src/simulation/v0400.test.ts`).
 
 ### 2026-12-23 — v0.39.1 (Micro-Patch de Fechamento de Auditoria da v0.39.0)
 - **Resumo & Regras de Negócio:**
@@ -2337,13 +2347,13 @@ O `manifest.json` conta atualmente com **279 entradas WebP** otimizadas e regist
 
 - **Integridade de Tipos (`npx tsc --noEmit` & `lint_applet`):** Aprovado sem erros.
 - **Empacotamento de Produção (`npm run build` / `compile_applet` & bundle `server.ts`):** Aprovado sem erros.
-- **Suíte Determinística (`src/simulation/*.test.ts`, 48 arquivos):** **393/393 testes aprovados** (0 falhas).
+- **Suíte Determinística (`src/simulation/*.test.ts`, 49 arquivos):** **398/398 testes aprovados** (0 falhas).
 
-## 7. Status Atual de Testes, Build & Sincronização (v0.39.1 Fechado)
+## 7. Status Atual de Testes, Build & Sincronização (v0.40.0 Fechado)
 
-- **Versão Validada:** `v0.39.1` — Fechamento de Auditoria da `v0.39.0` (separação passivo vs incidente ativo na trégua, profanação oportunista oficializada e proteção anti-retroativa zero-RNG completa em saves legados), com **393 testes determinísticos aprovados** em 48 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0390.test.ts`).
+- **Versão Validada:** `v0.40.0` — A Palavra de Deus (motor puro em 2 passos, custo único de Fé, idempotência por `requestId`, helpers soberanos, rota `POST /api/ai/word-of-god` e UI desktop/mobile), com **398 testes determinísticos aprovados** em 49 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0400.test.ts`).
 - **Typecheck (`npx tsc --noEmit`):** PASS (0 erros).
 - **Build Cliente (`vite build` / `compile_applet`) & Servidor (`esbuild server.ts`):** PASS (0 erros).
 - **Lint (`lint_applet`):** PASS (0 erros).
-- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **393/393 testes passando** (`389/389` baseline + `4/4` novos casos `v0.39.1` em `v0390.test.ts`).
-- **Próximo passo sugerido:** **A Palavra de Deus (`v0.40.0`)** reaproveitando o duto compartilhado `pendingSacredCouncilReview` / `pendingSacredReason`, além do micro-patch opcional de resgate físico para 2+ inconscientes na Guilda.
+- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **398/398 testes passando** (`393/393` baseline + `5/5` novos casos `v0.40.0` em `v0400.test.ts`).
+- **Próximo passo sugerido:** Auditoria Cega em 4 blocos da `v0.40.0` (invariantes de decreto, custo/idempotência, segurança da rota IA e UX mobile com teclado virtual).
