@@ -1565,16 +1565,58 @@ export function evaluateProphetCouncilClashesDaily(
       villageClans.some((c) => (c.rivalryScore ?? 0) >= 30) ||
       peers.some((p) => p.trust <= -20);
 
+    // v0.39.0: Prioriza agravantes sagrados pendentes (profanação / Terra Santa / v0.40.0) sem import circular
+    let pendingRel: NonNullable<WorldState['diplomacy']>[string] | null = null;
+    if (world.diplomacy) {
+      for (const rel of Object.values(world.diplomacy)) {
+        if (!rel.pendingSacredCouncilReview) continue;
+        if (rel.villageAId !== village.id && rel.villageBId !== village.id) continue;
+        if (rel.pendingSacredVillageId && rel.pendingSacredVillageId !== village.id) continue;
+        pendingRel = rel;
+        break;
+      }
+    }
+
     const clashSeed = hashStringDeterministic(`${world.seed}:${village.id}:faith:${totalDays}`);
     const altRoll = clashSeed % 100;
-    const proposal = resolveDoctrinalClashProposal(aspect, council.rulingFocus, {
-      isAtWar,
-      isSevereWinter,
-      foodCritical,
-      alivePop,
-      hasRivalryOrThreat,
-      altRoll,
-    });
+    let proposal: { requestedFocus: CouncilRulingFocus; reason: string } | null = null;
+    if (pendingRel?.pendingSacredReason) {
+      const targetFocus: CouncilRulingFocus =
+        pendingRel.pendingSacredReason === 'zeal'
+          ? isSevereWinter || foodCritical
+            ? 'defense'
+            : 'expansion'
+          : council.rulingFocus === 'defense'
+            ? isSevereWinter || isAtWar
+              ? 'defense'
+              : 'expansion'
+            : 'defense';
+      if (targetFocus !== council.rulingFocus) {
+        proposal = {
+          requestedFocus: targetFocus,
+          reason:
+            pendingRel.pendingSacredReason === 'desecration'
+              ? 'Reação à profanação sagrada'
+              : pendingRel.pendingSacredReason === 'sacred_land'
+                ? 'Disputa pela Terra Santa'
+                : 'Zelo doutrinário da fé',
+        };
+      }
+      // Limpa o aviso pendente assim que o Conselho efetivamente avalia (ou confirma alinhamento em defesa)
+      delete pendingRel.pendingSacredCouncilReview;
+      delete pendingRel.pendingSacredVillageId;
+      delete pendingRel.pendingSacredReason;
+    }
+    if (!proposal) {
+      proposal = resolveDoctrinalClashProposal(aspect, council.rulingFocus, {
+        isAtWar,
+        isSevereWinter,
+        foodCritical,
+        alivePop,
+        hasRivalryOrThreat,
+        altRoll,
+      });
+    }
     if (!proposal || proposal.requestedFocus === council.rulingFocus) continue;
 
     // Decide ceder vs. resistir via sub-RNG determinístico (zero RNG global)

@@ -425,6 +425,19 @@ test('v0.36.8-fix [1b/diplomacy/goblins]: stepRangedKiting limita kiteDist, upda
   envoy.combatCooldown = 1.6;
   envoy.x = v0.centerX + 200;
   envoy.y = v0.centerY;
+  world.diplomacy = {
+    ...(world.diplomacy ?? {}),
+    [v0.id < v1.id ? `${v0.id}::${v1.id}` : `${v1.id}::${v0.id}`]: {
+      villageAId: v0.id < v1.id ? v0.id : v1.id,
+      villageBId: v0.id < v1.id ? v1.id : v0.id,
+      state: 'war',
+      trust: -60,
+      warExhaustion: 0,
+      truceUntilDay: 0,
+      lastStateChangeDay: world.time.totalDays,
+      lastSkirmishDay: world.time.totalDays,
+    },
+  };
   envoy.diplomaticMission = {
     kind: 'war_raid',
     targetVillageId: v0.id,

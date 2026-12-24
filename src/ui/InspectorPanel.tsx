@@ -2512,6 +2512,37 @@ export function InspectorPanel({
                               </div>
                             </div>
                           )}
+                          {(() => {
+                            const diplomacyEntries = Object.values(world?.diplomacy ?? {}).filter(
+                              (r) => r.villageAId === village.id || r.villageBId === village.id
+                            );
+                            const holyWarRel = diplomacyEntries.find(
+                              (r) => r.state === 'war' && r.holyWar
+                            );
+                            const pendingRel = diplomacyEntries.find(
+                              (r) =>
+                                r.pendingSacredCouncilReview &&
+                                (!r.pendingSacredVillageId || r.pendingSacredVillageId === village.id)
+                            );
+                            const recentSacredRel = diplomacyEntries.find(
+                              (r) =>
+                                r.lastSacredIncidentDay !== undefined &&
+                                (world?.time.totalDays ?? 0) - r.lastSacredIncidentDay <= 12
+                            );
+                            if (!holyWarRel && !pendingRel && !recentSacredRel) return null;
+                            return (
+                              <div
+                                className="border-t border-[#EAE0C8] pt-1 text-[10px] font-medium text-[#7A3524] truncate"
+                                data-testid="inspector-sacred-geopolitics"
+                              >
+                                {holyWarRel
+                                  ? 'Guerra Santa ativa'
+                                  : pendingRel
+                                    ? 'Agravante sagrado · aguardando avaliação do Conselho'
+                                    : 'Tensão sagrada recente (Terra Santa/profanação)'}
+                              </div>
+                            );
+                          })()}
                         </div>
                       );
                     })()}

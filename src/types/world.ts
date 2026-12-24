@@ -1475,6 +1475,8 @@ export interface Village {
 
 export type DiplomaticState = 'neutral' | 'trade_pact' | 'defensive_alliance' | 'war';
 
+export type HolyWarReason = 'desecration' | 'sacred_land' | 'zeal';
+
 export interface DiplomaticRelation {
   villageAId: string;
   villageBId: string;
@@ -1486,6 +1488,16 @@ export interface DiplomaticRelation {
   lastSkirmishDay: number;
   lastCaravanDay?: number;
   lastCaravanFromVillageId?: string;
+  /** v0.39.0: Escalada orgânica de guerra para Guerra Santa */
+  holyWar?: boolean;
+  holyWarInitiatorId?: string;
+  holyWarReason?: HolyWarReason;
+  /** v0.39.0: Cooldown anti-spam/anti-retroativo de incidentes sagrados */
+  lastSacredIncidentDay?: number;
+  /** v0.39.0: Duto compartilhado de pressão sagrada pendente ao Conselho (reutilizável na v0.40.0) */
+  pendingSacredCouncilReview?: boolean;
+  pendingSacredVillageId?: string;
+  pendingSacredReason?: HolyWarReason;
 }
 
 export interface InterVillageCaravan {

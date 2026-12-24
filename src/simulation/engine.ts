@@ -525,6 +525,7 @@ export function classifyWorldEventMilestone(
       lower.includes('viajante perdido') ||
       lower.includes('cisão orgânica') ||
       lower.includes('declaração de guerra') ||
+      lower.includes('guerra santa') ||
       lower.includes('tratado de paz') ||
       lower.includes('pacto comercial') ||
       lower.includes('aliança defensiva') ||
@@ -7433,9 +7434,9 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
   evaluateProphetCouncilClashesDaily(world, (type, message, target) =>
     pushWorldEvent(world, type, message, target)
   );
-  // Fase 5C: Diplomacia em 4 estados e assentamentos raciais periféricos (1×/dia)
-  updateDiplomacyDaily(world, (type, message, target) =>
-    pushWorldEvent(world, type, message, target)
+  // Fase 5C + 8A Cut 2: Diplomacia em 4 estados, Terra Santa e Guerra Santa (1×/dia)
+  updateDiplomacyDaily(world, (type, message, target, options) =>
+    pushWorldEvent(world, type, message, target, undefined, options)
   );
   evaluateBloodFeudDuelsDaily(world, (type, message, target) =>
     pushWorldEvent(world, type, message, target)

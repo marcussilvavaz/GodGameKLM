@@ -13,7 +13,13 @@ import {
   isPointInAnyVillageChunk,
   moveEntityTowardWithBridge,
 } from './mapGenerator';
-import { areVillagesAtWar, getOrCreateDiplomaticRelation } from './diplomacy';
+import {
+  areVillagesAtWar,
+  getDiplomaticKey,
+  getHolyWarCombatBonus,
+  getOrCreateDiplomaticRelation,
+  recordSacredGrievanceOnRelation,
+} from './diplomacy';
 import { addClanHistoryMilestone, adjustClanRelation, getClanById } from './clans';
 import { pushVillageHistory } from './villages';
 import { addMoodMemory } from './mood';
@@ -390,12 +396,18 @@ export function stepWildernessWarEncounters(
               moveEntityTowardWithBridge(actor, other.x, other.y, 40, Math.min(0.8, dt), world);
             }
             if ((actor.combatCooldown ?? 0) <= 0) {
+              const fervor = getHolyWarCombatBonus(world, actor.villageId, other.villageId);
               resolveAgentVsAgentAttack(
                 actor,
                 other,
                 world,
                 subRng,
-                { sameFactionOnly: true },
+                {
+                  sameFactionOnly: true,
+                  ...(fervor.attack > 0
+                    ? { extraAttackBonus: fervor.attack, extraDamageBonus: fervor.damage }
+                    : {}),
+                },
                 emitEvent
               );
               actor.combatCooldown = 1.6;
@@ -792,9 +804,6 @@ export function isStatueEligibleForDesecration(
   ) {
     return false;
   }
-  if (statue.discoveredByVillageIds.includes(attackerVillageId)) {
-    return false;
-  }
   const hasAttackerProphet = world.agents.some(
     (a) =>
       a.alive &&
@@ -804,13 +813,40 @@ export function isStatueEligibleForDesecration(
   );
   if (hasAttackerProphet) return false;
 
-  if (defenderVillageId) {
-    if (!statue.discoveredByVillageIds.includes(defenderVillageId)) return false;
-    return areVillagesAtWar(world, attackerVillageId, defenderVillageId);
+  const attackerV = world.villages.find((v) => v.id === attackerVillageId);
+  const attackerDiscovered = statue.discoveredByVillageIds.includes(attackerVillageId);
+
+  const isDefenderFaithTarget = (vid: string): boolean => {
+    if (!statue.discoveredByVillageIds.includes(vid)) return false;
+    if (!areVillagesAtWar(world, attackerVillageId, vid)) return false;
+    const defV = world.villages.find((v) => v.id === vid);
+    if (attackerDiscovered) {
+      // Estátua compartilhada: só libera se AMBAS tiverem primaryFaith e a do atacante divergir da estátua
+      return Boolean(
+        attackerV?.primaryFaith &&
+          defV?.primaryFaith &&
+          attackerV.primaryFaith !== statue.aspect &&
+          defV.primaryFaith === statue.aspect
+      );
+    }
+    // Bloqueio/elegibilidade legada (v0.37.0): se a vila defensora já ancorou outra fé, não é alvo válido
+    if (defV?.primaryFaith && defV.primaryFaith !== statue.aspect) {
+      return false;
+    }
+    return true;
+  };
+
+  if (attackerDiscovered && !attackerV?.primaryFaith) {
+    return false;
   }
-  return statue.discoveredByVillageIds.some((vid) =>
-    areVillagesAtWar(world, attackerVillageId, vid)
-  );
+  if (attackerV?.primaryFaith === statue.aspect) {
+    return false;
+  }
+
+  if (defenderVillageId) {
+    return isDefenderFaithTarget(defenderVillageId);
+  }
+  return statue.discoveredByVillageIds.some((vid) => vid !== attackerVillageId && isDefenderFaithTarget(vid));
 }
 
 /**
@@ -868,14 +904,30 @@ export function tryDesecrateStatue(
   statue.desecratedUntilDay = world.time.totalDays + STATUE_DESECRATION_DURATION_DAYS;
 
   const victimNames: string[] = [];
+  const affectedRelKeys = new Set<string>();
+  const attackerDiscovered = statue.discoveredByVillageIds.includes(attackerVillageId);
   for (const vid of statue.discoveredByVillageIds) {
+    if (vid === attackerVillageId) continue;
     if (!areVillagesAtWar(world, attackerVillageId, vid)) continue;
     const victimV = world.villages.find((v) => v.id === vid);
     if (!victimV) continue;
+    // Consciência de fé na execução: não penaliza vila ancorada em outro aspecto
+    if (attackerDiscovered) {
+      if (!attackerV.primaryFaith || !victimV.primaryFaith || victimV.primaryFaith !== statue.aspect) {
+        continue;
+      }
+    } else if (victimV.primaryFaith && victimV.primaryFaith !== statue.aspect) {
+      continue;
+    }
+    const relKey = getDiplomaticKey(attackerVillageId, vid);
+    if (affectedRelKeys.has(relKey)) continue;
+    affectedRelKeys.add(relKey);
     victimNames.push(victimV.name);
 
     const rel = getOrCreateDiplomaticRelation(world, attackerVillageId, vid);
     rel.warExhaustion = Math.min(100, rel.warExhaustion + 6);
+    // v0.39.0: grava agravante estruturado sem duplicar humor/exaustão/evento
+    recordSacredGrievanceOnRelation(rel, vid, 'desecration', world.time.totalDays);
 
     pushVillageHistory(
       victimV,

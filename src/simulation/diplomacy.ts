@@ -6,7 +6,10 @@ import type {
   CouncilRulingFocus,
   DiplomaticRelation,
   DiplomaticState,
+  HolyWarReason,
   InterVillageCaravan,
+  LostGodAspect,
+  LostGodStatue,
   Structure,
   Village,
   WorldEventTarget,
@@ -36,7 +39,12 @@ import {
   isWorldCooldownTickManaged,
   rollAgentStats,
 } from './combat';
-import { isSacredProphet } from './lostGod';
+import {
+  LOST_GOD_STATUE_CATALOG,
+  getVillageLivingProphet,
+  isSacredProphet,
+  isVillageFaithMobilized,
+} from './lostGod';
 import { buildVisibleTraits, rollFounderPersonality } from './traits';
 import { clearNaturalObstaclesInFootprint, overlapsBuiltObjects } from './placement';
 import { resolveAgentVsAgentAttack } from './goblins';
@@ -58,6 +66,18 @@ import {
 export { RACE_PROFILES, type RaceProfile };
 
 export const INTER_VILLAGE_CARAVAN_COOLDOWN_DAYS = 5;
+export const SACRED_LAND_INCIDENT_MIN_COOLDOWN_DAYS = 14;
+export const SACRED_LAND_INCIDENT_MAX_COOLDOWN_DAYS = 21;
+export const HOLY_WAR_COMBAT_ATTACK_BONUS = 1;
+export const HOLY_WAR_COMBAT_DAMAGE_BONUS = 1;
+export const HOLY_WAR_EXHAUSTION_FACTOR = 0.75;
+
+export type DiplomacyEventEmitter = (
+  type: WorldEventType,
+  message: string,
+  target?: WorldEventTarget,
+  options?: { isMilestone?: boolean }
+) => void;
 
 const CARGO_KIND_LABELS_PT: Record<InterVillageCaravan['cargoKind'], string> = {
   wood: 'madeira',
@@ -66,6 +86,155 @@ const CARGO_KIND_LABELS_PT: Record<InterVillageCaravan['cargoKind'], string> = {
   herbs: 'ervas',
   food: 'alimento',
 };
+
+const HOLY_WAR_REASON_LABELS: Record<HolyWarReason, string> = {
+  desecration: 'profanação de estátua sagrada',
+  sacred_land: 'disputa de Terra Santa',
+  zeal: 'fervor doutrinário',
+};
+
+export function areFaithsOpposed(a: LostGodAspect, b: LostGodAspect): boolean {
+  return (
+    (a === 'light' && b === 'shadow') ||
+    (a === 'shadow' && b === 'light') ||
+    (a === 'flame' && b === 'nature') ||
+    (a === 'nature' && b === 'flame')
+  );
+}
+
+export function getFaithRelationshipPolarity(
+  a?: LostGodAspect | null,
+  b?: LostGodAspect | null
+): 'none' | 'same' | 'opposed' | 'different' {
+  if (!a || !b) return 'none';
+  if (a === b) return 'same';
+  if (areFaithsOpposed(a, b)) return 'opposed';
+  return 'different';
+}
+
+export interface SacredLandDispute {
+  statue: LostGodStatue;
+  ownerVillage: Village;
+  occupierVillage: Village;
+}
+
+/**
+ * Encontra estátuas ligadas à `primaryFaith` de uma vila que estejam dentro
+ * de `claimedChunks` de outra vila com `primaryFaith` diferente.
+ */
+export function findSacredLandDisputes(
+  world: WorldState,
+  vA: Village,
+  vB: Village
+): SacredLandDispute[] {
+  if (!vA.primaryFaith || !vB.primaryFaith || vA.primaryFaith === vB.primaryFaith) {
+    return [];
+  }
+  const statues = world.lostGodStatues ?? [];
+  if (statues.length === 0) return [];
+  const chunksA = new Set(vA.claimedChunks ?? [getChunkKeyFromPoint(world.map, vA.centerX, vA.centerY)]);
+  const chunksB = new Set(vB.claimedChunks ?? [getChunkKeyFromPoint(world.map, vB.centerX, vB.centerY)]);
+  const disputes: SacredLandDispute[] = [];
+
+  for (let i = 0; i < statues.length; i++) {
+    const s = statues[i];
+    const chunkKey = getChunkKeyFromPoint(world.map, s.x, s.y);
+    if (vA.primaryFaith === s.aspect && chunksB.has(chunkKey)) {
+      disputes.push({ statue: s, ownerVillage: vA, occupierVillage: vB });
+    } else if (vB.primaryFaith === s.aspect && chunksA.has(chunkKey)) {
+      disputes.push({ statue: s, ownerVillage: vB, occupierVillage: vA });
+    }
+  }
+  return disputes;
+}
+
+export function hasActiveSacredLandDisputeForVillage(
+  world: WorldState,
+  villageId: string
+): boolean {
+  const village = world.villages.find((v) => v.id === villageId);
+  if (!village || !village.primaryFaith) return false;
+  for (const other of world.villages) {
+    if (other.id === villageId || !other.primaryFaith || other.primaryFaith === village.primaryFaith) {
+      continue;
+    }
+    if (findSacredLandDisputes(world, village, other).length > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Grava um agravante religioso estruturado na relação (sem duplicar humor/exaustão/eventos),
+ * pronto para o Profeta pressionar o Conselho e ser reutilizado na v0.40.0.
+ */
+export function recordSacredGrievanceOnRelation(
+  rel: DiplomaticRelation,
+  villageId: string,
+  reason: HolyWarReason,
+  totalDays: number
+): void {
+  rel.lastSacredIncidentDay = totalDays;
+  rel.pendingSacredCouncilReview = true;
+  rel.pendingSacredVillageId = villageId;
+  rel.pendingSacredReason = reason;
+}
+
+/**
+ * Retorna bônus modesto de fervor (+1/+1) durante Guerra Santa ativa quando o lado
+ * atacante possui Profeta vivo OU Santuário concluído (sem somar em dobro).
+ */
+export function getHolyWarCombatBonus(
+  world: WorldState,
+  attackerVillageId?: string | null,
+  defenderVillageId?: string | null
+): { attack: number; damage: number } {
+  if (!attackerVillageId || !defenderVillageId || attackerVillageId === defenderVillageId) {
+    return { attack: 0, damage: 0 };
+  }
+  const rel = world.diplomacy?.[getDiplomaticKey(attackerVillageId, defenderVillageId)];
+  if (!rel || rel.state !== 'war' || !rel.holyWar) {
+    return { attack: 0, damage: 0 };
+  }
+  if (!isVillageFaithMobilized(world, attackerVillageId)) {
+    return { attack: 0, damage: 0 };
+  }
+  return {
+    attack: HOLY_WAR_COMBAT_ATTACK_BONUS,
+    damage: HOLY_WAR_COMBAT_DAMAGE_BONUS,
+  };
+}
+
+/**
+ * Encerra de forma limpa todas as incursões `war_raid` entre um par de vilas
+ * (usado na paz automática em exaustão 100 e como guarda defensiva).
+ */
+export function abortWarRaidMissionsForPair(
+  world: WorldState,
+  villageAId: string,
+  villageBId: string
+): number {
+  let aborted = 0;
+  for (let i = 0; i < world.agents.length; i++) {
+    const ag = world.agents[i];
+    const m = ag.diplomaticMission;
+    if (!m || m.kind !== 'war_raid') continue;
+    const isPair =
+      (ag.villageId === villageAId && m.targetVillageId === villageBId) ||
+      (ag.villageId === villageBId && m.targetVillageId === villageAId);
+    if (!isPair) continue;
+    ag.diplomaticMission = undefined;
+    if (!ag.unconscious && !ag.inDungeonId) {
+      ag.action = 'wandering';
+      ag.actionLabel = 'Retornando após a paz';
+      ag.targetPos = null;
+      ag.targetId = null;
+    }
+    aborted++;
+  }
+  clearSquadRuntime(world, `dip_war_raid::${villageAId}::${villageBId}`);
+  clearSquadRuntime(world, `dip_war_raid::${villageBId}::${villageAId}`);
+  return aborted;
+}
 
 export function getDiplomaticKey(idA: string, idB: string): string {
   return idA < idB ? `${idA}::${idB}` : `${idB}::${idA}`;
@@ -113,15 +282,26 @@ export function areVillagesAllied(world: WorldState, villageAId: string, village
   return state === 'trade_pact' || state === 'defensive_alliance';
 }
 
+function deterministicPairHash(seed: number, key: string, day: number): number {
+  let h = (seed ^ 0x9e3779b9) >>> 0;
+  for (let i = 0; i < key.length; i++) {
+    h = Math.imul(h ^ key.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  h = Math.imul(h ^ day, 0xc2b2ae35) >>> 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
 /**
  * Atualiza diariamente as relações diplomáticas entre todas as vilas conhecidas:
- * - Ajuste orgânico de confiança (comércio, proximidade territorial, foco do Conselho)
- * - Transições de estado (neutro -> pacto -> aliança defensiva ou guerra)
- * - Exaustão de guerra e armistício automático com trégua obrigatória
+ * - Ajuste orgânico de confiança (comércio, proximidade territorial, foco do Conselho e fé)
+ * - Incidentes de Terra Santa com cooldown longo (14–21d) fora de trégua
+ * - Trava anti-loop de trégua (piso -35 apenas para queda passiva)
+ * - Escalada orgânica para Guerra Santa com bônus de fervor e exaustão calibrada
+ * - Exaustão de guerra e armistício automático com trégua obrigatória e aborto de tropas
  */
 export function updateDiplomacyDaily(
   world: WorldState,
-  emitEvent?: (type: WorldEventType, message: string, target?: WorldEventTarget) => void
+  emitEvent?: DiplomacyEventEmitter
 ): void {
   const villages = world.villages ?? [];
   if (villages.length < 2) return;
@@ -180,14 +360,24 @@ export function updateDiplomacyDaily(
       );
       const sharedThreatActive = activeCampsCount >= 2 || activeBossThreat;
 
+      const inTruce = world.time.totalDays < rel.truceUntilDay;
+      const faithPolarity = getFaithRelationshipPolarity(vA.primaryFaith, vB.primaryFaith);
+      const mobilizedA = isVillageFaithMobilized(world, vA.id);
+      const mobilizedB = isVillageFaithMobilized(world, vB.id);
+
       let trustDelta = 0;
+      let activeSacredTrustDelta = 0;
       if (rel.state === 'trade_pact') {
         trustDelta += 2;
       } else if (rel.state === 'defensive_alliance') {
         trustDelta += 1;
       } else if (rel.state === 'war') {
-        // Durante guerra, exaustão acumula passivamente todo dia
-        rel.warExhaustion = Math.min(100, rel.warExhaustion + 2 + Math.floor(rng() * 3));
+        // Durante guerra, exaustão acumula passivamente todo dia (Guerra Santa ~25% mais lenta)
+        const baseGain = 2 + Math.floor(rng() * 3);
+        const gain = rel.holyWar
+          ? Math.max(1, Math.round(baseGain * HOLY_WAR_EXHAUSTION_FACTOR))
+          : baseGain;
+        rel.warExhaustion = Math.min(100, rel.warExhaustion + gain);
       }
 
       if (focusA === 'trade') trustDelta += 2;
@@ -198,6 +388,22 @@ export function updateDiplomacyDaily(
         trustDelta -= Math.round(
           getRaceBorderTensionCost(vA.race, vB.race) * rules.borderTensionMultiplier
         );
+      }
+
+      // Matriz de afinidade/atrito religioso (v0.39.0): pausada em trégua e neutra sem primaryFaith
+      if (rel.state !== 'war') {
+        if (faithPolarity === 'same' && (world.time.totalDays + i + j) % 3 === 0) {
+          trustDelta += 1;
+        } else if (
+          !inTruce &&
+          faithPolarity === 'opposed' &&
+          (mobilizedA || mobilizedB) &&
+          (mobilizedA && mobilizedB
+            ? (world.time.totalDays + i + j) % 2 === 0
+            : (world.time.totalDays + i + j) % 3 === 0)
+        ) {
+          trustDelta -= 1;
+        }
       }
 
       // Impulsos orgânicos e incidentes diplomáticos determinísticos (1×/dia)
@@ -289,24 +495,147 @@ export function updateDiplomacyDaily(
         }
       }
 
-      rel.trust = Math.max(-100, Math.min(100, rel.trust + trustDelta));
+      // Incidente de Terra Santa (v0.39.0): estátua ligada à primaryFaith de A dentro de claimedChunks de B
+      const sacredDisputes = findSacredLandDisputes(world, vA, vB);
+      if (rel.state !== 'war' && !inTruce && !inGracePeriod && sacredDisputes.length > 0) {
+        const pairKey = getDiplomaticKey(vA.id, vB.id);
+        const cdHash = deterministicPairHash(
+          world.seed,
+          `sacred_cd:${pairKey}`,
+          rel.lastSacredIncidentDay ?? 0
+        );
+        const cooldownDays =
+          SACRED_LAND_INCIDENT_MIN_COOLDOWN_DAYS +
+          (cdHash % (SACRED_LAND_INCIDENT_MAX_COOLDOWN_DAYS - SACRED_LAND_INCIDENT_MIN_COOLDOWN_DAYS + 1));
+        if (
+          rel.lastSacredIncidentDay === undefined ||
+          world.time.totalDays - rel.lastSacredIncidentDay >= cooldownDays
+        ) {
+          const dispute = sacredDisputes[0];
+          activeSacredTrustDelta -= 10;
+          recordSacredGrievanceOnRelation(
+            rel,
+            dispute.ownerVillage.id,
+            'sacred_land',
+            world.time.totalDays
+          );
+          const aspectLabel = LOST_GOD_STATUE_CATALOG[dispute.statue.aspect].aspectLabel;
+          pushVillageHistory(
+            dispute.ownerVillage,
+            `Ano ${world.time.year}: Terra Santa (${aspectLabel}) ocupada por ${dispute.occupierVillage.name}.`.slice(0, 115)
+          );
+          pushVillageHistory(
+            dispute.occupierVillage,
+            `Ano ${world.time.year}: Fronteira avançou sobre ${dispute.statue.name} (${dispute.ownerVillage.name}).`.slice(0, 115)
+          );
+          emitEvent?.(
+            'settlement',
+            `Disputa de Terra Santa: ${dispute.statue.name} (${aspectLabel}), reverenciada por ${dispute.ownerVillage.name}, está em terras de ${dispute.occupierVillage.name}.`,
+            { x: dispute.statue.x, y: dispute.statue.y },
+            { isMilestone: false }
+          );
+        }
+      }
+
+      // Aplica queda passiva com piso -35 durante trégua (nunca sobe trust se já estiver < -35)
+      if (inTruce && trustDelta < 0) {
+        const passiveFloor = Math.min(rel.trust, -35);
+        rel.trust = Math.max(passiveFloor, Math.min(100, rel.trust + trustDelta));
+      } else {
+        rel.trust = Math.max(-100, Math.min(100, rel.trust + trustDelta));
+      }
+      if (activeSacredTrustDelta !== 0) {
+        rel.trust = Math.max(-100, Math.min(100, rel.trust + activeSacredTrustDelta));
+      }
 
       // 3. Transições de estado diplomático
       if (rel.state === 'war') {
         if (rel.warExhaustion >= 100) {
           // Armistício / Tratado de Paz forçado por exaustão mútua
+          const wasHolyWar = Boolean(rel.holyWar);
           rel.state = 'neutral';
           rel.trust = -20;
           rel.warExhaustion = 0;
+          delete rel.holyWar;
+          delete rel.holyWarInitiatorId;
+          delete rel.holyWarReason;
           rel.truceUntilDay = world.time.totalDays + 16 + Math.floor(rng() * 8);
           rel.lastStateChangeDay = world.time.totalDays;
+          abortWarRaidMissionsForPair(world, vA.id, vB.id);
           emitEvent?.(
             'settlement',
-            `Tratado de Paz assinado entre ${vA.name} e ${vB.name}! Exaustão de guerra encerra o conflito com trégua de ${rel.truceUntilDay - world.time.totalDays} dias.`,
+            `Tratado de Paz assinado entre ${vA.name} e ${vB.name}! ${wasHolyWar ? 'A Guerra Santa se encerra' : 'Exaustão de guerra encerra o conflito'} com trégua de ${rel.truceUntilDay - world.time.totalDays} dias.`,
             { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
           );
           pushVillageHistory(vA, `Ano ${world.time.year}: Tratado de Paz selado com ${vB.name}.`);
           pushVillageHistory(vB, `Ano ${world.time.year}: Tratado de Paz selado com ${vA.name}.`);
+        } else if (
+          !rel.holyWar &&
+          vA.primaryFaith &&
+          vB.primaryFaith &&
+          vA.primaryFaith !== vB.primaryFaith &&
+          !inTruce
+        ) {
+          const prophetA = getVillageLivingProphet(world, vA.id);
+          const prophetB = getVillageLivingProphet(world, vB.id);
+          if (prophetA || prophetB) {
+            const desecratedByPair = (world.lostGodStatues ?? []).find(
+              (s) =>
+                s.desecratedByVillageId &&
+                (s.desecratedUntilDay ?? 0) > world.time.totalDays &&
+                ((s.desecratedByVillageId === vA.id && s.aspect === vB.primaryFaith) ||
+                  (s.desecratedByVillageId === vB.id && s.aspect === vA.primaryFaith))
+            );
+            let reason: HolyWarReason | null = null;
+            let initiatorId: string | null = null;
+
+            if (rel.pendingSacredReason === 'desecration' || desecratedByPair) {
+              reason = 'desecration';
+              initiatorId =
+                rel.pendingSacredVillageId === vA.id || rel.pendingSacredVillageId === vB.id
+                  ? rel.pendingSacredVillageId
+                  : desecratedByPair?.desecratedByVillageId === vA.id
+                    ? vB.id
+                    : vA.id;
+            } else if (rel.pendingSacredReason === 'sacred_land' || sacredDisputes.length > 0) {
+              reason = 'sacred_land';
+              initiatorId =
+                rel.pendingSacredVillageId === vA.id || rel.pendingSacredVillageId === vB.id
+                  ? rel.pendingSacredVillageId
+                  : sacredDisputes[0]?.ownerVillage.id ?? vA.id;
+            } else if (
+              faithPolarity === 'opposed' &&
+              (rel.pendingSacredReason === 'zeal' ||
+                (vA.council?.faithTension ?? 0) >= 1 ||
+                (vB.council?.faithTension ?? 0) >= 1)
+            ) {
+              reason = 'zeal';
+              initiatorId = prophetA ? vA.id : vB.id;
+            }
+
+            if (reason && initiatorId) {
+              rel.holyWar = true;
+              rel.holyWarInitiatorId = initiatorId;
+              rel.holyWarReason = reason;
+              const initiatorV = initiatorId === vA.id ? vA : vB;
+              const targetV = initiatorId === vA.id ? vB : vA;
+              const reasonText = HOLY_WAR_REASON_LABELS[reason];
+              pushVillageHistory(
+                initiatorV,
+                `Ano ${world.time.year}: Guerra Santa proclamada contra ${targetV.name} (${reasonText}).`.slice(0, 115)
+              );
+              pushVillageHistory(
+                targetV,
+                `Ano ${world.time.year}: ${initiatorV.name} proclamou Guerra Santa (${reasonText}).`.slice(0, 115)
+              );
+              emitEvent?.(
+                'settlement',
+                `Guerra Santa! ${initiatorV.name} convocou fervor sagrado contra ${targetV.name} por ${reasonText}.`,
+                { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 },
+                { isMilestone: true }
+              );
+            }
+          }
         }
       } else if (rel.state === 'neutral') {
         if (rel.trust >= 25) {
@@ -766,8 +1095,14 @@ export function stepDiplomaticMissions(
     const mission = ag.diplomaticMission;
     const targetVillage = villageMap.get(mission.targetVillageId);
 
-    // Conclusão de missão por tempo esgotado ou saúde crítica
-    if (mission.expiresSec <= 0 || ag.hp <= ag.maxHp * 0.25 || ag.unconscious || !targetVillage) {
+    // Conclusão de missão por tempo esgotado, saúde crítica, fim de guerra ou alvo inválido
+    if (
+      mission.expiresSec <= 0 ||
+      ag.hp <= ag.maxHp * 0.25 ||
+      ag.unconscious ||
+      !targetVillage ||
+      (mission.kind === 'war_raid' && !areVillagesAtWar(world, ag.villageId, mission.targetVillageId))
+    ) {
       ag.diplomaticMission = undefined;
       ag.action = 'wandering';
       ag.targetPos = null;
@@ -910,7 +1245,7 @@ export function stepDiplomaticMissions(
           if (!mission.resolved) {
             const rel = getOrCreateDiplomaticRelation(world, ag.villageId, targetVillage.id);
             if (!groupAlreadyResolved && !group.members.some((m) => m.diplomaticMission?.resolved)) {
-              rel.warExhaustion = Math.min(100, rel.warExhaustion + 8);
+              rel.warExhaustion = Math.min(100, rel.warExhaustion + (rel.holyWar ? 6 : 8));
               emitEvent?.(
                 'settlement',
                 `Escaramuça militar nos arredores de ${targetVillage.name}! Incursão liderada por ${ag.name} eleva a tensão.`,
@@ -977,12 +1312,18 @@ export function stepDiplomaticMissions(
                   world
                 );
               } else {
+                const fervor = getHolyWarCombatBonus(world, ag.villageId, nearestDefender.villageId);
                 resolveAgentVsAgentAttack(
                   ag,
                   nearestDefender,
                   world,
                   rng,
-                  { sameFactionOnly: true },
+                  {
+                    sameFactionOnly: true,
+                    ...(fervor.attack > 0
+                      ? { extraAttackBonus: fervor.attack, extraDamageBonus: fervor.damage }
+                      : {}),
+                  },
                   emitEvent
                 );
                 ag.combatCooldown = 1.6;
@@ -1045,12 +1386,18 @@ export function stepDiplomaticMissions(
               if (bestDist > (isRanged ? 130 : 34)) {
                 moveEntityTowardWithBridge(ag, threat.x, threat.y, 40, simDt, world);
               } else {
+                const fervor = getHolyWarCombatBonus(world, ag.villageId, threat.villageId);
                 resolveAgentVsAgentAttack(
                   ag,
                   threat,
                   world,
                   rng,
-                  { sameFactionOnly: true },
+                  {
+                    sameFactionOnly: true,
+                    ...(fervor.attack > 0
+                      ? { extraAttackBonus: fervor.attack, extraDamageBonus: fervor.damage }
+                      : {}),
+                  },
                   emitEvent
                 );
                 ag.combatCooldown = 1.5;
@@ -1118,7 +1465,7 @@ export function stepDiplomaticMissions(
 
         if (launchedAny) {
           rel.lastSkirmishDay = world.time.totalDays;
-          rel.warExhaustion = Math.min(100, rel.warExhaustion + 5);
+          rel.warExhaustion = Math.min(100, rel.warExhaustion + (rel.holyWar ? 4 : 5));
         }
       } else if (rel.state === 'defensive_alliance') {
         const threatenedByVillage = (vid: string): boolean =>

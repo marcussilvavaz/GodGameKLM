@@ -951,6 +951,15 @@ export function getVillageFaithShrine(
 }
 
 /**
+ * v0.39.0: Indica se a vila tem fé mobilizada para fins geopolíticos/militares
+ * (Profeta vivo OU Santuário concluído — booleano único para nunca empilhar em dobro).
+ */
+export function isVillageFaithMobilized(world: WorldState, villageId: string): boolean {
+  if (getVillageLivingProphet(world, villageId)) return true;
+  return Boolean(getVillageFaithShrine(world, villageId, true));
+}
+
+/**
  * Encontra um lote seco e livre próximo ao centro da vila para o Santuário da Fé (`faith_shrine`).
  */
 export function findFaithShrineSite(

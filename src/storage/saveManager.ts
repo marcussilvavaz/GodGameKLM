@@ -41,6 +41,7 @@ import {
   type DiscoveryState,
   type DivineWeatherState,
   type DungeonRoomKind,
+  type HolyWarReason,
   type DungeonRoomMonster,
   type DungeonRunPhase,
   type DungeonSite,
@@ -3777,6 +3778,34 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       if (!isRecord(rawWorld.diplomacy)) return {};
       const validVillageIds = new Set(normalizedVillages.map((v) => v.id));
       const res: Record<string, DiplomaticRelation> = {};
+      const isHolyWarReason = (val: unknown): val is HolyWarReason =>
+        val === 'desecration' || val === 'sacred_land' || val === 'zeal';
+      const currentDay =
+        isRecord(rawWorld.time) && isFiniteNumber(rawWorld.time.totalDays)
+          ? Math.floor(rawWorld.time.totalDays)
+          : 0;
+      const villageById = new Map(normalizedVillages.map((nv) => [nv.id, nv]));
+      const rawStatuesList = Array.isArray(rawWorld.lostGodStatues) ? rawWorld.lostGodStatues : [];
+      const hasLegacySacredOverlap = (vAId: string, vBId: string): boolean => {
+        const va = villageById.get(vAId);
+        const vb = villageById.get(vBId);
+        if (!va?.primaryFaith || !vb?.primaryFaith || va.primaryFaith === vb.primaryFaith) {
+          return false;
+        }
+        const chunksA = new Set(va.claimedChunks ?? []);
+        const chunksB = new Set(vb.claimedChunks ?? []);
+        if (chunksA.size === 0 && chunksB.size === 0) return false;
+        for (const rawS of rawStatuesList) {
+          if (!isRecord(rawS) || !isFiniteNumber(rawS.x) || !isFiniteNumber(rawS.y)) continue;
+          const asp = rawS.aspect;
+          if (asp !== 'light' && asp !== 'flame' && asp !== 'nature' && asp !== 'shadow') continue;
+          const key = getChunkKeyFromPosition(rawS.x + shiftX, rawS.y + shiftY, hydratedMapGrid);
+          if ((va.primaryFaith === asp && chunksB.has(key)) || (vb.primaryFaith === asp && chunksA.has(key))) {
+            return true;
+          }
+        }
+        return false;
+      };
       for (const [_key, rawRel] of Object.entries(rawWorld.diplomacy)) {
         if (!isRecord(rawRel)) continue;
         const vA = typeof rawRel.villageAId === 'string' ? rawRel.villageAId : null;
@@ -3802,6 +3831,34 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           (rawRel.lastCaravanFromVillageId === first || rawRel.lastCaravanFromVillageId === second)
             ? rawRel.lastCaravanFromVillageId
             : undefined;
+        // v0.39.0: sanitiza Guerra Santa (força false se state !== 'war')
+        const holyWar = state === 'war' && rawRel.holyWar === true;
+        const holyWarInitiatorId =
+          holyWar &&
+          typeof rawRel.holyWarInitiatorId === 'string' &&
+          (rawRel.holyWarInitiatorId === first || rawRel.holyWarInitiatorId === second)
+            ? rawRel.holyWarInitiatorId
+            : undefined;
+        const holyWarReason = holyWar && isHolyWarReason(rawRel.holyWarReason)
+          ? rawRel.holyWarReason
+          : undefined;
+        // Migração zero-RNG anti-retroativa: save legado sem lastSacredIncidentDay com estátua já ocupada
+        const lastSacredIncidentDay = isFiniteNumber(rawRel.lastSacredIncidentDay)
+          ? Math.floor(rawRel.lastSacredIncidentDay)
+          : state !== 'war' && hasLegacySacredOverlap(first, second)
+            ? currentDay
+            : undefined;
+        const pendingSacredCouncilReview = rawRel.pendingSacredCouncilReview === true;
+        const pendingSacredVillageId =
+          pendingSacredCouncilReview &&
+          typeof rawRel.pendingSacredVillageId === 'string' &&
+          (rawRel.pendingSacredVillageId === first || rawRel.pendingSacredVillageId === second)
+            ? rawRel.pendingSacredVillageId
+            : undefined;
+        const pendingSacredReason =
+          pendingSacredCouncilReview && isHolyWarReason(rawRel.pendingSacredReason)
+            ? rawRel.pendingSacredReason
+            : undefined;
         res[canonicalKey] = {
           villageAId: first,
           villageBId: second,
@@ -3813,6 +3870,13 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           lastSkirmishDay,
           lastCaravanDay,
           ...(lastCaravanFromVillageId ? { lastCaravanFromVillageId } : {}),
+          ...(holyWar ? { holyWar: true } : {}),
+          ...(holyWarInitiatorId ? { holyWarInitiatorId } : {}),
+          ...(holyWarReason ? { holyWarReason } : {}),
+          ...(lastSacredIncidentDay !== undefined ? { lastSacredIncidentDay } : {}),
+          ...(pendingSacredCouncilReview ? { pendingSacredCouncilReview: true } : {}),
+          ...(pendingSacredVillageId ? { pendingSacredVillageId } : {}),
+          ...(pendingSacredReason ? { pendingSacredReason } : {}),
         };
       }
       return res;

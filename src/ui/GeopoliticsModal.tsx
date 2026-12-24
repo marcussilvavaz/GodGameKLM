@@ -9,7 +9,7 @@ import {
   getClanRelationLabel,
   getLivingClanMembers,
 } from '../simulation/clans';
-import { getDiplomaticKey, RACE_PROFILES } from '../simulation/diplomacy';
+import { findSacredLandDisputes, getDiplomaticKey, RACE_PROFILES } from '../simulation/diplomacy';
 import {
   FAITH_DISPUTE_UI_RECENCY_DAYS,
   MAX_COUNCIL_FAITH_TENSION,
@@ -390,6 +390,8 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
                     const meta = DIPLOMATIC_STATE_META[rel.state];
                     const peerIdentity = getVillageRealmIdentity(other, villages);
                     const truceDays = Math.max(0, Math.ceil(rel.truceUntilDay - world.time.totalDays));
+                    const isHolyWar = rel.state === 'war' && Boolean(rel.holyWar);
+                    const hasSacredLand = findSacredLandDisputes(world, village, other).length > 0;
                     return (
                       <div
                         key={other.id}
@@ -406,16 +408,29 @@ export const GeopoliticsModal = memo(function GeopoliticsModal({
                               aria-hidden="true"
                             />
                             <span className="truncate">{other.name}</span>
+                            {hasSacredLand && (
+                              <span className="shrink-0 rounded border border-[#D4B978] bg-[#FBF1D6] px-1 py-0.5 text-[9px] font-semibold leading-none text-[#7A5418]">
+                                Terra Santa
+                              </span>
+                            )}
                           </span>
                           <span
-                            className={`shrink-0 rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${meta.colorClass}`}
+                            className={`shrink-0 rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                              isHolyWar
+                                ? 'text-[#7A1E16] bg-[#FADCD6] border-[#C97B6E]'
+                                : meta.colorClass
+                            }`}
                           >
                             {rel.state === 'war' ? (
-                              <Swords className="inline h-2.5 w-2.5 mr-0.5" aria-hidden="true" />
+                              isHolyWar ? (
+                                <Sparkles className="inline h-2.5 w-2.5 mr-0.5" aria-hidden="true" />
+                              ) : (
+                                <Swords className="inline h-2.5 w-2.5 mr-0.5" aria-hidden="true" />
+                              )
                             ) : rel.state !== 'neutral' ? (
                               <Handshake className="inline h-2.5 w-2.5 mr-0.5" aria-hidden="true" />
                             ) : null}
-                            {meta.label}
+                            {isHolyWar ? 'Guerra Santa' : meta.label}
                           </span>
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[9.5px] tabular-nums text-[#6B5A49]">

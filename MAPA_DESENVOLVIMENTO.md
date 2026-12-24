@@ -8,8 +8,8 @@
 
 - **Projeto:** ProjetoGod — God Game / Sandbox de simulação emergente focado em indivíduos.
 - **Stack:** React 19 + TypeScript + Express (`server.ts`) + Tailwind CSS v4 + HTML5 Canvas 2D + Web Audio API + `@google/genai` server-side (sem pixel art; estilo 2.5D Top-Down 3/4 de livro ilustrado à mão com **292 entradas no `manifest.json`** incluindo **20 rigsheets canônicos de 10 peças** (`RIG_TEMPLATE_HUMANOID` com raças, armaduras, Manto Élfico, Cota de Malha, Peles de Orc, 4 Vestes Sacerdotais `robe_priest_*_rigsheet`, Goblin, Bandido e monstros humanoides), **7 rigsheets canônicos de 7 peças** (`RIG_TEMPLATE_QUADRUPED`), **1 rigsheet de aranha de 10 peças** (`RIG_TEMPLATE_SPIDER`), **4 estátuas do Deus Perdido (`statue_lost_god_*`)**, **Santuário da Fé (`shrine_sanctuary`)**, **4 escudos heráldicos raciais pintados** (`realm_crest_human`/`_elf`/`_dwarf`/`_orc`), `weapon_halberd`, `hat_elf_hood`, cabeças femininas carecas raciais, `tool_pickaxe`, quadros do Slime e **10 texturas seamless de bioma** em `terrain/`).
-- **Versão Atual:** **v0.38.0 — Fase 8A / Cut 1 Completo (`Parte 1/2` arte `shrine_sanctuary` + `Parte 2/2` fé ancorada, santuário & choque Profeta × Conselho)**.
-- **Escopo Respeitado:** Zero `ctx.filter`, zero `shadowBlur`, zero `{ willReadFrequently: true }`, zero RNG global nos choques diários de fé, zero `Math.random()` em migrações legadas, `MAX_LOADED_SPRITES = 295` mantido (`manifest.json` em `292/295`, 3 slots livres), **383/383 testes determinísticos** em 47 arquivos.
+- **Versão Atual:** **v0.39.0 — Fase 8A / Cut 2 Completo (Geopolítica Sagrada: Afinidade de Fé, Terra Santa, Profanação & Guerra Santa)**.
+- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), zero RNG global nos incidentes sagrados, zero `Math.random()` em migrações legadas, zero imports circulares, **389/389 testes determinísticos** em 48 arquivos.
 
 ---
 
@@ -240,6 +240,18 @@ Separação estrita entre **Tipos**, **Simulação (IA, Personalidade, Profissõ
 ---
 
 ## 4. Changelog
+
+### 2026-12-23 — v0.39.0 (Fase 8A / Cut 2 — Geopolítica Sagrada: Fé, Terra Santa, Profanação & Guerra Santa)
+- **Resumo & Regras de Negócio:**
+  - **Afinidade/Atrito entre Fés & Trava Anti-Loop na Trégua (`src/simulation/diplomacy.ts`):** reinos sem `primaryFaith` permanecem neutros; mesma fé recebe `+1` confiança a cada 3 dias; fés opostas (`light × shadow`, `flame × nature`) sofrem `-1` a cada 2–3 dias apenas com Profeta vivo ou `faith_shrine` concluído. Durante trégua (`totalDays < truceUntilDay`), atrito religioso passivo, incidentes de Terra Santa e escalada para Guerra Santa ficam pausados, com **piso `-35` apenas contra queda passiva** (`Math.max(Math.min(prevTrust, -35), prevTrust + trustDelta)`, garantindo que `trust < -35` vindo de save nunca suba para `-35`).
+  - **Estátuas Compartilhadas & Profanação sem Duplicidade (`src/simulation/warfareEthics.ts`):** `isStatueEligibleForDesecration` e `tryDesecrateStatue` preservam o bloqueio legado quando falta `primaryFaith` (mantendo `v0370.test.ts` intacto) e liberam/executam profanação em estátua já descoberta somente quando `attacker.primaryFaith && defender.primaryFaith && attacker.primaryFaith !== statue.aspect && defender.primaryFaith === statue.aspect` (sem duplicar cobrança na mesma relação). `tryDesecrateStatue` não duplica humor, `+6` exaustão nem evento `"profan"`; apenas grava o agravante estruturado (`pendingSacredCouncilReview`, `pendingSacredVillageId`, `pendingSacredReason = 'desecration'`).
+  - **Terra Santa & Duto Compartilhado com o Conselho (`diplomacy.ts` + `council.ts`):** estátua ligada à `primaryFaith` de A dentro de `claimedChunks` de B (fé diferente) dispara incidente controlado (`-10` confiança, `{ isMilestone: false }`, cooldown determinístico `14–21d` via `lastSacredIncidentDay`) e grava o agravante pendente consumido por `evaluateProphetCouncilClashesDaily` (sem imports circulares; pronto para reúso pela Palavra de Deus na `v0.40.0`).
+  - **Guerra Santa Orgânica (Efeito Real Calibrado):** guerra entre fés distintas com agravante + Profeta vivo escala para `holyWar = true` (`holyWarInitiatorId`, `holyWarReason`, **1 único** evento `{ isMilestone: true }`), concedendo **`+1` ataque / `+1` dano** via `resolveAgentVsAgentAttack` para **ambos** os lados mobilizados (Profeta vivo OU `faith_shrine` concluído, sem empilhar em dobro) e calibrando `warExhaustion` apenas durante `holyWar` (passivo `2–3`, escaramuça `+6`, despacho `+4`; profanação mantida em `+6`; guerra normal 100% intacta). Na paz automática em `warExhaustion >= 100`, limpa `holyWar*`, preserva `truceUntilDay` e aborta todas as incursões `war_raid` em marcha (`abortWarRaidMissionsForPair` + guarda defensiva em `stepDiplomaticMissions`).
+  - **Save/Load Zero-RNG & UI:** `saveManager.ts` persiste/sanitiza os campos opcionais em `DiplomaticRelation` (forçando `holyWar = false` quando `state !== 'war'`), com migração anti-retroativa que grava `lastSacredIncidentDay = totalDays` quando um save legado já possui estátua em `claimedChunks` fora de guerra. `GeopoliticsModal.tsx` exibe **"Guerra Santa"** e pílula **"Terra Santa"**; `InspectorPanel.tsx` exibe 1 linha compacta no `Conselho da Vila` com o texto neutro **"aguardando avaliação do Conselho"** quando houver revisão pendente.
+  - **Ajuste de Teste Legado (`src/simulation/v0368fix.test.ts`):** fixture do enviado `war_raid` passou a definir `state: 'war'` em `world.diplomacy`, refletindo a nova invariante de abortar `war_raid` fora de guerra.
+- **Arquivos Afetados:** `src/types/world.ts`, `src/simulation/lostGod.ts`, `src/simulation/diplomacy.ts`, `src/simulation/warfareEthics.ts`, `src/simulation/council.ts`, `src/simulation/engine.ts`, `src/storage/saveManager.ts`, `src/ui/GeopoliticsModal.tsx`, `src/ui/InspectorPanel.tsx`, `src/simulation/v0368fix.test.ts`, `src/simulation/v0390.test.ts`, `MAPA_DESENVOLVIMENTO.md`.
+- **Banco / Save:** `DiplomaticRelation.holyWar`, `holyWarInitiatorId`, `holyWarReason`, `lastSacredIncidentDay`, `pendingSacredCouncilReview`, `pendingSacredVillageId`, `pendingSacredReason` (todos opcionais e sanitizados).
+- **Validação:** `npx tsc --noEmit` / `lint_applet` PASS (0 erros), `compile_applet` PASS, **389/389 testes passando** (383 baseline + 6 novos em `src/simulation/v0390.test.ts`).
 
 ### 2026-12-23 — v0.38.0 Parte 2/2 (Fase 8A / Cut 1 — Fé Ancorada, Santuário & Choque Profeta × Conselho)
 - **Resumo & Regras de Negócio:**
@@ -2316,13 +2328,13 @@ O `manifest.json` conta atualmente com **279 entradas WebP** otimizadas e regist
 
 - **Integridade de Tipos (`npx tsc --noEmit` & `lint_applet`):** Aprovado sem erros.
 - **Empacotamento de Produção (`npm run build` / `compile_applet` & bundle `server.ts`):** Aprovado sem erros.
-- **Suíte Determinística (`src/simulation/*.test.ts`, 47 arquivos):** **383/383 testes aprovados** (0 falhas).
+- **Suíte Determinística (`src/simulation/*.test.ts`, 48 arquivos):** **389/389 testes aprovados** (0 falhas).
 
-## 7. Status Atual de Testes, Build & Sincronização (v0.38.0 Cut 1 Concluído)
+## 7. Status Atual de Testes, Build & Sincronização (v0.39.0 Cut 2 Concluído)
 
-- **Versão Validada:** `v0.38.0` — Fase 8A / Cut 1 Completo (`Parte 1/2` `shrine_sanctuary` + `Parte 2/2` fé ancorada, santuário, choque Profeta × Conselho e testes `unconscious = true`), com **383 testes determinísticos aprovados** em 47 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0380.test.ts`).
+- **Versão Validada:** `v0.39.0` — Fase 8A / Cut 2 Completo (Geopolítica Sagrada: afinidade/atrito de fé, trava anti-loop na trégua, Terra Santa, estátuas compartilhadas, Guerra Santa calibrada com aborto de tropas na paz e migração zero-RNG), com **389 testes determinísticos aprovados** em 48 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0390.test.ts`).
 - **Typecheck (`npx tsc --noEmit`):** PASS (0 erros).
 - **Build Cliente (`vite build` / `compile_applet`) & Servidor (`esbuild server.ts`):** PASS (0 erros).
 - **Lint (`lint_applet`):** PASS (0 erros).
-- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **383/383 testes passando** (`375/375` baseline + `8/8` em `v0380.test.ts`).
-- **Próximo passo sugerido:** avaliar Cut 2 da Fase 8A (impacto de `faith_shrine` / `faithTension` em relações inter-vilas, conversão ou resgate físico realista para 2+ inconscientes na Guilda).
+- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **389/389 testes passando** (`383/383` baseline + `6/6` em `v0390.test.ts`).
+- **Próximo passo sugerido:** **A Palavra de Deus (`v0.40.0`)** reaproveitando o duto compartilhado `pendingSacredCouncilReview` / `pendingSacredReason`, além do micro-patch opcional de resgate físico para 2+ inconscientes na Guilda.
