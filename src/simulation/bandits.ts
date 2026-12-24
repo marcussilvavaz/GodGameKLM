@@ -81,6 +81,21 @@ export function clearBanditTransientState(bandit: Agent): void {
   stalemateByBandit.delete(bandit);
 }
 
+type BanditHumanDamagedCallback = (
+  world: WorldState,
+  victim: Agent,
+  attacker: Agent,
+  rng: () => number
+) => void;
+
+let defaultBanditHumanDamagedHandler: BanditHumanDamagedCallback | null = null;
+
+export function registerDefaultBanditHumanDamagedHandler(
+  handler: BanditHumanDamagedCallback
+): void {
+  defaultBanditHumanDamagedHandler = handler;
+}
+
 const BANDIT_CAMP_NAMES = [
   'Acampamento da Estrada Negra',
   'Covil dos Espinhos',
@@ -1009,7 +1024,8 @@ export function stepBanditWorld(
   world: WorldState,
   dt: number,
   rng: () => number,
-  emitEvent?: (type: 'raid' | 'death' | 'social', message: string, target?: { x: number; y: number }) => void
+  emitEvent?: (type: 'raid' | 'death' | 'social', message: string, target?: { x: number; y: number }) => void,
+  onHumanDamaged?: (victim: Agent, attacker: Agent) => void
 ): void {
   if (!getWorldRules(world).banditsEnabled) return;
   const activeBandits = world.agents.filter((a) => a.alive && a.species === 'bandit');
@@ -1306,6 +1322,13 @@ export function stepBanditWorld(
               }
             : undefined;
 
+          const handleBanditHitHuman =
+            onHumanDamaged ??
+            (defaultBanditHumanDamagedHandler
+              ? (victim: Agent, attacker: Agent) =>
+                  defaultBanditHumanDamagedHandler!(world, victim, attacker, rng)
+              : undefined);
+
           const combatRes = resolveAgentVsAgentAttack(
             bandit,
             nearestTarget,
@@ -1313,6 +1336,7 @@ export function stepBanditWorld(
             rng,
             {
               isRanged: isArcher,
+              onHumanDamaged: handleBanditHitHuman,
               onHumanKilled: (victim, killer) => {
                 const stolen = Math.min(victim.coins, 8);
                 victim.coins -= stolen;

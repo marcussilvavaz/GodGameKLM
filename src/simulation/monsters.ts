@@ -63,6 +63,7 @@ import {
   clearEquipmentSlotMetadata,
   computeAgentArmorClass,
   computeAgentMaxHp,
+  computeEffectiveTargetAc,
   enterUnconsciousState,
   getAgentDamageReduction,
   getAgentEquipmentDefense,
@@ -2131,10 +2132,12 @@ export function resolveAgentAttackMonster(
     deferCooldown: true,
   });
 
-  const effectiveTargetAc =
-    metrics.armorPiercing > 0 && monster.armorClass <= 15
-      ? Math.max(10, monster.armorClass - metrics.armorPiercing)
-      : monster.armorClass;
+  const effectiveTargetAc = computeEffectiveTargetAc({
+    rawTargetAc: monster.armorClass,
+    weaponArmorPiercing: metrics.armorPiercing,
+    isArcaneBolt: skill.arcaneMagicDamage > 0,
+    capPhysicalPiercingAtAc15: true,
+  });
 
   const res = resolveAttackRoll(
     {
@@ -2180,9 +2183,10 @@ export function resolveAgentAttackMonster(
 
   const weaponIntact = isEquipmentSlotIntact(attacker, 'weapon');
   const specialEffect = weaponIntact ? attacker.equipment?.specialItem?.effect : undefined;
-  let totalDamage = res.damage;
+  const landed = res.outcome === 'hit' || res.outcome === 'crit';
+  let totalDamage = landed ? res.damage : 0;
 
-  if (totalDamage > 0) {
+  if (landed && totalDamage > 0) {
     totalDamage += skill.physicalBonusDamage;
 
     // Vulnerabilidade de esqueletos a Maça (+2)
@@ -2237,8 +2241,8 @@ export function resolveAgentAttackMonster(
     }
   }
 
-  // Seta Arcana do Mago ignora redução física e cauteriza Troll / Troll Ancestral mesmo em raspão
-  if (skill.arcaneMagicDamage > 0) {
+  // Raio Arcano do Mago (v0.40.4): exige acerto confirmado contra CA ajustada; ignora redução física e cauteriza Troll apenas no acerto
+  if (landed && skill.arcaneMagicDamage > 0) {
     totalDamage += skill.arcaneMagicDamage;
     if (
       skill.cauterizeTroll &&
@@ -2248,7 +2252,7 @@ export function resolveAgentAttackMonster(
     }
   }
 
-  const effectiveOutcome = res.damage <= 0 && totalDamage > 0 ? 'hit' : res.outcome;
+  const effectiveOutcome = res.outcome;
 
   if (totalDamage > 0) {
     if (skill.cooldownSec > 0) {

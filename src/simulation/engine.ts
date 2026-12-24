@@ -262,7 +262,11 @@ import {
   updateWorldCorpses,
 } from './monsters';
 import { stepGoblinWorld, updateGoblinCampsDaily } from './goblins';
-import { stepBanditWorld, updateBanditCampsDaily } from './bandits';
+import {
+  registerDefaultBanditHumanDamagedHandler,
+  stepBanditWorld,
+  updateBanditCampsDaily,
+} from './bandits';
 import {
   GUILD_LV1_MIN_POPULATION,
   GUILD_LV1_WOOD_COST,
@@ -2275,7 +2279,111 @@ function performCampLongRestMeal(world: WorldState, agent: Agent): void {
   }
 }
 
-function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): void {
+function findImmediateHostileThreatNear(
+  world: WorldState,
+  agent: Agent,
+  radius = 260
+): CombatAttackerRef | null {
+  let best: CombatAttackerRef | null = null;
+  let bestDist = radius;
+
+  for (const other of world.agents) {
+    if (!other.alive || other.unconscious || other.isInsideHouse || other.inDungeonId || other.id === agent.id) {
+      continue;
+    }
+    const isHostileGoblin =
+      other.species === 'goblin' &&
+      other.goblinRaidState !== 'retreating' &&
+      other.action !== 'retreating';
+    const isHostileBandit =
+      other.species === 'bandit' &&
+      (other.banditState === 'fighting' || other.banditState === 'extorting');
+    const isHostileRaiderHuman =
+      other.species === 'human' &&
+      other.diplomaticMission?.kind === 'war_raid' &&
+      other.villageId !== agent.villageId &&
+      (other.diplomaticMission.targetVillageId === agent.villageId ||
+        areVillagesAtWar(world, agent.villageId, other.villageId));
+
+    if (!isHostileGoblin && !isHostileBandit && !isHostileRaiderHuman) continue;
+    const d = Math.hypot(other.x - agent.x, other.y - agent.y);
+    if (d <= bestDist) {
+      bestDist = d;
+      best = {
+        kind: other.species === 'bandit' ? 'bandit' : 'goblin',
+        id: other.id,
+        x: other.x,
+        y: other.y,
+        name: other.name,
+        dangerTier: 2,
+      };
+    }
+  }
+
+  for (const mon of world.monsters ?? []) {
+    if (mon.state === 'dead' || mon.hp <= 0 || mon.dungeonId) continue;
+    const isActivelyEngaging =
+      mon.state === 'chasing' ||
+      mon.state === 'fighting' ||
+      mon.aggroTargetId === agent.id;
+    const maxMonDist = isActivelyEngaging ? bestDist : Math.min(bestDist, 150);
+    const d = Math.hypot(mon.x - agent.x, mon.y - agent.y);
+    if (d <= maxMonDist) {
+      bestDist = d;
+      best = {
+        kind: 'monster',
+        id: mon.id,
+        x: mon.x,
+        y: mon.y,
+        name: mon.name,
+        dangerTier: mon.dangerTier,
+      };
+    }
+  }
+
+  for (const ani of world.animals) {
+    if (ani.state !== 'fighting' || ani.health <= 0) continue;
+    const d = Math.hypot(ani.x - agent.x, ani.y - agent.y);
+    if (d <= Math.min(bestDist, 180)) {
+      bestDist = d;
+      best = {
+        kind: 'animal',
+        id: ani.id,
+        x: ani.x,
+        y: ani.y,
+        name: getAnimalSpeciesStats(ani.species).label,
+        dangerTier: 1,
+      };
+    }
+  }
+
+  return best;
+}
+
+export function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): void {
+  const immediateThreat =
+    agent.species === 'human' ? findImmediateHostileThreatNear(world, agent) : null;
+  const currentSafeHouse = agent.isInsideHouse
+    ? world.structures.find(
+        (s) =>
+          (s.id === agent.targetId || s.id === agent.homeId) &&
+          s.kind === 'house' &&
+          s.complete &&
+          !s.upgrading
+      )
+    : undefined;
+  // Se já está dentro de abrigo realmente seguro (casa concluída) sob ameaça externa, mantém o abrigo
+  if (currentSafeHouse && immediateThreat && agent.needs.hunger < 90) {
+    agent.action = 'resting';
+    agent.targetId = currentSafeHouse.id;
+    agent.targetPos = null;
+    agent.heldItem = 'none';
+    agent.actionLabel = isNightTime(world.time.dayProgress)
+      ? 'Dormindo em abrigo seguro'
+      : 'Abrigo seguro';
+    return;
+  }
+
   exitHouseIfInside(world, agent);
   packAgentCampTent(agent);
 
@@ -2430,8 +2538,30 @@ function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): v
     }
   }
 
-  // 2. Recolhimento noturno (fora da vila: monta barraca ou dorme ao relento; na vila: entrega e recolhe)
+  // 2. Recolhimento noturno (bloqueado fora de abrigo seguro se houver ameaça hostil imediata próxima)
   if (night) {
+    if (immediateThreat) {
+      const combatDecision = evaluateCombatDecision(world, agent, immediateThreat);
+      if (combatDecision.decision === 'flee') {
+        agent.action = 'fleeing';
+        agent.actionLabel = 'Fugindo do perigo';
+        agent.targetId = immediateThreat.id;
+        agent.targetPos = null;
+        agent.actionTimer = 4.5;
+        agent.heldItem = 'none';
+        agent.thought = 'Há inimigos por perto — não posso dormir agora!';
+      } else {
+        agent.action = 'defending';
+        agent.actionLabel = 'Defendendo a aldeia';
+        agent.targetId = immediateThreat.id;
+        agent.targetPos = null;
+        agent.actionTimer = 0;
+        agent.heldItem = getDefenseHeldItem(agent);
+        agent.thought = 'Ameaça imediata próxima — impossível descansar agora!';
+      }
+      return;
+    }
+
     if (inWilderness && agent.lifeStage === 'adult') {
       if (bag.hasCampTent && pitchAgentCampTent(world, agent, rng)) {
         return;
@@ -2473,8 +2603,29 @@ function chooseNextAction(world: WorldState, agent: Agent, rng: () => number): v
     return;
   }
 
-  // 3. Descanso diurno (em expedição com barraca: acampa no local; na vila: casa/poço/fogueira)
+  // 3. Descanso diurno (bloqueado fora de abrigo seguro se houver ameaça hostil imediata próxima)
   if (agent.needs.energy <= getDayRestEnergyThreshold(agent)) {
+    if (immediateThreat) {
+      const combatDecision = evaluateCombatDecision(world, agent, immediateThreat);
+      if (combatDecision.decision === 'flee') {
+        agent.action = 'fleeing';
+        agent.actionLabel = 'Fugindo do perigo';
+        agent.targetId = immediateThreat.id;
+        agent.targetPos = null;
+        agent.actionTimer = 4.5;
+        agent.heldItem = 'none';
+        agent.thought = 'Perigo por perto — fugindo antes de descansar!';
+      } else {
+        agent.action = 'defending';
+        agent.actionLabel = 'Defendendo a aldeia';
+        agent.targetId = immediateThreat.id;
+        agent.targetPos = null;
+        agent.actionTimer = 0;
+        agent.heldItem = getDefenseHeldItem(agent);
+        agent.thought = 'Não posso descansar com inimigos por perto!';
+      }
+      return;
+    }
     if (inWilderness && agent.lifeStage === 'adult' && bag.hasCampTent && pitchAgentCampTent(world, agent, rng)) {
       return;
     }
@@ -5507,6 +5658,7 @@ function updateAgent(
         : 999;
 
       if (!threatPos || distFromThreat >= 270 || agent.actionTimer <= 0) {
+        const stillImmediateThreat = findImmediateHostileThreatNear(world, agent, 220);
         agent.targetId = null;
         agent.targetPos = null;
         if (agent.needs.health <= 40) {
@@ -5517,11 +5669,19 @@ function updateAgent(
             getCampfire(world, village.id),
             rng
           );
-          agent.action = 'resting';
-          agent.targetId = rest.targetId;
-          agent.targetPos = { x: rest.x, y: rest.y };
-          agent.actionLabel = 'Buscando abrigo';
-          agent.thought = 'Consegui me afastar — preciso me abrigar e recuperar fôlego.';
+          if (rest.isHomeDoor || !stillImmediateThreat) {
+            agent.action = 'resting';
+            agent.targetId = rest.targetId;
+            agent.targetPos = { x: rest.x, y: rest.y };
+            agent.actionLabel = 'Buscando abrigo';
+            agent.thought = 'Consegui me afastar — preciso me abrigar e recuperar fôlego.';
+          } else {
+            agent.action = 'fleeing';
+            agent.targetId = stillImmediateThreat.id;
+            agent.actionTimer = 3.5;
+            agent.actionLabel = 'Fugindo do ataque';
+            agent.thought = 'Ainda sem abrigo seguro — mantendo distância do perigo!';
+          }
         } else {
           chooseNextAction(world, agent, rng);
         }
@@ -6401,7 +6561,7 @@ function triggerAgentAttackedResponse(
   const incidentTier =
     attacker.dangerTier ??
     attackerMonster?.dangerTier ??
-    (attacker.kind === 'goblin' ? 2 : 1);
+    (attacker.kind === 'goblin' || attacker.kind === 'bandit' ? 2 : 1);
   recordDangerZone(world, victim.x, victim.y, incidentTier);
 
   // Cancela qualquer colapso leve imediatamente sob perigo
@@ -6574,6 +6734,22 @@ function triggerAgentAttackedResponse(
     }
   }
 }
+
+registerDefaultBanditHumanDamagedHandler((world, victim, attackerBandit, rng) => {
+  triggerAgentAttackedResponse(
+    world,
+    victim,
+    {
+      kind: 'bandit',
+      id: attackerBandit.id,
+      x: attackerBandit.x,
+      y: attackerBandit.y,
+      name: attackerBandit.name,
+      dangerTier: 2,
+    },
+    rng
+  );
+});
 
 const animalFogHibernationAccum = new WeakMap<Animal, number>();
 const ANIMAL_FOG_HIBERNATION_INTERVAL_SEC = 1.5;
@@ -8013,7 +8189,7 @@ function updateHumanDefenseVsMonsters(
     if (h.lifeStage !== 'child' && h.personality !== 'Pacífico') continue;
     const hVillage = getAgentVillage(world, h) ?? fallbackVillage;
     const ownThreats = threatsByVillageId.get(hVillage.id) ?? allVillageThreats;
-    const nearThreat = ownThreats.some(
+    const nearThreat = ownThreats.find(
       (m) => Math.hypot(m.x - h.x, m.y - h.y) <= 260
     );
     if (nearThreat) {
@@ -8024,11 +8200,21 @@ function updateHumanDefenseVsMonsters(
         getCampfire(world, hVillage.id),
         rng
       );
-      h.action = 'resting';
-      h.targetId = rest.targetId;
-      h.targetPos = { x: rest.x, y: rest.y };
-      h.actionLabel = 'Buscando abrigo';
-      h.thought = 'Há monstros perto da aldeia, preciso me proteger!';
+      if (rest.isHomeDoor) {
+        h.action = 'resting';
+        h.targetId = rest.targetId;
+        h.targetPos = { x: rest.x, y: rest.y };
+        h.actionLabel = 'Buscando abrigo';
+        h.thought = 'Há monstros perto da aldeia, preciso me proteger!';
+      } else {
+        h.action = 'fleeing';
+        h.targetId = nearThreat.id;
+        h.targetPos = null;
+        h.actionTimer = 4.5;
+        h.heldItem = 'none';
+        h.actionLabel = 'Fugindo do perigo';
+        h.thought = 'Sem abrigo livre — fugindo dos monstros!';
+      }
     }
   }
 
@@ -8268,6 +8454,22 @@ export function stepWorld(world: WorldState, rawDt: number): void {
     );
   };
 
+  const onBanditDamagedHuman = (victim: Agent, attackerBandit: Agent) => {
+    triggerAgentAttackedResponse(
+      world,
+      victim,
+      {
+        kind: 'bandit',
+        id: attackerBandit.id,
+        x: attackerBandit.x,
+        y: attackerBandit.y,
+        name: attackerBandit.name,
+        dangerTier: 2,
+      },
+      rng
+    );
+  };
+
   const onHumanKilledByGoblin = (victim: Agent, attackerGoblin: Agent) => {
     recordDangerZone(world, victim.x, victim.y, 2);
     handleGuildPartyMemberLoss(world, victim.id, `ataque de ${attackerGoblin.name}`, (type, msg, target) =>
@@ -8335,7 +8537,8 @@ export function stepWorld(world: WorldState, rawDt: number): void {
         world,
         stepDt,
         rng,
-        (type, message, target) => pushWorldEvent(world, type, message, target)
+        (type, message, target) => pushWorldEvent(world, type, message, target),
+        onBanditDamagedHuman
       );
 
       stepDiplomaticMissions(world, stepDt, rng, (type, message, target) =>

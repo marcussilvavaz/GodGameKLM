@@ -50,6 +50,7 @@ import {
   applyHitToUnconsciousAgent,
   computeAgentArmorClass,
   computeAgentMaxHp,
+  computeEffectiveTargetAc,
   enterUnconsciousState,
   getAgentDamageReduction,
   getAgentEquipmentDefense,
@@ -75,14 +76,14 @@ import {
   tryCastClericHealingPrayer,
   wearEquipmentDurability,
 } from './combat';
-import { getHolyWarCombatBonus } from './diplomacy';
+import { areVillagesAllied, getHolyWarCombatBonus } from './diplomacy';
 import { detachAgentFromParty } from './guild';
 import { createDefaultBag, addDungeonLootToBag } from './inventory';
 import { getDefaultProfessionTool } from './professions';
 import { addDiaryEntry } from './traits';
 import { notifyProtagonistEvent } from './protagonists';
 import { handleAgentLoss } from './social';
-import { getAgentVillage, pushVillageHistory } from './villages';
+import { getAgentVillage, getHouseDoorPosition, pushVillageHistory } from './villages';
 import {
   canStartMajorCrisis,
   getCrisisProbabilityMultiplier,
@@ -145,9 +146,10 @@ const goblinDevourChannelMap = new WeakMap<Agent, GoblinDevourChannelState>();
 function expireRescueQuestsForLostCage(
   world: WorldState,
   cage: Structure,
-  captiveName: string,
-  reasonLabel: string,
-  emitEvent?: GoblinEventEmitter
+  captiveId: string | null,
+  _captiveName: string,
+  _reasonLabel: string,
+  _emitEvent?: GoblinEventEmitter
 ): void {
   const quests = world.guildQuests ?? [];
   for (const quest of quests) {
@@ -158,30 +160,32 @@ function expireRescueQuestsForLostCage(
     ) {
       continue;
     }
+    if (quest.captiveAgentId && captiveId && quest.captiveAgentId !== captiveId) {
+      continue;
+    }
+    if (!quest.captiveAgentId && captiveId) {
+      quest.captiveAgentId = captiveId;
+    }
+
+    // Opção B (sem telepatia): se já houver equipe de resgate vinculada/a caminho,
+    // mantém o contrato ativo vinculado àquele captiveAgentId até chegarem à jaula.
+    const hasLinkedPartyEnRoute = (world.adventurerParties ?? []).some(
+      (party) =>
+        (party.questId === quest.id || (quest.assignedPartyId && party.id === quest.assignedPartyId)) &&
+        (party.state === 'forming' || party.state === 'departing' || party.state === 'executing') &&
+        party.memberIds.some((id) => {
+          const ag = world.agents.find((a) => a.id === id);
+          return Boolean(ag && ag.alive);
+        })
+    );
+
+    if (hasLinkedPartyEnRoute) {
+      continue;
+    }
+
+    // Nenhuma equipe vinculada/a caminho: expira normalmente o contrato aberto no mural
     quest.status = 'expired';
     quest.assignedPartyId = null;
-
-    for (const party of world.adventurerParties ?? []) {
-      if (party.questId !== quest.id || party.state !== 'executing') continue;
-      party.state = 'retreating';
-      party.retreatReason = reasonLabel;
-      const guildParty = (world.guildParties ?? []).find((gp) => gp.id === party.id);
-      if (guildParty) {
-        guildParty.status = 'retreating';
-        guildParty.history = guildParty.history ?? [];
-        guildParty.history.push(
-          `Dia ${world.time.totalDays}: Chegou tarde — ${captiveName} foi perdido(a) em "${quest.title}".`
-        );
-        if (guildParty.history.length > 6) {
-          guildParty.history = guildParty.history.slice(-6);
-        }
-      }
-      emitEvent?.(
-        'guild',
-        `${guildParty ? guildParty.name : 'Grupo da Guilda'} encerrou "${quest.title}" sem sucesso (${reasonLabel}).`,
-        { structureId: cage.id, x: cage.x, y: cage.y }
-      );
-    }
   }
 }
 
@@ -1155,17 +1159,39 @@ export function startGoblinRaid(
   emitEvent?: GoblinEventEmitter,
   options?: { force?: boolean }
 ): GoblinRaidState | null {
+  if (camp.state !== 'active' || world.activeGoblinRaid) return null;
+  if (!world.villages || world.villages.length === 0) return null;
+
   const eligibleVillage = selectEligibleGoblinRaidVillage(world, camp);
-  const village =
-    eligibleVillage ??
-    (options?.force || world.villages.length === 1
-      ? [...world.villages].sort(
-          (a, b) =>
-            Math.hypot(a.centerX - camp.centerX, a.centerY - camp.centerY) -
-            Math.hypot(b.centerX - camp.centerX, b.centerY - camp.centerY)
-        )[0]
-      : undefined);
-  if (!village || camp.state !== 'active' || world.activeGoblinRaid) return null;
+  const village = options?.force
+    ? eligibleVillage ??
+      [...world.villages].sort(
+        (a, b) =>
+          Math.hypot(a.centerX - camp.centerX, a.centerY - camp.centerY) -
+          Math.hypot(b.centerX - camp.centerX, b.centerY - camp.centerY)
+      )[0]
+    : eligibleVillage;
+  if (!village) return null;
+
+  // Reforço defensivo dos portões automáticos dentro de startGoblinRaid quando !options?.force
+  if (!options?.force) {
+    if (world.time.totalDays < GOBLIN_RAID_MIN_DAY) return null;
+    if (!world.discoveries.shelter || !world.discoveries.tools) return null;
+    const isInitialVillage =
+      village.id === world.villages[0]?.id ||
+      (typeof village.foundedDay === 'number' && village.foundedDay <= 1);
+    const minPop = isInitialVillage
+      ? GOBLIN_RAID_MIN_HUMAN_POP
+      : Math.max(GOBLIN_RAID_MIN_HUMAN_POP, 8);
+    const aliveInVillage = world.agents.filter(
+      (a) => a.alive && a.species === 'human' && a.villageId === village.id
+    ).length;
+    if (aliveInVillage < minPop) return null;
+    const completedHouses = world.structures.filter(
+      (s) => s.villageId === village.id && s.kind === 'house' && s.complete
+    ).length;
+    if (completedHouses < GOBLIN_RAID_MIN_HOUSES) return null;
+  }
 
   const aliveHumanAdults = world.agents.filter(
     (a) =>
@@ -1441,12 +1467,15 @@ export function resolveAgentVsAgentAttack(
   const { armorBonus, shieldBonus } = getAgentEquipmentDefense(defender);
   const rawTargetAc = computeAgentArmorClass(defender);
   const isArcaneSkill = Boolean(skill && skill.arcaneMagicDamage > 0);
-  // Magia do Xamã ou Seta Arcana do Mago ignora parcialmente armadura pesada (-2 CA máx)
-  let targetAc =
-    isMagic || isArcaneSkill ? Math.max(10, rawTargetAc - Math.min(2, armorBonus)) : rawTargetAc;
-  if (heroMetrics && heroMetrics.armorPiercing > 0 && targetAc <= 15) {
-    targetAc = Math.max(10, targetAc - heroMetrics.armorPiercing);
-  }
+  // Regra D&D uniforme (v0.40.4): Raio Arcano usa Math.max(weaponArmorPiercing, 2) sem empilhar arma + magia
+  const targetAc = computeEffectiveTargetAc({
+    rawTargetAc,
+    weaponArmorPiercing: heroMetrics?.armorPiercing ?? 0,
+    isArcaneBolt: isArcaneSkill,
+    isMagic,
+    targetArmorBonus: armorBonus,
+    capPhysicalPiercingAtAc15: true,
+  });
 
   if (isMagic || skill?.emitMagicBolt) {
     pushVisualEffectCue(world, {
@@ -1492,12 +1521,13 @@ export function resolveAgentVsAgentAttack(
     wearEquipmentDurability(attacker, 'weapon', 1, world);
   }
 
-  let totalDamage = res.damage;
-  if (totalDamage > 0 && skill) {
+  const landed = res.outcome === 'hit' || res.outcome === 'crit';
+  let totalDamage = landed ? res.damage : 0;
+  if (landed && skill) {
     totalDamage += skill.physicalBonusDamage;
-  }
-  if (skill && skill.arcaneMagicDamage > 0) {
-    totalDamage += skill.arcaneMagicDamage;
+    if (skill.arcaneMagicDamage > 0) {
+      totalDamage += skill.arcaneMagicDamage;
+    }
   }
 
   if (totalDamage <= 0) {
@@ -1673,7 +1703,8 @@ export function resolveAgentVsAgentAttack(
       (q) =>
         q.kind === 'rescue_captive' &&
         q.targetId === emptyCage.id &&
-        (q.status === 'open' || q.status === 'active')
+        (q.status === 'open' || q.status === 'active') &&
+        (!q.captiveAgentId || q.captiveAgentId === defender.id)
     );
     if (!hasExistingRescue) {
       const urgentQuest: GuildQuest = {
@@ -1685,6 +1716,7 @@ export function resolveAgentVsAgentAttack(
         targetX: emptyCage.x,
         targetY: emptyCage.y,
         targetId: emptyCage.id,
+        captiveAgentId: defender.id,
         rewardCoins: 24,
         rewardXp: 45,
         createdDay: world.time.totalDays,
@@ -2579,17 +2611,138 @@ export function updateHumanDefenseVsGoblins(
     return;
   }
 
-  const isVillageThreatHostile = (a: Agent, villageId?: string): boolean =>
+  const activeRaid = world.activeGoblinRaid;
+  const activeRaidTargetVillageId = activeRaid?.targetVillageId ?? null;
+  const activeRaidRaiderSet = activeRaid ? new Set(activeRaid.raiderIds) : null;
+  const VILLAGE_TARGETED_RAID_RADIUS = 580;
+  const VILLAGE_PROXIMITY_THREAT_RADIUS = 280;
+
+  const isHostileThreatAgent = (a: Agent, villageId?: string): boolean =>
     (a.species === 'goblin' && a.goblinRaidState === 'raiding') ||
     (a.species === 'bandit' && a.banditState === 'fighting') ||
     (a.species === 'human' &&
       a.diplomaticMission?.kind === 'war_raid' &&
-      (!villageId || a.diplomaticMission.targetVillageId === villageId));
+      (!villageId ||
+        (a.villageId !== villageId &&
+          (a.diplomaticMission.targetVillageId === villageId ||
+            !areVillagesAllied(world, villageId, a.villageId)))));
 
   const getVillageThreatsFor = (villageX: number, villageY: number, villageId: string): Agent[] =>
-    activeHostiles.filter(
-      (g) => isVillageThreatHostile(g, villageId) && Math.hypot(g.x - villageX, g.y - villageY) <= 580
-    );
+    activeHostiles.filter((g) => {
+      if (!isHostileThreatAgent(g, villageId)) return false;
+      const dist = Math.hypot(g.x - villageX, g.y - villageY);
+      if (g.species === 'goblin' && g.goblinRaidState === 'raiding') {
+        if (activeRaidTargetVillageId && activeRaidRaiderSet?.has(g.id)) {
+          const radius =
+            activeRaidTargetVillageId === villageId
+              ? VILLAGE_TARGETED_RAID_RADIUS
+              : VILLAGE_PROXIMITY_THREAT_RADIUS;
+          return dist <= radius;
+        }
+        return dist <= VILLAGE_TARGETED_RAID_RADIUS;
+      }
+      if (g.species === 'human' && g.diplomaticMission?.kind === 'war_raid') {
+        const radius =
+          g.diplomaticMission.targetVillageId === villageId
+            ? VILLAGE_TARGETED_RAID_RADIUS
+            : VILLAGE_PROXIMITY_THREAT_RADIUS;
+        return dist <= radius;
+      }
+      return dist <= VILLAGE_TARGETED_RAID_RADIUS;
+    });
+
+  const findAccessibleSafeHouse = (
+    agent: Agent,
+    threat: Agent,
+    villageId?: string
+  ): { house: Structure; door: { x: number; y: number } } | null => {
+    const bridgeReady = isBridgeActive(world.map.bridge);
+    const getSleepingCount = (houseId: string): number =>
+      world.agents.filter(
+        (a) =>
+          a.alive &&
+          a.isInsideHouse &&
+          (a.targetId === houseId || (!a.targetId && a.homeId === houseId))
+      ).length;
+
+    const isSafeAccessibleHouse = (s: Structure | undefined): s is Structure => {
+      if (!s || s.kind !== 'house' || !s.complete || s.upgrading) return false;
+      if (villageId && s.villageId !== villageId) return false;
+      if (getSleepingCount(s.id) >= s.capacity) return false;
+      const door = getHouseDoorPosition(s);
+      if (!bridgeReady && !arePointsSameSideOfRiver(agent.x, agent.y, door.x, door.y, world.map)) {
+        return false;
+      }
+      // Não mandar o morador direto para uma porta já bloqueada pelo agressor
+      if (Math.hypot(threat.x - door.x, threat.y - door.y) <= 48) {
+        return false;
+      }
+      return true;
+    };
+
+    const ownHome = agent.homeId
+      ? world.structures.find((s) => s.id === agent.homeId)
+      : undefined;
+    if (isSafeAccessibleHouse(ownHome)) {
+      return { house: ownHome, door: getHouseDoorPosition(ownHome) };
+    }
+
+    const familyIds = [
+      agent.partnerId,
+      ...(agent.parents ?? []),
+      ...agent.childrenIds,
+    ].filter((id): id is string => Boolean(id));
+    for (const relId of familyIds) {
+      const rel = world.agents.find((a) => a.id === relId && a.alive && a.species === 'human');
+      if (!rel?.homeId) continue;
+      const relHome = world.structures.find((s) => s.id === rel.homeId);
+      if (isSafeAccessibleHouse(relHome)) {
+        return { house: relHome, door: getHouseDoorPosition(relHome) };
+      }
+    }
+
+    const candidates = world.structures
+      .filter((s) => isSafeAccessibleHouse(s))
+      .sort((a, b) => {
+        const da = Math.hypot(a.x - agent.x, a.y - agent.y);
+        const db = Math.hypot(b.x - agent.x, b.y - agent.y);
+        return da - db;
+      });
+    if (candidates.length > 0) {
+      return { house: candidates[0], door: getHouseDoorPosition(candidates[0]) };
+    }
+    return null;
+  };
+
+  const sendToSafeShelterOrFlee = (agent: Agent, threat: Agent, villageId?: string): void => {
+    const safeHouse = findAccessibleSafeHouse(agent, threat, villageId);
+    if (safeHouse) {
+      agent.action = 'resting';
+      agent.actionLabel = 'Buscando abrigo';
+      agent.targetId = safeHouse.house.id;
+      agent.targetPos = { x: safeHouse.door.x, y: safeHouse.door.y };
+      agent.heldItem = 'none';
+      agent.thought = 'Fugindo da invasão para um abrigo seguro!';
+      return;
+    }
+
+    // Sem casa acessível: aciona fuga alternativa para longe da ameaça (sem ficar parado em resting no campo)
+    const awayDx = agent.x - threat.x;
+    const awayDy = agent.y - threat.y;
+    const awayLen = Math.hypot(awayDx, awayDy) || 1;
+    const awayX = Math.max(64, Math.min(world.map.width - 64, agent.x + (awayDx / awayLen) * 160));
+    const awayY = Math.max(MOUNTAIN_BAND_Y + 40, Math.min(world.map.height - 64, agent.y + (awayDy / awayLen) * 160));
+    agent.action = 'fleeing';
+    agent.actionLabel = 'Fugindo do ataque';
+    agent.targetId = threat.id;
+    agent.targetPos = { x: awayX, y: awayY };
+    agent.actionTimer = 4.5;
+    agent.heldItem = 'none';
+    agent.thought = 'Sem abrigo acessível — fugindo para longe da ameaça!';
+    if (dt > 0) {
+      moveEntityTowardWithBridge(agent, awayX, awayY, 64, dt, world);
+    }
+  };
 
   // 0b. Bandidos em negociação ('extorting'): defensores ficam alertas encarando, mas NÃO atacam
   const extortingBandits = activeHostiles.filter(
@@ -2712,7 +2865,7 @@ export function updateHumanDefenseVsGoblins(
             : 'Defendendo a aldeia contra os invasores!';
     }
 
-    // Moradores Pacíficos expostos perto da invasão recuam para casa ou abrigo
+    // Moradores Pacíficos expostos perto da invasão recuam para casa acessível ou fogem da ameaça
     for (const h of world.agents) {
       if (
         !h.alive ||
@@ -2725,22 +2878,68 @@ export function updateHumanDefenseVsGoblins(
         h.diplomaticMission ||
         h.vendettaMission ||
         h.personality !== 'Pacífico' ||
-        h.action === 'resting' ||
+        h.action === 'fleeing' ||
+        (h.action === 'resting' && Boolean(h.targetPos)) ||
         (h.action === 'eating' && h.needs.hunger >= 60) ||
         h.needs.hunger >= 85
       ) {
         continue;
       }
-      const nearThreat = villageThreats.some(
-        (g) => Math.hypot(g.x - h.x, g.y - h.y) <= 320
-      );
-      if (nearThreat) {
-        h.action = 'resting';
-        h.actionLabel = 'Buscando abrigo';
-        h.targetId = h.homeId;
-        h.targetPos = null;
-        h.thought = 'Fugindo da invasão para um local seguro!';
+      const hv = getAgentVillage(world, h);
+      if (hv && hv.id !== village.id) continue;
+      let nearestThreat: Agent | null = null;
+      let nearestThreatDist = 320;
+      for (const g of villageThreats) {
+        const d = Math.hypot(g.x - h.x, g.y - h.y);
+        if (d <= nearestThreatDist) {
+          nearestThreatDist = d;
+          nearestThreat = g;
+        }
       }
+      if (nearestThreat) {
+        sendToSafeShelterOrFlee(h, nearestThreat, hv?.id ?? village.id);
+      }
+    }
+  }
+
+  // 1a-bis. Percepção física imediata para moradores expostos caso um bando invasor desvie para outra vila
+  for (const h of world.agents) {
+    if (
+      !h.alive ||
+      h.species !== 'human' ||
+      h.unconscious ||
+      h.isInsideHouse ||
+      h.inDungeonId ||
+      h.captiveInStructureId ||
+      h.partyId ||
+      h.diplomaticMission ||
+      h.vendettaMission ||
+      h.lifeStage === 'child' ||
+      h.lifeStage === 'youth'
+    ) {
+      continue;
+    }
+    const hv = getAgentVillage(world, h);
+    let immediateThreat: Agent | null = null;
+    let bestDist = 180;
+    for (const g of activeHostiles) {
+      if (!isHostileThreatAgent(g, hv?.id)) continue;
+      const d = Math.hypot(g.x - h.x, g.y - h.y);
+      if (d <= bestDist) {
+        bestDist = d;
+        immediateThreat = g;
+      }
+    }
+    if (!immediateThreat) continue;
+    if (h.personality === 'Pacífico' || h.needs.health <= HUNTER_RETREAT_HEALTH_PCT) {
+      if (h.action !== 'fleeing' && !(h.action === 'resting' && Boolean(h.targetPos))) {
+        sendToSafeShelterOrFlee(h, immediateThreat, hv?.id);
+      }
+    } else if (h.action !== 'defending' && h.action !== 'fleeing') {
+      h.action = 'defending';
+      h.targetId = immediateThreat.id;
+      h.targetPos = null;
+      h.thought = 'Invasores próximos — defendendo a vizinhança!';
     }
   }
 
@@ -2834,10 +3033,25 @@ export function updateHumanDefenseVsGoblins(
     let activeDefenseSquad: SquadEvalView | undefined;
     const defenderRole = isDefender ? classifyVillageDefenderRole(human) : 'vanguard';
     if (isDefender) {
+      const humanVillage = getAgentVillage(world, human);
+      const villageThreats = humanVillage
+        ? getVillageThreatsFor(humanVillage.centerX, humanVillage.centerY, humanVillage.id)
+        : [];
+      const nearbyPhysicalThreat = activeHostiles.find(
+        (g) => isHostileThreatAgent(g, humanVillage?.id) && Math.hypot(g.x - human.x, g.y - human.y) <= 220
+      );
       if (human.needs.health <= HUNTER_RETREAT_HEALTH_PCT || human.personality === 'Pacífico') {
-        human.action = 'resting';
-        human.targetId = null;
-        human.targetPos = null;
+        const threatForRetreat =
+          villageThreats.find((g) => g.id === human.targetId && g.alive) ??
+          nearbyPhysicalThreat ??
+          villageThreats[0];
+        if (threatForRetreat) {
+          sendToSafeShelterOrFlee(human, threatForRetreat, humanVillage?.id);
+        } else {
+          human.action = 'wandering';
+          human.targetId = null;
+          human.targetPos = null;
+        }
         continue;
       }
       if (defenderRole === 'support') {
@@ -2847,13 +3061,10 @@ export function updateHumanDefenseVsGoblins(
             : human.profession === 'Curandeiro' && tryHumanHealerRaidSupport(human, world, rng);
         if (healed) continue;
       }
-      const humanVillage = getAgentVillage(world, human);
-      const villageThreats = humanVillage
-        ? getVillageThreatsFor(humanVillage.centerX, humanVillage.centerY, humanVillage.id)
-        : [];
       targetEnemy =
         villageThreats.find((g) => g.id === human.targetId && g.alive) ??
-        villageThreats[0];
+        villageThreats[0] ??
+        nearbyPhysicalThreat;
       if (!targetEnemy) {
         const fightingMonster =
           Boolean(human.targetId) &&
@@ -3081,15 +3292,23 @@ export function stepGoblinWorld(
 ): void {
   if (!getWorldRules(world).goblinsEnabled) return;
   const camps = world.goblinCamps ?? [];
-  if (camps.length === 0) return;
 
   const isNight = world.time.dayProgress >= 0.8 || world.time.dayProgress < 0.22;
 
-  // 1. Passo dos cooldowns e necessidades de todos os goblins vivos
+  // 1. Passo dos cooldowns, falas e necessidades de todos os goblins vivos (incluindo em fuga/retirada)
   for (const goblin of world.agents) {
     if (!goblin.alive || goblin.species !== 'goblin') continue;
     if ((goblin.combatCooldown ?? 0) > 0) {
       goblin.combatCooldown = Math.max(0, (goblin.combatCooldown ?? 0) - simDt);
+    }
+    if (goblin.speech) {
+      goblin.speech.timer -= simDt;
+      if (goblin.speech.timer <= 0) {
+        goblin.speech = null;
+      }
+    }
+    if ((goblin.speechCooldown ?? 0) > 0) {
+      goblin.speechCooldown = Math.max(0, (goblin.speechCooldown ?? 0) - simDt);
     }
     if ((goblin.goblinDisorderTimer ?? 0) > 0) {
       goblin.goblinDisorderTimer = Math.max(0, (goblin.goblinDisorderTimer ?? 0) - simDt);
@@ -3132,6 +3351,8 @@ export function stepGoblinWorld(
       }
     }
   }
+
+  if (camps.length === 0) return;
 
   // 2. Raid ativo (se houver)
   if (world.activeGoblinRaid) {
@@ -3680,6 +3901,7 @@ export function stepGoblinWorld(
                   expireRescueQuestsForLostCage(
                     world,
                     cage,
+                    captive.id,
                     captive.name,
                     'prisioneiro devorado pelos goblins famintos',
                     emitEvent
@@ -3792,45 +4014,58 @@ export function updateGoblinCampsDaily(
     if (camp.state === 'active') {
       const alive = getAliveCampGoblins(world, camp.id);
 
-      // 1. Checa extinção completa do acampamento (liberta eventual cativa automaticamente)
+      // 1. Checa extinção completa do acampamento (liberta eventual cativo VIVO automaticamente)
       if (alive.length === 0) {
         for (const cage of world.structures) {
           if (cage.kind === 'goblin_cage' && cage.villageId === camp.id && cage.captiveAgentId) {
-            const captive = world.agents.find((a) => a.id === cage.captiveAgentId);
-            if (captive && captive.alive) {
+            const captiveId = cage.captiveAgentId;
+            const captive = world.agents.find((a) => a.id === captiveId);
+            const wasCaptiveAlive = Boolean(captive && captive.alive);
+            cage.captiveAgentId = null;
+            cage.captiveSinceDay = null;
+            if (wasCaptiveAlive && captive) {
               captive.captiveInStructureId = null;
               captive.action = 'wandering';
               captive.actionLabel = 'Escapou do cativeiro';
               const village = getAgentVillage(world, captive) ?? world.villages[0];
               if (village) captive.targetPos = { x: village.centerX, y: village.centerY };
-            }
-            cage.captiveAgentId = null;
-            cage.captiveSinceDay = null;
-            // Encerra/atualiza contrato rescue_captive correspondente sem contabilizar fracasso
-            for (const q of world.guildQuests ?? []) {
-              if (
-                q.kind === 'rescue_captive' &&
-                q.targetId === cage.id &&
-                (q.status === 'open' || q.status === 'active')
-              ) {
-                const assignedId = q.assignedPartyId;
-                q.status = 'completed';
-                q.assignedPartyId = null;
-                if (assignedId) {
-                  const activeParty = (world.adventurerParties ?? []).find((p) => p.id === assignedId);
-                  if (activeParty && activeParty.state !== 'returning') {
-                    activeParty.state = 'returning';
-                  }
-                  const gp = (world.guildParties ?? []).find((p) => p.id === assignedId);
-                  if (gp) {
-                    gp.status = 'retreating';
-                    gp.history = [
-                      ...(gp.history ?? []).slice(-11),
-                      `Dia ${world.time.totalDays}: Prisioneiro libertado com a queda do acampamento em "${q.title}".`,
-                    ];
+              // Fronteira Onda 1 (v0.40.1/v0.40.4): só encerra como 'completed' se o cativo VIVO foi libertado
+              for (const q of world.guildQuests ?? []) {
+                if (
+                  q.kind === 'rescue_captive' &&
+                  q.targetId === cage.id &&
+                  (q.status === 'open' || q.status === 'active') &&
+                  (!q.captiveAgentId || q.captiveAgentId === captive.id)
+                ) {
+                  const assignedId = q.assignedPartyId;
+                  q.status = 'completed';
+                  q.assignedPartyId = null;
+                  if (assignedId) {
+                    const activeParty = (world.adventurerParties ?? []).find((p) => p.id === assignedId);
+                    if (activeParty && activeParty.state !== 'returning') {
+                      activeParty.state = 'returning';
+                    }
+                    const gp = (world.guildParties ?? []).find((p) => p.id === assignedId);
+                    if (gp) {
+                      gp.status = 'retreating';
+                      gp.history = [
+                        ...(gp.history ?? []).slice(-11),
+                        `Dia ${world.time.totalDays}: Prisioneiro libertado com a queda do acampamento em "${q.title}".`,
+                      ];
+                    }
                   }
                 }
               }
+            } else {
+              // Cativo já estava morto: extinção posterior do acampamento NUNCA transforma morto em salvo
+              expireRescueQuestsForLostCage(
+                world,
+                cage,
+                captiveId,
+                captive?.name ?? 'Prisioneiro',
+                'prisioneiro já falecido antes da queda do acampamento',
+                emitEvent
+              );
             }
           }
         }
@@ -3855,8 +4090,17 @@ export function updateGoblinCampsDaily(
         if (cage.kind !== 'goblin_cage' || cage.villageId !== camp.id || !cage.captiveAgentId) continue;
         const captive = world.agents.find((a) => a.id === cage.captiveAgentId);
         if (!captive || !captive.alive) {
+          const deadCaptiveId = cage.captiveAgentId;
           cage.captiveAgentId = null;
           cage.captiveSinceDay = null;
+          expireRescueQuestsForLostCage(
+            world,
+            cage,
+            deadCaptiveId,
+            captive?.name ?? 'Prisioneiro',
+            'prisioneiro já falecido no cativeiro',
+            emitEvent
+          );
           continue;
         }
         const daysCaptive = world.time.totalDays - (cage.captiveSinceDay ?? world.time.totalDays);
@@ -3882,6 +4126,7 @@ export function updateGoblinCampsDaily(
           expireRescueQuestsForLostCage(
             world,
             cage,
+            captive.id,
             captive.name,
             'cativeiro expirado sem resgate',
             emitEvent

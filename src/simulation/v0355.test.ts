@@ -271,7 +271,7 @@ test('v0.35.5 (Corte 4C): precedência clan_banner, rout imediato em queda de Ho
   const w2 = createGoblinAgent(world, camp, 'warrior', camp.centerX + 55, camp.centerY - 10, null, () => 0.5, 'adult');
   const scav = createGoblinAgent(world, camp, 'scavenger', v.centerX + 100, v.centerY, null, () => 0.5, 'adult');
   world.agents = [d1, d2, d3, hob, w1, w2, scav];
-  const raid = startGoblinRaid(world, camp, createRng(35506))!;
+  const raid = startGoblinRaid(world, camp, createRng(35506), undefined, { force: true })!;
   assert.equal(raid.raiderIds.length, 3);
 
   // Força inclusão de scav com saque e mata hob

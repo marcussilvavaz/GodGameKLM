@@ -882,6 +882,8 @@ export interface GuildQuest {
   targetCampId?: string | null;
   targetDungeonId?: string | null;
   targetZoneId?: string | null;
+  /** v0.40.4: ID específico do cativo vinculado a contratos rescue_captive (evita telepatia e confusão na jaula) */
+  captiveAgentId?: string | null;
   /** Fase 5A: vila emissora do contrato */
   villageId?: string;
 }
@@ -1157,6 +1159,8 @@ export interface DungeonRoomMonster {
   /** Temporizadores transitórios de feedback visual no DungeonWatchModal */
   attackFlashTimer?: number;
   hitFlashTimer?: number;
+  /** v0.40.4: Timer transitório de desvantagem aplicada por Golpe de Escudo na masmorra (0 bytes no save) */
+  disadvantageTimer?: number;
 }
 
 export interface DungeonRunBlockLoot {

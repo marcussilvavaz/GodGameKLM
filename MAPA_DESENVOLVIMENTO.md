@@ -8,8 +8,8 @@
 
 - **Projeto:** ProjetoGod — God Game / Sandbox de simulação emergente focado em indivíduos.
 - **Stack:** React 19 + TypeScript + Express (`server.ts`) + Tailwind CSS v4 + HTML5 Canvas 2D + Web Audio API + `@google/genai` server-side (sem pixel art; estilo 2.5D Top-Down 3/4 de livro ilustrado à mão com **292 entradas no `manifest.json`** incluindo **20 rigsheets canônicos de 10 peças** (`RIG_TEMPLATE_HUMANOID` com raças, armaduras, Manto Élfico, Cota de Malha, Peles de Orc, 4 Vestes Sacerdotais `robe_priest_*_rigsheet`, Goblin, Bandido e monstros humanoides), **7 rigsheets canônicos de 7 peças** (`RIG_TEMPLATE_QUADRUPED`), **1 rigsheet de aranha de 10 peças** (`RIG_TEMPLATE_SPIDER`), **4 estátuas do Deus Perdido (`statue_lost_god_*`)**, **Santuário da Fé (`shrine_sanctuary`)**, **4 escudos heráldicos raciais pintados** (`realm_crest_human`/`_elf`/`_dwarf`/`_orc`), `weapon_halberd`, `hat_elf_hood`, cabeças femininas carecas raciais, `tool_pickaxe`, quadros do Slime e **10 texturas seamless de bioma** em `terrain/`).
-- **Versão Atual:** **v0.40.3 — Patch de Estabilidade (Onda 3 de 3: Render, Troca de Save & UI Mobile)**.
-- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), zero alteração de regras de simulação ou balanceamento de combate, **416/416 testes determinísticos** em 52 arquivos.
+- **Versão Atual:** **v0.40.4 — Patch de Comportamento & Combate (Balão Goblin, Defesa/Abrigo, Bandidos, Travas de Raid, Resgate Opção B + Watchdog, Golpe de Escudo na Masmorra & Raio Arcano Uniforme)**.
+- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), escopo estrito de correções confirmadas (sem kite/pausa/investida/adaga/sucessão do Hobgoblin/VFX novos — reservados para `v0.40.5`), **426/426 testes determinísticos** em 53 arquivos.
 
 ---
 
@@ -240,6 +240,24 @@ Separação estrita entre **Tipos**, **Simulação (IA, Personalidade, Profissõ
 ---
 
 ## 4. Changelog
+
+### 2026-12-24 — v0.40.4 (Patch de Comportamento & Combate: Balão Goblin, Defesa/Abrigo, Bandidos, Travas de Raid, Resgate Opção B + Watchdog, Golpe de Escudo na Masmorra & Raio Arcano Uniforme)
+- **Resumo & Regras de Negócio:**
+  - **Balão Goblin Destravado (`src/simulation/goblins.ts`):** decremento e limpeza de `goblin.speech.timer` e `speechCooldown` na rotina normal de `stepGoblinWorld` **e durante fuga/retirada** (antes do retorno antecipado de acampamentos vazios), eliminando o balão travado `"O Chefe caiu! Fujam!"` após a queda do Hobgoblin.
+  - **Defesa da Vila, Abrigo Real, Descanso Sob Ameaça, Bandidos & Travas de Raid (`src/simulation/goblins.ts`, `src/simulation/engine.ts`, `src/simulation/bandits.ts`):**
+    - `sendToSafeShelterOrFlee` + `findAccessibleSafeHouse` substituem os ramos `"Buscando abrigo"` que colocavam pacíficos ou feridos (`<= 38%`) em `resting` no campo sem rota: encaminham para a porta de uma casa segura acessível (mesmo lado do rio ou ponte pronta, com vaga e sem agressor bloqueando a porta) ou acionam fuga alternativa (`action = 'fleeing'` com `targetPos` afastando-se da ameaça).
+    - `chooseNextAction` (e guardas pós-fuga em `engine.ts`) bloqueiam iniciar `rest` sob ameaça hostil imediata próxima (`findImmediateHostileThreatNear`: `260px` para invasores/monstros ativos, `150px` para monstros ociosos, `180px` para animais em combate), exceto quando o morador já estiver abrigado dentro de casa concluída segura (`isInsideHouse && hunger < 90`).
+    - Conexão de `registerDefaultBanditHumanDamagedHandler` (`bandits.ts` ↔ `engine.ts`): golpes de bandidos em humanos vivos/conscientes/não cativos disparam `triggerAgentAttackedResponse`, alertando aliados próximos e registrando `dangerTier: 2`.
+    - `updateHumanDefenseVsGoblins` usa `targetVillageId` com raio amplo (`580px`) para a vila-alvo e mantém percepção física próxima (`280px` do centro / `180px` do morador) contra raids desviadas perto de vilas vizinhas.
+    - `startGoblinRaid` aplica as travas automáticas (dia mínimo, descobertas, população e casas) internamente sem o antigo bypass `|| world.villages.length === 1` quando `!options?.force`, preservando `options?.force === true` (Palavra de Deus).
+  - **Guilda — Resgate Opção B (Sem Telepatia) & Watchdog de Marcha (`src/simulation/guild.ts`, `src/simulation/goblins.ts`, `src/types/world.ts`):**
+    - `GuildQuest.captiveAgentId` vincula o contrato de resgate ao prisioneiro específico. Quando um grupo vinculado já está em marcha e o cativo morre/é devorado, o contrato permanece ativo (sem telepatia) até o grupo alcançar fisicamente a jaula (`<= 85px`), inspecionar o cativo específico (sem confundir com outro prisioneiro na mesma jaula), registrar *"chegaram tarde demais"* na Crônica, encerrar como `expired` sem recompensa/Fama, sem combate suicida e sem somar `questsFailed`, iniciando retorno seguro (`returning`). Contratos abertos sem grupo continuam expirando normalmente; a fronteira da Onda 1 (`v0.40.1`) é preservada (extinção do acampamento só fecha como `completed` se o cativo estava **vivo**; se já estava morto, nunca vira salvo).
+    - Watchdog real de progresso de marcha (`stepPartyTravelWatchdog` em `WeakMap`) nas fases `departing`, `executing` e `returning`/`retreating`: monitora bloqueio físico (`< 24px` em `6s`) e estagnação macro (`22s`, respeitando desvios legítimos até pontes) sem duplicar os timeouts já existentes (`forming`, retardatários em `departing` e espera em portal), tentando até 2 desvios perpendiculares em terreno seco antes de acionar retorno seguro sem penalizar `questsFailed`/`defeatMarks`.
+  - **Golpe de Escudo na Masmorra (`src/simulation/dungeons.ts`, `src/types/world.ts`):** `DungeonRoomMonster.disadvantageTimer` (transitório, 0 bytes no save) recebe `skill.applyTargetDisadvantageSec` ao acertar, drena por `simDt` a cada tick e passa `advantage: 'disadvantage'` na rolagem de contra-ataque do monstro.
+  - **Raio Arcano Uniforme D&D (`src/simulation/combat.ts`, `src/simulation/goblins.ts`, `src/simulation/monsters.ts`, `src/simulation/dungeons.ts`):** novo helper puro `computeEffectiveTargetAc` unifica a perfuração de CA em `Math.max(weaponArmorPiercing, 2)` (sem empilhamento duplo arma + magia) em agentes, monstros de superfície e monstros de masmorra; acerto contra CA ajustada é obrigatório (`0` dano arcano e sem cauterização de Troll em erro).
+- **Arquivos Afetados:** `src/types/world.ts`, `src/simulation/combat.ts`, `src/simulation/goblins.ts`, `src/simulation/bandits.ts`, `src/simulation/engine.ts`, `src/simulation/guild.ts`, `src/simulation/dungeons.ts`, `src/simulation/monsters.ts`, `src/simulation/v0301.test.ts`, `src/simulation/v0401.test.ts`, `src/simulation/v0354.test.ts`, `src/simulation/v0355.test.ts`, `src/simulation/engine.test.ts`, `src/simulation/v0404.test.ts` (novo), `MAPA_DESENVOLVIMENTO.md`.
+- **Banco / Save:** `GuildQuest.captiveAgentId` (opcional, retrocompatível via spread existente em `saveManager.ts`); `DungeonRoomMonster.disadvantageTimer` e `partyTravelProgressByWorld` são 100% transitórios (0 bytes extras no save JSON).
+- **Validação:** `npx tsc --noEmit` PASS, `compile_applet` + `lint_applet` PASS (0 erros), **426/426 testes passando** em 53 arquivos (`416` baseline + `10` novos testes determinísticos em `src/simulation/v0404.test.ts`, além das atualizações explícitas em `v0301.test.ts`, `v0401.test.ts`, `v0354.test.ts`, `v0355.test.ts` e `engine.test.ts`); `292/295` sprites preservados (zero sprites novos).
 
 ### 2026-12-24 — v0.40.3 (Patch de Estabilidade — Onda 3 de 3: Render, Troca de Save & UI Mobile)
 - **Resumo & Regras de Negócio:**
@@ -2378,13 +2396,13 @@ O `manifest.json` conta atualmente com **279 entradas WebP** otimizadas e regist
 
 - **Integridade de Tipos (`npx tsc --noEmit` & `lint_applet`):** Aprovado sem erros.
 - **Empacotamento de Produção (`npm run build` / `compile_applet` & bundle `server.ts`):** Aprovado sem erros.
-- **Suíte Determinística (`src/simulation/*.test.ts`, 52 arquivos):** **416/416 testes aprovados** (0 falhas).
+- **Suíte Determinística (`src/simulation/*.test.ts`, 53 arquivos):** **426/426 testes aprovados** (0 falhas).
 
-## 7. Status Atual de Testes, Build & Sincronização (v0.40.3 — Patch de Estabilidade Concluído)
+## 7. Status Atual de Testes, Build & Sincronização (v0.40.4 — Patch de Comportamento & Combate Concluído)
 
-- **Versão Validada:** `v0.40.3` — Patch de Estabilidade (Onda 3 de 3: Render, Troca de Save & UI Mobile), com **416 testes determinísticos aprovados** em 52 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0403.test.ts`) e `292/295` sprites preservados.
+- **Versão Validada:** `v0.40.4` — Patch de Comportamento & Combate, com **426 testes determinísticos aprovados** em 53 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0404.test.ts`) e `292/295` sprites preservados.
 - **Typecheck (`npx tsc --noEmit`):** PASS (0 erros).
 - **Build Cliente (`vite build` / `compile_applet`) & Servidor (`esbuild server.ts`):** PASS (0 erros).
 - **Lint (`lint_applet`):** PASS (0 erros).
-- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **416/416 testes passando** (`412/412` baseline + `4/4` novos testes `v0.40.3` em `v0403.test.ts`).
-- **Próximo passo sugerido:** Balanceamento de combate (arqueiros/investida) planejado para `v0.40.4`.
+- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **426/426 testes passando** (`416/416` baseline + `10/10` novos testes `v0.40.4` em `v0404.test.ts`).
+- **Próximo passo sugerido:** Balanceamento de combate (kite/pausa/investida/adaga/desvantagem à queima-roupa, sucessão do Hobgoblin e VFX/etiquetas de habilidade) planejado para `v0.40.5`.

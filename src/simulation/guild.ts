@@ -222,15 +222,35 @@ const GUILD_GATHER_TIMEOUT_SEC = 25;
 const GUILD_GATHER_RESCUE_TIMEOUT_SEC = 12;
 const GUILD_MARCH_LAG_TIMEOUT_SEC = 12;
 const GUILD_PORTAL_WAIT_TIMEOUT_SEC = 10;
+const GUILD_TRAVEL_STUCK_SEC = 6;
+const GUILD_TRAVEL_MACRO_STUCK_SEC = 22;
+const GUILD_TRAVEL_PROGRESS_MIN_PX = 18;
+const GUILD_TRAVEL_ANCHOR_MOVE_MIN_PX = 24;
+const GUILD_TRAVEL_DETOUR_DURATION_SEC = 2.5;
+const GUILD_TRAVEL_MAX_DETOURS = 2;
 
 interface PartyGatherRuntime {
   elapsedSec: number;
   preparedIds: Set<string>;
 }
 
+interface PartyTravelProgressRuntime {
+  phase: 'departing' | 'executing' | 'returning';
+  targetKey: string;
+  bestDist: number;
+  anchorX: number;
+  anchorY: number;
+  blockedSec: number;
+  macroStagnantSec: number;
+  detourRemainingSec: number;
+  detourSign: 1 | -1;
+  detourAttempts: number;
+}
+
 const partyGatherStateByWorld = new WeakMap<WorldState, Map<string, PartyGatherRuntime>>();
 const partyMarchLagByWorld = new WeakMap<WorldState, Map<string, Map<string, number>>>();
 const partyPortalWaitByWorld = new WeakMap<WorldState, Map<string, number>>();
+const partyTravelProgressByWorld = new WeakMap<WorldState, Map<string, PartyTravelProgressRuntime>>();
 
 function getOrCreateGatherState(world: WorldState, partyId: string): PartyGatherRuntime {
   let map = partyGatherStateByWorld.get(world);
@@ -260,10 +280,140 @@ function getOrCreateMarchLagMap(world: WorldState, partyId: string): Map<string,
   return inner;
 }
 
+function clearPartyTravelProgress(world: WorldState, partyId: string): void {
+  partyTravelProgressByWorld.get(world)?.delete(partyId);
+}
+
+function computeDryDetourPoint(
+  world: WorldState,
+  leader: Agent,
+  targetX: number,
+  targetY: number,
+  preferredSign: 1 | -1
+): { x: number; y: number } {
+  const dx = targetX - leader.x;
+  const dy = targetY - leader.y;
+  const dist = Math.hypot(dx, dy);
+  const ux = dist > 0.01 ? dx / dist : 1;
+  const uy = dist > 0.01 ? dy / dist : 0;
+  const px = -uy;
+  const py = ux;
+  const candidates: Array<{ x: number; y: number }> = [
+    { x: leader.x + px * preferredSign * 115 + ux * 28, y: leader.y + py * preferredSign * 115 + uy * 28 },
+    { x: leader.x - px * preferredSign * 115 + ux * 28, y: leader.y - py * preferredSign * 115 + uy * 28 },
+    { x: leader.x + px * preferredSign * 100 - ux * 45, y: leader.y + py * preferredSign * 100 - uy * 45 },
+    { x: leader.x - px * preferredSign * 100 - ux * 45, y: leader.y - py * preferredSign * 100 - uy * 45 },
+  ];
+  const maxX = Math.max(40, world.map.width - 40);
+  const maxY = Math.max(40, world.map.height - 40);
+  for (const cand of candidates) {
+    const cx = Math.max(40, Math.min(maxX, cand.x));
+    const cy = Math.max(40, Math.min(maxY, cand.y));
+    if (!isPointInWater(cx, cy, world.map)) {
+      return { x: cx, y: cy };
+    }
+  }
+  return {
+    x: Math.max(40, Math.min(maxX, candidates[0].x)),
+    y: Math.max(40, Math.min(maxY, candidates[0].y)),
+  };
+}
+
+/**
+ * Watchdog real de progresso de marcha (v0.40.4):
+ * detecta bloqueio físico (sem deslocamento efetivo em 6s) ou oscilação prolongada
+ * sem redução da distância ao destino (22s, respeitando desvios naturais até pontes),
+ * tenta até 2 desvios perpendiculares em terreno seco e, persistindo,
+ * sinaliza `'stuck'` para retorno seguro sem penalizar fracasso de combate.
+ */
+function stepPartyTravelWatchdog(
+  world: WorldState,
+  partyId: string,
+  phase: 'departing' | 'executing' | 'returning',
+  targetX: number,
+  targetY: number,
+  leader: Agent,
+  simDt: number
+): { status: 'ok' | 'detouring' | 'stuck'; detourX?: number; detourY?: number } {
+  let map = partyTravelProgressByWorld.get(world);
+  if (!map) {
+    map = new Map();
+    partyTravelProgressByWorld.set(world, map);
+  }
+  const targetKey = `${Math.round(targetX / 16)}:${Math.round(targetY / 16)}`;
+  const curDist = Math.hypot(targetX - leader.x, targetY - leader.y);
+  let state = map.get(partyId);
+  if (!state || state.phase !== phase || state.targetKey !== targetKey) {
+    state = {
+      phase,
+      targetKey,
+      bestDist: curDist,
+      anchorX: leader.x,
+      anchorY: leader.y,
+      blockedSec: 0,
+      macroStagnantSec: 0,
+      detourRemainingSec: 0,
+      detourSign: 1,
+      detourAttempts: 0,
+    };
+    map.set(partyId, state);
+    return { status: 'ok' };
+  }
+
+  if (curDist <= state.bestDist - GUILD_TRAVEL_PROGRESS_MIN_PX) {
+    state.bestDist = curDist;
+    state.anchorX = leader.x;
+    state.anchorY = leader.y;
+    state.blockedSec = 0;
+    state.macroStagnantSec = 0;
+    state.detourRemainingSec = 0;
+    state.detourAttempts = 0;
+    return { status: 'ok' };
+  }
+
+  if (state.detourRemainingSec > 0) {
+    state.detourRemainingSec = Math.max(0, state.detourRemainingSec - simDt);
+    state.anchorX = leader.x;
+    state.anchorY = leader.y;
+    const pt = computeDryDetourPoint(world, leader, targetX, targetY, state.detourSign);
+    return { status: 'detouring', detourX: pt.x, detourY: pt.y };
+  }
+
+  const movedFromAnchor = Math.hypot(leader.x - state.anchorX, leader.y - state.anchorY);
+  if (movedFromAnchor >= GUILD_TRAVEL_ANCHOR_MOVE_MIN_PX) {
+    // Está caminhando ativamente (ex.: contornando rio até a ponte): reseta bloqueio físico, mantém cronômetro macro
+    state.anchorX = leader.x;
+    state.anchorY = leader.y;
+    state.blockedSec = 0;
+  } else {
+    state.blockedSec += simDt;
+  }
+  state.macroStagnantSec += simDt;
+
+  if (state.blockedSec >= GUILD_TRAVEL_STUCK_SEC || state.macroStagnantSec >= GUILD_TRAVEL_MACRO_STUCK_SEC) {
+    if (state.detourAttempts < GUILD_TRAVEL_MAX_DETOURS) {
+      state.detourAttempts += 1;
+      state.blockedSec = 0;
+      state.macroStagnantSec = 0;
+      state.anchorX = leader.x;
+      state.anchorY = leader.y;
+      state.detourSign = state.detourAttempts % 2 === 1 ? 1 : -1;
+      state.detourRemainingSec = GUILD_TRAVEL_DETOUR_DURATION_SEC;
+      const pt = computeDryDetourPoint(world, leader, targetX, targetY, state.detourSign);
+      return { status: 'detouring', detourX: pt.x, detourY: pt.y };
+    }
+    map.delete(partyId);
+    return { status: 'stuck' };
+  }
+
+  return { status: 'ok' };
+}
+
 function clearPartyRuntimeState(world: WorldState, partyId: string): void {
   partyGatherStateByWorld.get(world)?.delete(partyId);
   partyMarchLagByWorld.get(world)?.delete(partyId);
   partyPortalWaitByWorld.get(world)?.delete(partyId);
+  partyTravelProgressByWorld.get(world)?.delete(partyId);
 }
 
 /**
@@ -744,6 +894,7 @@ export function refreshGuildQuestBoard(
           targetX: occupiedCage.x,
           targetY: occupiedCage.y,
           targetId: occupiedCage.id,
+          captiveAgentId: captive?.id ?? occupiedCage.captiveAgentId ?? null,
           rewardCoins: 24,
           rewardXp: 45,
           createdDay: world.time.totalDays,
@@ -1944,9 +2095,51 @@ export function stepAdventurerParties(
 
       const leaderDistTarget = Math.hypot(quest.targetX - leader.x, quest.targetY - leader.y);
       const leaderSpeed = waitingForLagging ? 0 : 58;
+      let departingMoveX = quest.targetX;
+      let departingMoveY = quest.targetY;
+      if (!waitingForLagging && leaderDistTarget > 135) {
+        const travelWatch = stepPartyTravelWatchdog(
+          world,
+          party.id,
+          'departing',
+          quest.targetX,
+          quest.targetY,
+          leader,
+          simDt
+        );
+        if (travelWatch.status === 'stuck') {
+          partyMarchLagByWorld.get(world)?.delete(party.id);
+          party.state = 'returning';
+          party.retreatReason = 'rota obstruída — retorno seguro';
+          if (quest.status === 'active') {
+            quest.status = 'open';
+            quest.assignedPartyId = null;
+          }
+          if (guildParty) {
+            guildParty.status = 'retreating';
+            appendGuildPartyHistory(
+              guildParty,
+              `Dia ${world.time.totalDays}: Retornou com segurança de "${quest.title}" (rota obstruída).`
+            );
+          }
+          emitEvent?.(
+            'guild',
+            `${guildParty ? guildParty.name : 'Grupo da Guilda'} encontrou rota obstruída em "${quest.title}" e iniciou retorno seguro.`,
+            { agentId: leader.id, x: leader.x, y: leader.y }
+          );
+          continue;
+        }
+        if (travelWatch.status === 'detouring' && travelWatch.detourX !== undefined && travelWatch.detourY !== undefined) {
+          departingMoveX = travelWatch.detourX;
+          departingMoveY = travelWatch.detourY;
+        }
+      } else {
+        clearPartyTravelProgress(world, party.id);
+      }
+
       if (leaderDistTarget > 135) {
         if (leaderSpeed > 0) {
-          moveEntityTowardWithBridge(leader, quest.targetX, quest.targetY, leaderSpeed, simDt, world);
+          moveEntityTowardWithBridge(leader, departingMoveX, departingMoveY, leaderSpeed, simDt, world);
         } else {
           leader.vx = 0;
           leader.vy = 0;
@@ -1958,12 +2151,17 @@ export function stepAdventurerParties(
         : `Marchando para: ${quest.title}`;
 
       let allNearTarget = leaderDistTarget <= 180;
+      const rescueVanguardAtCage =
+        quest.kind === 'rescue_captive' &&
+        consciousMembers.some(
+          (m) => Math.hypot(m.x - quest.targetX, m.y - quest.targetY) <= 95
+        );
       for (let mi = 1; mi < consciousMembers.length; mi++) {
         const follower = consciousMembers[mi];
         const distTarget = Math.hypot(quest.targetX - follower.x, quest.targetY - follower.y);
         const bypassed = (lagMap.get(follower.id) ?? 0) >= GUILD_MARCH_LAG_TIMEOUT_SEC;
         if (distTarget > 135) {
-          moveEntityTowardWithBridge(follower, quest.targetX, quest.targetY, 64, simDt, world);
+          moveEntityTowardWithBridge(follower, departingMoveX, departingMoveY, 64, simDt, world);
         }
         follower.action = quest.kind === 'rescue_captive' ? 'rescuing' : 'exploring';
         follower.actionLabel = `Marchando para: ${quest.title}`;
@@ -1972,8 +2170,9 @@ export function stepAdventurerParties(
         }
       }
 
-      if (spottedHostile || allNearTarget) {
+      if (spottedHostile || allNearTarget || rescueVanguardAtCage) {
         partyMarchLagByWorld.get(world)?.delete(party.id);
+        clearPartyTravelProgress(world, party.id);
         party.state = 'executing';
       }
       continue;
@@ -2136,86 +2335,107 @@ export function stepAdventurerParties(
         }
       } else if (quest.kind === 'rescue_captive') {
         const cage = world.structures.find((s) => s.id === quest.targetId);
-        const captive = cage?.captiveAgentId
-          ? world.agents.find((a) => a.id === cage.captiveAgentId)
-          : undefined;
-        if (!cage || !cage.captiveAgentId || !captive || !captive.alive) {
-          const campForCage = cage?.villageId
-            ? (world.goblinCamps ?? []).find((c) => c.id === cage.villageId)
+        // Retrocompatibilidade com contratos criados antes de v0.40.4: vincula o cativo específico assim que conhecido
+        if (quest.captiveAgentId === undefined && cage?.captiveAgentId) {
+          quest.captiveAgentId = cage.captiveAgentId;
+        }
+        const inspectX = cage ? cage.x : quest.targetX;
+        const inspectY = cage ? cage.y : quest.targetY;
+        // Opção B (sem telepatia): o grupo só constata a situação da jaula ao chegar fisicamente ao local
+        const inspector = consciousMembers.find(
+          (m) => Math.hypot(m.x - inspectX, m.y - inspectY) <= 85
+        );
+        if (inspector) {
+          const targetCaptiveId = quest.captiveAgentId ?? cage?.captiveAgentId ?? null;
+          const targetCaptive = targetCaptiveId
+            ? world.agents.find((a) => a.id === targetCaptiveId)
             : undefined;
-          const campAlreadyDestroyed = Boolean(
-            cage && (!cage.captiveAgentId) && campForCage && campForCage.state !== 'active'
+          const isTargetCaptiveAliveInCage = Boolean(
+            cage &&
+              targetCaptive &&
+              targetCaptive.alive &&
+              cage.captiveAgentId === targetCaptive.id
           );
-          if (campAlreadyDestroyed) {
-            // Acampamento goblin foi extinto e libertou o prisioneiro — encerra sem fracasso
-            quest.status = 'completed';
-            quest.assignedPartyId = null;
-            party.state = 'returning';
-            if (guildParty) {
-              guildParty.status = 'retreating';
-              appendGuildPartyHistory(
-                guildParty,
-                `Dia ${world.time.totalDays}: Prisioneiro libertado com a queda do acampamento em "${quest.title}".`
-              );
-            }
-            emitEvent?.(
-              'guild',
-              `${guildParty ? guildParty.name : 'Grupo da Guilda'} encerrou "${quest.title}" após a queda do acampamento goblin libertar o prisioneiro.`,
-              { agentId: consciousMembers[0]?.id, structureId: cage?.id, x: cage?.x ?? homeX, y: cage?.y ?? homeY }
-            );
-          } else {
-            // Prisioneiro já foi perdido/devorado — encerra honestamente sem recompensa nem Fama
-            if (cage && cage.captiveAgentId && (!captive || !captive.alive)) {
-              cage.captiveAgentId = null;
-              cage.captiveSinceDay = null;
-            }
-            quest.status = 'expired';
-            quest.assignedPartyId = null;
-            party.state = 'retreating';
-            party.retreatReason = 'jaula vazia — prisioneiro perdido antes do resgate';
-            if (guildParty) {
-              guildParty.status = 'retreating';
-              guildParty.questsFailed = (guildParty.questsFailed ?? 0) + 1;
-              appendGuildPartyHistory(
-                guildParty,
-                `Dia ${world.time.totalDays}: Chegou tarde demais para "${quest.title}".`
-              );
-            }
-            for (const m of members) {
-              m.guildQuestsFailed = (m.guildQuestsFailed ?? 0) + 1;
-            }
-            emitEvent?.(
-              'guild',
-              `${guildParty ? guildParty.name : 'Grupo da Guilda'} encontrou a jaula vazia em "${quest.title}" e retornou sem sucesso.`,
-              { agentId: consciousMembers[0]?.id, structureId: cage?.id, x: cage?.x ?? homeX, y: cage?.y ?? homeY }
-            );
-          }
-        } else {
-          // Qualquer membro consciente a <= 78px da jaula pode libertar o prisioneiro
-          const rescuer = consciousMembers.find(
-            (m) => Math.hypot(m.x - cage.x, m.y - cage.y) <= 78
-          );
-          if (rescuer) {
+
+          if (isTargetCaptiveAliveInCage && cage && targetCaptive) {
             cage.captiveAgentId = null;
             cage.captiveSinceDay = null;
-            captive.captiveInStructureId = null;
-            captive.needs.health = Math.max(captive.needs.health, 45);
-            syncAgentHpFromHealthPct(captive);
-            captive.action = 'retreating';
-            captive.actionLabel = 'Resgatado(a)!';
-            captive.targetPos = { x: homeX, y: homeY };
+            targetCaptive.captiveInStructureId = null;
+            targetCaptive.needs.health = Math.max(targetCaptive.needs.health, 45);
+            syncAgentHpFromHealthPct(targetCaptive);
+            targetCaptive.action = 'retreating';
+            targetCaptive.actionLabel = 'Resgatado(a)!';
+            targetCaptive.targetPos = { x: homeX, y: homeY };
             addDiaryEntry(
-              captive,
+              targetCaptive,
               world.time,
-              `Foi resgatado(a) do cativeiro goblin por ${rescuer.name}!`,
+              `Foi resgatado(a) do cativeiro goblin por ${inspector.name}!`,
               'milestone'
             );
             emitEvent?.(
               'guild',
-              `${rescuer.name} resgatou ${captive.name} da jaula goblin!`,
-              { agentId: captive.id, structureId: cage.id, x: cage.x, y: cage.y }
+              `${inspector.name} resgatou ${targetCaptive.name} da jaula goblin!`,
+              { agentId: targetCaptive.id, structureId: cage.id, x: cage.x, y: cage.y }
             );
             missionDone = true;
+          } else {
+            const campForCage = cage?.villageId
+              ? (world.goblinCamps ?? []).find((c) => c.id === cage.villageId)
+              : undefined;
+            const freedAliveByCampFall = Boolean(
+              targetCaptive &&
+                targetCaptive.alive &&
+                !targetCaptive.captiveInStructureId &&
+                (!campForCage || campForCage.state !== 'active')
+            );
+
+            if (freedAliveByCampFall && targetCaptive) {
+              // Onda 1 preservada: prisioneiro específico foi libertado vivo com a queda do acampamento — encerra sem fracasso
+              quest.status = 'completed';
+              quest.assignedPartyId = null;
+              party.state = 'returning';
+              clearPartyTravelProgress(world, party.id);
+              if (guildParty) {
+                guildParty.status = 'retreating';
+                appendGuildPartyHistory(
+                  guildParty,
+                  `Dia ${world.time.totalDays}: Prisioneiro ${targetCaptive.name} já estava livre após a queda do acampamento em "${quest.title}".`
+                );
+              }
+              emitEvent?.(
+                'guild',
+                `${guildParty ? guildParty.name : 'Grupo da Guilda'} encerrou "${quest.title}" após confirmar que ${targetCaptive.name} foi libertado(a) com a queda do acampamento goblin.`,
+                { agentId: inspector.id, structureId: cage?.id, x: inspectX, y: inspectY }
+              );
+            } else {
+              // Opção B: chegaram tarde demais — limpa jaula apenas se ainda apontava para o cativo morto deste contrato
+              if (
+                cage &&
+                cage.captiveAgentId &&
+                cage.captiveAgentId === targetCaptiveId &&
+                (!targetCaptive || !targetCaptive.alive)
+              ) {
+                cage.captiveAgentId = null;
+                cage.captiveSinceDay = null;
+              }
+              quest.status = 'expired';
+              quest.assignedPartyId = null;
+              party.state = 'returning';
+              party.retreatReason = 'chegaram tarde demais — prisioneiro perdido antes do resgate';
+              clearPartyTravelProgress(world, party.id);
+              if (guildParty) {
+                guildParty.status = 'retreating';
+                appendGuildPartyHistory(
+                  guildParty,
+                  `Dia ${world.time.totalDays}: Chegaram tarde demais para "${quest.title}".`
+                );
+              }
+              emitEvent?.(
+                'guild',
+                `${guildParty ? guildParty.name : 'Grupo da Guilda'} chegaram tarde demais e encontraram a jaula vazia em "${quest.title}", iniciando retorno seguro à Guilda.`,
+                { agentId: inspector.id, structureId: cage?.id, x: inspectX, y: inspectY }
+              );
+            }
           }
         }
       } else if (quest.kind === 'mining') {
@@ -2342,16 +2562,68 @@ export function stepAdventurerParties(
       if (guildParty) guildParty.status = 'retreating';
       // TPK real: se todos estiverem inconscientes (consciousMembers === 0), nunca concluir retorno por vacuidade
       let allNearHome = consciousMembers.length > 0;
-      for (const m of consciousMembers) {
-        if (m.id === carrierFetchingDownedId) {
-          // Precedência única ao carregador até alcançar o aliado caído
-          allNearHome = false;
-          continue;
+      const returnLeader = consciousMembers[0];
+      let returnMoveX = homeX;
+      let returnMoveY = homeY;
+      let forceCompleteStuckReturn = false;
+      if (
+        returnLeader &&
+        !carrierFetchingDownedId &&
+        Math.hypot(homeX - returnLeader.x, homeY - returnLeader.y) > 110
+      ) {
+        const returnWatch = stepPartyTravelWatchdog(
+          world,
+          party.id,
+          'returning',
+          homeX,
+          homeY,
+          returnLeader,
+          simDt
+        );
+        if (returnWatch.status === 'stuck') {
+          forceCompleteStuckReturn = true;
+        } else if (
+          returnWatch.status === 'detouring' &&
+          returnWatch.detourX !== undefined &&
+          returnWatch.detourY !== undefined
+        ) {
+          returnMoveX = returnWatch.detourX;
+          returnMoveY = returnWatch.detourY;
         }
-        m.action = 'retreating';
-        m.actionLabel = party.state === 'retreating' ? 'Recuo da Guilda' : 'Voltando à Guilda';
-        const dist = moveEntityTowardWithBridge(m, homeX, homeY, 64, simDt, world);
-        if (dist > 110) allNearHome = false;
+      } else {
+        clearPartyTravelProgress(world, party.id);
+      }
+
+      if (forceCompleteStuckReturn) {
+        // Evita soft-lock permanente no retorno por terreno bloqueado: conclui retorno seguro na Guilda
+        // preservando a regra v0.40.1 (apenas quem está sendo carregado volta com o grupo; 2º+ inconsciente fica em campo)
+        const carriedId = party.carryingUnconsciousId;
+        for (const m of consciousMembers) {
+          m.x = homeX;
+          m.y = homeY;
+          m.vx = 0;
+          m.vy = 0;
+        }
+        if (carriedId) {
+          const carried = members.find((m) => m.id === carriedId && m.unconscious);
+          if (carried) {
+            carried.x = homeX;
+            carried.y = homeY;
+          }
+        }
+        allNearHome = consciousMembers.length > 0;
+      } else {
+        for (const m of consciousMembers) {
+          if (m.id === carrierFetchingDownedId) {
+            // Precedência única ao carregador até alcançar o aliado caído
+            allNearHome = false;
+            continue;
+          }
+          m.action = 'retreating';
+          m.actionLabel = party.state === 'retreating' ? 'Recuo da Guilda' : 'Voltando à Guilda';
+          moveEntityTowardWithBridge(m, returnMoveX, returnMoveY, 64, simDt, world);
+          if (Math.hypot(homeX - m.x, homeY - m.y) > 110) allNearHome = false;
+        }
       }
 
       if (allNearHome) {
@@ -2591,11 +2863,59 @@ export function stepAdventurerParties(
         }
         m.targetPos = { x: quest.targetX, y: quest.targetY };
         const arriveRadius = quest.kind === 'rescue_captive' ? 56 : 78;
+        let execMoveX = quest.targetX;
+        let execMoveY = quest.targetY;
+        if (
+          m === consciousMembers[0] &&
+          !engagedInCombat &&
+          !isWorkingMining &&
+          distToTarget > arriveRadius &&
+          !(quest.kind === 'clear_dungeon' && distToTarget <= 135) &&
+          !(quest.kind === 'escort' && distToTarget <= 140)
+        ) {
+          const execWatch = stepPartyTravelWatchdog(
+            world,
+            party.id,
+            'executing',
+            quest.targetX,
+            quest.targetY,
+            m,
+            simDt
+          );
+          if (execWatch.status === 'stuck') {
+            party.state = 'returning';
+            party.retreatReason = 'rota obstruída — retorno seguro';
+            if (quest.status === 'active') {
+              quest.status = 'open';
+              quest.assignedPartyId = null;
+            }
+            if (guildParty) {
+              guildParty.status = 'retreating';
+              appendGuildPartyHistory(
+                guildParty,
+                `Dia ${world.time.totalDays}: Retornou com segurança de "${quest.title}" (rota obstruída).`
+              );
+            }
+            emitEvent?.(
+              'guild',
+              `${guildParty ? guildParty.name : 'Grupo da Guilda'} não conseguiu avançar até "${quest.title}" por rota obstruída e iniciou retorno seguro.`,
+              { agentId: m.id, x: m.x, y: m.y }
+            );
+            break;
+          }
+          if (execWatch.status === 'detouring' && execWatch.detourX !== undefined && execWatch.detourY !== undefined) {
+            execMoveX = execWatch.detourX;
+            execMoveY = execWatch.detourY;
+          }
+        } else if (m === consciousMembers[0] && (engagedInCombat || distToTarget <= arriveRadius)) {
+          clearPartyTravelProgress(world, party.id);
+        }
+
         if (distToTarget > arriveRadius) {
           moveEntityTowardWithBridge(
             m,
-            quest.targetX,
-            quest.targetY,
+            execMoveX,
+            execMoveY,
             rescueCageRush ? 64 : 58,
             simDt,
             world
@@ -2605,7 +2925,7 @@ export function stepAdventurerParties(
           m.vy = 0;
         }
       }
-      if (guildParty) {
+      if (guildParty && party.state === 'executing') {
         guildParty.status = engagedInCombat ? 'fighting' : 'marching';
       }
     }

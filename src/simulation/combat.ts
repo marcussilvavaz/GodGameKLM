@@ -2267,6 +2267,49 @@ export function prepareGuildClassSkillOnAttack(params: {
 }
 
 /**
+ * Calcula a CA efetiva do alvo sob regra D&D uniforme (v0.40.4):
+ * - Com `Raio Arcano` (`isArcaneBolt`): aplica penetração uniforme `Math.max(weaponArmorPiercing, 2)` (piso CA 10)
+ *   em todos os alvos (agentes, monstros de superfície e monstros de masmorra), sem acumular arma + magia.
+ * - Com outra magia (`isMagic`, ex.: Xamã): aplica `Math.max(physicalPiercing, Math.min(2, armorBonus))`.
+ * - Ataques físicos: aplicam `weaponArmorPiercing` (respeitando teto CA <= 15 quando solicitado).
+ */
+export function computeEffectiveTargetAc(params: {
+  rawTargetAc: number;
+  weaponArmorPiercing?: number;
+  isArcaneBolt?: boolean;
+  isMagic?: boolean;
+  targetArmorBonus?: number;
+  capPhysicalPiercingAtAc15?: boolean;
+}): number {
+  const {
+    rawTargetAc,
+    weaponArmorPiercing = 0,
+    isArcaneBolt = false,
+    isMagic = false,
+    targetArmorBonus,
+    capPhysicalPiercingAtAc15 = false,
+  } = params;
+
+  if (isArcaneBolt) {
+    const piercing = Math.max(weaponArmorPiercing, 2);
+    return Math.max(10, rawTargetAc - piercing);
+  }
+
+  const physicalPiercing =
+    weaponArmorPiercing > 0 && (!capPhysicalPiercingAtAc15 || rawTargetAc <= 15)
+      ? weaponArmorPiercing
+      : 0;
+  const magicPiercing = isMagic
+    ? targetArmorBonus !== undefined
+      ? Math.min(2, targetArmorBonus)
+      : 2
+    : 0;
+  const effectivePiercing = Math.max(physicalPiercing, magicPiercing);
+  if (effectivePiercing <= 0) return rawTargetAc;
+  return Math.max(10, rawTargetAc - effectivePiercing);
+}
+
+/**
  * Verifica se `candidate` é um aliado humano elegível para cura por `healer`:
  * mesma vila ou aliança defensiva, nunca inimigo em `war_raid`, nunca cativo,
  * e respeitando isolamento de masmorra (`allowSameDungeonRoom`).

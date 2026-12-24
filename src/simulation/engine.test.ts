@@ -5050,7 +5050,11 @@ test('v0.19.5 polish: 14 sprites novos lazy, Casa de Pedra Nv.3, Estandarte de C
 
   const defenders = humanAdults.filter((h) => h.action === 'defending');
   assert.ok(defenders.length >= 5, `defesa civil não deve ter teto de 4 defensores (obteve ${defenders.length})`);
-  assert.equal(humanAdults[3].action, 'resting', 'aldeão Pacífico exposto à raid deve recuar/buscar abrigo');
+  assert.equal(
+    humanAdults[3].action,
+    'fleeing',
+    'aldeão Pacífico sem casa acessível exposto à raid deve fugir da ameaça (sem resting no campo)'
+  );
   assert.equal(
     getDefaultProfessionTool('Construtor', humanAdults[0]),
     'hammer',
@@ -10195,7 +10199,7 @@ test('92. v0.25.2a: Goblins carnívoros, filhotes, ponte vertical, actionLabel, 
   const villageSide = Math.sign(
     getRiverSignedDistance(village.centerX, village.centerY, world.map.river, world.map.riverOrientation)
   );
-  const raid = startGoblinRaid(world, camp, () => 0.5);
+  const raid = startGoblinRaid(world, camp, () => 0.5, undefined, { force: true });
   assert.ok(raid, 'startGoblinRaid deve iniciar invasão');
   const raiders = raid!.raiderIds
     .map((id) => world.agents.find((a) => a.id === id)!)
@@ -11057,7 +11061,7 @@ test('98. v0.25.2b: Tática Tribal Goblin (2x chance Entardecer/Noite, kiting ar
     },
   ];
 
-  const raid = startGoblinRaid(tactWorld, camp, () => 0.5)!;
+  const raid = startGoblinRaid(tactWorld, camp, () => 0.5, undefined, { force: true })!;
   assert.ok(raid);
   assert.equal(raid.raiderIds.length, 4, 'raid com >= 8 adultos humanos deve recrutar os 4 papéis tribais');
   // Reposiciona para teste tático após startGoblinRaid

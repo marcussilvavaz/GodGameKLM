@@ -386,12 +386,15 @@ test('v0.30.1 — 3. Resgate exige >50% críticos para recuar, qualquer membro <
     },
   ];
   const events: Array<{ type: WorldEventType; msg: string }> = [];
+  // Opção B (v0.40.4): sem telepatia enquanto longe; constata a jaula vazia ao chegar fisicamente
+  m1.x = cage.x + 25;
+  m1.y = cage.y;
   stepAdventurerParties(world, 0.2, () => 0.5, (type, msg) => events.push({ type, msg }));
   assert.equal(emptyQuest.status, 'expired', 'Jaula vazia deve encerrar contrato como expired (sem falsa vitória)');
   assert.equal(world.guildParties[0].fame, fameBefore, 'Não deve conceder Fama quando o prisioneiro já foi perdido');
   assert.equal(m1.coins, coinsBefore, 'Não deve pagar moedas quando o prisioneiro já foi perdido');
-  assert.equal(world.adventurerParties[0].state, 'retreating', 'Party deve recuar honestamente');
-  assert.ok(events.some((e) => e.msg.includes('jaula vazia')), 'Crônica deve registrar que encontrou a jaula vazia');
+  assert.equal(world.adventurerParties[0].state, 'returning', 'Party deve iniciar retorno seguro honestamente');
+  assert.ok(events.some((e) => e.msg.includes('jaula vazia') && e.msg.toLowerCase().includes('tarde demais')), 'Crônica deve registrar que chegaram tarde demais e encontraram a jaula vazia');
 });
 
 test('v0.30.1 — 4. Goblins famintos devoram prisioneiro (canalização 2.5s interrompível, comida +10, Luto, Crônica e expira resgate)', () => {
@@ -531,9 +534,24 @@ test('v0.30.1 — 4. Goblins famintos devoram prisioneiro (canalização 2.5s in
       (spouse.moodMemories ?? []).some((m) => m.kind === 'lost_loved_one'),
     'handleAgentLoss deve aplicar Luto e memória de perda no cônjuge sobrevivente'
   );
-  assert.equal(rescueQuest.status, 'expired', 'Contrato de resgate deve expirar imediatamente');
-  assert.equal(world.adventurerParties[0].state, 'retreating', 'Grupo de resgate em marcha deve recuar sem vitória');
+  // v0.40.4 (Opção B — sem telepatia): enquanto o grupo vinculado está longe da jaula, o contrato permanece ativo
+  assert.equal(rescueQuest.status, 'active', 'Com grupo já em marcha, contrato deve permanecer ativo até a inspeção física na jaula');
+  assert.equal(rescueQuest.captiveAgentId, captive.id, 'Contrato deve ficar vinculado ao cativo específico');
+  assert.equal(world.adventurerParties[0].state, 'executing', 'Grupo não deve recuar por telepatia antes de alcançar a jaula');
+
+  // Ao chegar fisicamente à jaula vazia, o grupo constata que chegou tarde demais e inicia retorno seguro
+  spouse.x = cage.x + 24;
+  spouse.y = cage.y;
+  stepAdventurerParties(world, 0.25, () => 0.5, (type, msg) => events.push({ type, msg }));
+
+  assert.equal(rescueQuest.status, 'expired', 'Contrato de resgate deve expirar ao constatar a jaula vazia no local');
+  assert.equal(world.adventurerParties[0].state, 'returning', 'Grupo de resgate deve iniciar retorno seguro');
   assert.equal(world.guildParties[0].fame, 1, 'Fama NÃO deve aumentar ao perder o prisioneiro');
+  assert.equal(world.guildParties[0].questsFailed ?? 0, 0, 'Chegar tarde demais não deve penalizar questsFailed');
+  assert.ok(
+    events.some((e) => e.type === 'guild' && e.msg.toLowerCase().includes('tarde demais')),
+    'Crônica deve registrar que o grupo chegou tarde demais'
+  );
 });
 
 test('v0.30.1 — 5. Preservação da cativa com comida/caça normal e prioridade de procriação (não-fêmea antes da única mulher adulta)', () => {

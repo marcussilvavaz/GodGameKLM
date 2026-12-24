@@ -108,7 +108,7 @@ test('v0.35.4 (Corte 4B): raids goblins escalam 3–7 priorizando hobgoblin/warr
   const sc3 = createGoblinAgent(world, camp, 'scavenger', camp.centerX + 60, camp.centerY, null, () => 0.5, 'adult');
   world.agents.push(hob, war, arc, sha, sc1, sc2, sc3);
 
-  const raid = startGoblinRaid(world, camp, createRng(35404))!;
+  const raid = startGoblinRaid(world, camp, createRng(35404), undefined, { force: true })!;
   assert.equal(raid.raiderIds.length, 6, '12 adultos humanos + 7 goblins devem escalar raid para 6');
   assert.ok(raid.raiderIds.includes(hob.id), 'Hobgoblin deve entrar no raid');
   assert.ok(raid.raiderIds.includes(war.id), 'Warrior deve entrar no raid');

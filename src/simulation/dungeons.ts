@@ -17,6 +17,7 @@ import type {
 import {
   applyAgentHpDelta,
   computeAgentArmorClass,
+  computeEffectiveTargetAc,
   enterUnconsciousState,
   getAgentDamageReduction,
   getAgentEquipmentDefense,
@@ -1717,10 +1718,11 @@ export function stepDungeonRuns(
     }
 
     // 6. Combate tático na sala (reutilizando habilidades das 6 Classes + métricas unificadas + tags/arquétipos v0.28.2)
-    // Drena flashes visuais transitórios dos monstros da sala
+    // Drena flashes visuais e penalidades transitórias (Golpe de Escudo) dos monstros da sala
     for (const mon of activeMonsters) {
       if ((mon.attackFlashTimer ?? 0) > 0) mon.attackFlashTimer = Math.max(0, (mon.attackFlashTimer ?? 0) - simDt);
       if ((mon.hitFlashTimer ?? 0) > 0) mon.hitFlashTimer = Math.max(0, (mon.hitFlashTimer ?? 0) - simDt);
+      if ((mon.disadvantageTimer ?? 0) > 0) mon.disadvantageTimer = Math.max(0, (mon.disadvantageTimer ?? 0) - simDt);
     }
 
     for (const hero of conscious) {
@@ -1788,10 +1790,12 @@ export function stepDungeonRuns(
 
       const atkMod = metrics.attackBonus + metrics.levelBonus + (hasValor ? 2 : 0);
       const damageBonus = metrics.damageBonus + skill.physicalBonusDamage + (hasValor ? 2 : 0);
-      const effectiveTargetAc =
-        metrics.armorPiercing > 0
-          ? Math.max(10, target.ac - metrics.armorPiercing)
-          : target.ac;
+      const effectiveTargetAc = computeEffectiveTargetAc({
+        rawTargetAc: target.ac,
+        weaponArmorPiercing: metrics.armorPiercing,
+        isArcaneBolt: skill.arcaneMagicDamage > 0,
+        capPhysicalPiercingAtAc15: false,
+      });
 
       const roll = resolveAttackRoll(
         {
@@ -1843,12 +1847,18 @@ export function stepDungeonRuns(
         poison: poisonBonusDmg,
         acid: acidBonusDmg,
       });
-      const rawElementalDmg = elemental.total + skill.arcaneMagicDamage;
+      const rawElementalDmg = landed ? elemental.total + skill.arcaneMagicDamage : 0;
       const totalDmg = physicalDmg + rawElementalDmg;
 
       if (totalDmg > 0) {
         if (skill.cooldownSec > 0) {
           hero.classSkillCooldown = skill.cooldownSec;
+        }
+        if (skill.applyTargetDisadvantageSec > 0) {
+          target.disadvantageTimer = Math.max(
+            target.disadvantageTimer ?? 0,
+            skill.applyTargetDisadvantageSec
+          );
         }
         target.hp = Math.max(0, target.hp - totalDmg);
         target.hitFlashTimer = 0.22;
@@ -2060,7 +2070,7 @@ export function stepDungeonRuns(
             targetAc: heroAc,
             targetArmorAndShield: armorBonus + shieldBonus,
             targetAgiMod: getStatModifier(targetHero.stats.agi),
-            advantage: 'normal',
+            advantage: (mon.disadvantageTimer ?? 0) > 0 ? 'disadvantage' : 'normal',
           },
           rng
         );

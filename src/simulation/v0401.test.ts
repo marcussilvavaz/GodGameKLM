@@ -289,8 +289,10 @@ test('v0.40.1 (2): Guilda — sem líder duplicado entre 2 equipes e extinção 
   captive.action = 'captive';
   cage.captiveAgentId = captive.id;
 
-  const rescuePartyId = `party_res_${world.nextId++}`;
+  const rescuePartyId = gp2.id;
   const rescueQuestId = `q_res_${world.nextId++}`;
+  gp2.activeQuestId = rescueQuestId;
+  gp2.status = 'marching';
   world.guildQuests = [
     {
       id: rescueQuestId,
@@ -301,6 +303,7 @@ test('v0.40.1 (2): Guilda — sem líder duplicado entre 2 equipes e extinção 
       targetX: cage.x,
       targetY: cage.y,
       targetId: cage.id,
+      captiveAgentId: captive.id,
       targetCampId: camp!.id,
       rewardCoins: 40,
       rewardXp: 35,
