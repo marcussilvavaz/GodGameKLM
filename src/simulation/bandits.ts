@@ -469,6 +469,83 @@ export function foundBanditCamp(
 }
 
 /**
+ * Invocação divina de 1 único Bandido (v0.40.8):
+ * - Se houver acampamento ativo de bandidos no mapa, vincula a unidade ao mais próximo (0 extras).
+ * - Se não houver nenhum acampamento ativo, cria um acampamento âncora mínimo (`isDivineAnchor: true`)
+ *   sem tendas nem salteadores adicionais.
+ */
+export function summonSingleDivineBandit(
+  world: WorldState,
+  x: number,
+  y: number,
+  rng: () => number
+): { bandit: Agent; camp: BanditCamp; createdAnchorCamp: boolean } {
+  if (!Array.isArray(world.banditCamps)) {
+    world.banditCamps = [];
+  }
+
+  const activeCamps = getActiveBanditCamps(world);
+  let targetCamp: BanditCamp | null = null;
+  let bestDist = Infinity;
+  for (const camp of activeCamps) {
+    const d = Math.hypot(camp.centerX - x, camp.centerY - y);
+    if (d < bestDist) {
+      bestDist = d;
+      targetCamp = camp;
+    }
+  }
+
+  let createdAnchorCamp = false;
+  if (!targetCamp) {
+    const col = Math.max(0, Math.floor(x / CHUNK_WIDTH));
+    const row = Math.max(0, Math.floor(y / CHUNK_HEIGHT));
+    const biomeTheme = getChunkBiomeAt(x, y, world.map)?.theme ?? 'whispering_woods';
+    const campId = `bcamp_${world.nextId++}`;
+    const name = BANDIT_CAMP_NAMES[world.banditCamps.length % BANDIT_CAMP_NAMES.length];
+    const respawnAfterDays =
+      BANDIT_RESPAWN_MIN_DAYS +
+      Math.floor(rng() * (BANDIT_RESPAWN_MAX_DAYS - BANDIT_RESPAWN_MIN_DAYS + 1));
+    targetCamp = {
+      id: campId,
+      name,
+      chunkCol: col,
+      chunkRow: row,
+      biomeTheme,
+      centerX: Math.round(x),
+      centerY: Math.round(y),
+      tentIds: [],
+      plunder: 0,
+      food: 4,
+      foundedDay: world.time.totalDays,
+      lastMigrationDay: world.time.totalDays,
+      anchorChunkKey: `${col},${row}`,
+      state: 'active',
+      destroyedDay: null,
+      respawnAfterDays,
+      lastPatrolDay: world.time.totalDays,
+      lastExtortDay: 0,
+      initialBandSize: 1,
+      isDivineAnchor: true,
+    };
+    world.banditCamps.push(targetCamp);
+    createdAnchorCamp = true;
+  }
+
+  const role: BanditRole = createdAnchorCamp ? 'raider' : rng() < 0.3 ? 'archer' : 'raider';
+  const bandit = createBanditAgent(
+    world,
+    targetCamp,
+    role,
+    x,
+    y,
+    targetCamp.tentIds[0] ?? null,
+    rng
+  );
+  world.agents.push(bandit);
+  return { bandit, camp: targetCamp, createdAnchorCamp };
+}
+
+/**
  * Atualização diária dos acampamentos de Bandidos:
  * - Nunca spawna antes do Dia 14 ou com menos de 8 humanos vivos.
  * - Teto rígido de 2 acampamentos ativos.
@@ -490,7 +567,7 @@ export function updateBanditCampsDaily(
   for (const camp of world.banditCamps) {
     if (camp.state !== 'active') continue;
     const alive = getBanditsOfCamp(world, camp.id, true);
-    if (alive.length === 0 || alive.length === 1) {
+    if (alive.length === 0 || (alive.length === 1 && !camp.isDivineAnchor)) {
       camp.state = 'destroyed';
       camp.destroyedDay = today;
       world.lastBanditRespawnDay = today;

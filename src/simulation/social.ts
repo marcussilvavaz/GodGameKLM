@@ -202,8 +202,8 @@ export function computeCompatibilityFactor(a: Agent, b: Agent, world?: WorldStat
   // Convivência inter-racial orgânica: pode gerar tanto grandes amizades quanto rivalidades culturais leves
   if (getAgentRace(a) !== getAgentRace(b)) {
     const sameParty = Boolean(a.partyId && b.partyId && a.partyId === b.partyId);
-    const vA = a.villageId || world?.villages[0]?.id;
-    const vB = b.villageId || world?.villages[0]?.id;
+    const vA = a.isUnsettled ? undefined : (a.villageId || world?.villages[0]?.id);
+    const vB = b.isUnsettled ? undefined : (b.villageId || world?.villages[0]?.id);
     const allied = Boolean(world && vA && vB && (vA === vB || areVillagesAllied(world, vA, vB)));
     const trust =
       world && vA && vB && vA !== vB ? getOrCreateDiplomaticRelation(world, vA, vB).trust : 0;
@@ -341,6 +341,7 @@ export function canExileAgentToBandit(agent: Agent, world: WorldState): boolean 
   if (isSacredProphet(agent)) return false;
   if (agent.captiveInStructureId || agent.inDungeonId) return false;
 
+  if (agent.isUnsettled || agent.villageId === '') return false;
   const villageId = agent.villageId || world.villages[0]?.id;
   if (!villageId) return false;
   let adultCount = 0;
@@ -349,6 +350,7 @@ export function canExileAgentToBandit(agent: Agent, world: WorldState): boolean 
     if (
       other.alive &&
       other.species === 'human' &&
+      !other.isUnsettled &&
       other.lifeStage === 'adult' &&
       (other.villageId || world.villages[0]?.id) === villageId
     ) {
@@ -850,6 +852,7 @@ export function formCouple(
   if (!a.alive || !b.alive) return false;
   if (a.species !== 'human' || b.species !== 'human') return false;
   if (isAgentInCombatOrDanger(a, world) || isAgentInCombatOrDanger(b, world)) return false;
+  if (a.isUnsettled || b.isUnsettled) return false;
   const vA = a.villageId || world.villages[0]?.id;
   const vB = b.villageId || world.villages[0]?.id;
   if (vA && vB && vA !== vB && areVillagesAtWar(world, vA, vB)) return false;
@@ -1124,6 +1127,7 @@ export function spawnChildForCouple(
   emitEvent?: (type: WorldEventType, message: string, target?: WorldEventTarget) => void
 ): Agent | null {
   if (parentA.gender === parentB.gender) return null;
+  if (parentA.isUnsettled || parentB.isUnsettled) return null;
   const village = world.villages.find((v) => v.id === parentA.villageId) ?? world.villages[0];
   if (!village) return null;
 
@@ -1330,13 +1334,13 @@ export function updateSocialLife(
   // 1. Interação por proximidade (fogueira, trabalho lado a lado, crescer juntos)
   for (let i = 0; i < alive.length; i++) {
     const a = alive[i];
-    if (a.isInsideHouse || a.diplomaticMission || isAgentInCombatOrDanger(a, world)) continue;
+    if (a.isUnsettled || a.villageId === '' || a.isInsideHouse || a.diplomaticMission || isAgentInCombatOrDanger(a, world)) continue;
     const aVillageId = a.villageId || world.villages[0]?.id;
     const campfire = (aVillageId ? campfireByVillage.get(aVillageId) : undefined) ?? fallbackCampfire;
 
     for (let j = i + 1; j < alive.length; j++) {
       const b = alive[j];
-      if (b.isInsideHouse || b.diplomaticMission || isAgentInCombatOrDanger(b, world)) continue;
+      if (b.isUnsettled || b.villageId === '' || b.isInsideHouse || b.diplomaticMission || isAgentInCombatOrDanger(b, world)) continue;
       const bVillageId = b.villageId || world.villages[0]?.id;
       const sameVillage = aVillageId === bVillageId;
       const sameParty = Boolean(a.partyId && b.partyId && a.partyId === b.partyId);

@@ -1,9 +1,11 @@
 import type {
   Agent,
+  AgentGender,
   Animal,
+  CivilizedRace,
   MiracleKind,
   MiracleMemory,
-  NaturalWeatherKind,
+  MonsterSpecies,
   VisualEffectCue,
   WorldEventTarget,
   WorldEventType,
@@ -22,32 +24,44 @@ import {
   removeMagicAffinity,
 } from './traits';
 import { checkProtagonistDanger, notifyProtagonistEvent } from './protagonists';
-import { getHouseDoorPosition } from './villages';
+import {
+  createSummonedCivilizedAgent,
+  foundVillageFromCouple,
+  getHouseDoorPosition,
+} from './villages';
 import {
   grantCharacterXp,
   pushSurfaceCombatVfxCue,
   reviveOrHealAgent,
   syncAgentHpFromHealthPct,
 } from './combat';
-import { createMonsterEntity } from './monsters';
+import { createMonsterEntity, ensureSlimeFields } from './monsters';
+import { MONSTER_CATALOG } from './monsterCatalog';
 import { NATURAL_WEATHER_DURATIONS } from './weather';
+import { summonSingleDivineBandit } from './bandits';
+import { summonSingleDivineGoblin } from './goblins';
+import { getOrCreateDiplomaticRelation } from './diplomacy';
+import { getRaceLabel } from './races';
+import { getCachedFogBytes, revealFogAroundPosition, uint8ArrayToBase64 } from './fogOfWar';
 
 export type WhisperPowerId = 'inspire' | 'comfort' | 'awaken_gift' | 'induce_meeting';
 export type MapPowerId = 'earth_bounty' | 'fertile_rain' | 'controlled_storm';
 
-export type SummonCreatureId =
-  | 'wolf'
-  | 'boar'
-  | 'skeleton'
-  | 'zombie'
-  | 'troll'
-  | 'king_slime'
-  | 'alpha_wolf'
-  | 'spider_matriarch'
-  | 'skeleton_knight'
-  | 'golem'
-  | 'dragon'
-  | 'lich';
+export type SummonPeopleId = CivilizedRace | 'goblin' | 'bandit';
+export type SummonFaunaId = 'rabbit' | 'deer' | 'boar';
+
+export type SummonCreatureId = SummonPeopleId | SummonFaunaId | MonsterSpecies;
+
+export type SummonCreatureCategory = 'povos' | 'fauna' | 'monsters' | 'bosses';
+
+export interface SummonCreatureCatalogEntry {
+  id: SummonCreatureId;
+  category: SummonCreatureCategory;
+  label: string;
+  cost: number;
+  icon: string;
+  dangerTier?: 1 | 2 | 3 | 4;
+}
 
 export type SummonWeatherId =
   | 'severe_storm'
@@ -55,6 +69,174 @@ export type SummonWeatherId =
   | 'heatwave_drought';
 
 export const MAX_MIRACLE_MEMORIES = 3;
+export const DIVINE_VILLAGE_JOIN_RADIUS = 600;
+export const DIVINE_VILLAGE_FOUND_PAIR_RADIUS = 350;
+export const EMERGENCY_MAX_ALIVE_MONSTERS = 150;
+export const EMERGENCY_MAX_ALIVE_AGENTS = 120;
+export const EMERGENCY_MAX_ALIVE_ANIMALS = 120;
+
+const CIVILIZED_SUMMON_SET = new Set<string>(['human', 'elf', 'dwarf', 'orc']);
+
+export const BOSS_SUMMON_IDS: readonly MonsterSpecies[] = [
+  'king_slime',
+  'alpha_wolf',
+  'spider_matriarch',
+  'skeleton_knight',
+  'golem',
+  'lich',
+  'dragon',
+];
+
+const BOSS_SUMMON_SET = new Set<string>(BOSS_SUMMON_IDS);
+
+function computeMonsterSummonCost(species: MonsterSpecies): number {
+  const fixed: Partial<Record<MonsterSpecies, number>> = {
+    slime: 8,
+    wolf: 12,
+    skeleton: 12,
+    zombie: 14,
+    troll: 20,
+    king_slime: 20,
+    alpha_wolf: 22,
+    spider_matriarch: 22,
+    skeleton_knight: 24,
+    golem: 25,
+    dragon: 30,
+    lich: 30,
+  };
+  if (fixed[species] !== undefined) return fixed[species]!;
+  const entry = MONSTER_CATALOG[species];
+  if (!entry) return 12;
+  if (entry.isBoss) return entry.dangerTier >= 4 ? 26 : 22;
+  if (entry.dangerTier === 1) return 10;
+  if (entry.dangerTier === 2) return 14;
+  return 18;
+}
+
+function buildCreatureSummonCosts(): Record<SummonCreatureId, number> {
+  const costs = {
+    human: 8,
+    elf: 8,
+    dwarf: 8,
+    orc: 8,
+    goblin: 10,
+    bandit: 10,
+    rabbit: 4,
+    deer: 6,
+    boar: 10,
+  } as Record<SummonCreatureId, number>;
+
+  for (const species of Object.keys(MONSTER_CATALOG) as MonsterSpecies[]) {
+    costs[species] = computeMonsterSummonCost(species);
+  }
+  return costs;
+}
+
+export const CREATURE_SUMMON_COSTS: Record<SummonCreatureId, number> =
+  buildCreatureSummonCosts();
+
+function getMonsterIcon(species: MonsterSpecies): string {
+  const map: Partial<Record<MonsterSpecies, string>> = {
+    slime: '🟢',
+    slime_fire: '🔥',
+    slime_ice: '❄️',
+    slime_toxic: '🧪',
+    wolf: '🐺',
+    spider: '🕷️',
+    spiderling: '🕸️',
+    skeleton: '💀',
+    zombie: '🧟',
+    troll: '👹',
+    ghoul: '☠️',
+    stirge: '🦇',
+    strangler_fungus: '🍄',
+    giant_wasp: '🐝',
+    mimic: '🧰',
+    ettercap: '🕸️',
+    ankheg: '🪲',
+    shadow: '👤',
+    animated_armor: '🛡️',
+    flameskull: '🔥',
+    wraith: '👻',
+    gargoyle: '🗿',
+    mummy: '🩹',
+    kobold: '🦎',
+    magmin: '🌋',
+    obsidian_gargoyle: '🪨',
+    xorn: '💎',
+    hell_hound: '🐕',
+    earth_elemental: '⛰️',
+    giant_leech: '🪱',
+    mud_mephit: '🟤',
+    bullywug: '🐸',
+    lizardfolk: '🐊',
+    gelatinous_cube: '🟩',
+    king_slime: '👑',
+    alpha_wolf: '🐺',
+    spider_matriarch: '🕷️',
+    skeleton_knight: '⚔️',
+    golem: '🗿',
+    lich: '🧙',
+    dragon: '🐉',
+  };
+  return map[species] ?? '👾';
+}
+
+function buildSummonCreatureCatalog(): readonly SummonCreatureCatalogEntry[] {
+  const povos: SummonCreatureCatalogEntry[] = [
+    { id: 'human', category: 'povos', label: 'Humano', cost: CREATURE_SUMMON_COSTS.human, icon: '🧑' },
+    { id: 'elf', category: 'povos', label: 'Elfo', cost: CREATURE_SUMMON_COSTS.elf, icon: '🧝' },
+    { id: 'dwarf', category: 'povos', label: 'Anão', cost: CREATURE_SUMMON_COSTS.dwarf, icon: '🧔' },
+    { id: 'orc', category: 'povos', label: 'Orc', cost: CREATURE_SUMMON_COSTS.orc, icon: '🧌' },
+    { id: 'goblin', category: 'povos', label: 'Goblin', cost: CREATURE_SUMMON_COSTS.goblin, icon: '👺' },
+    { id: 'bandit', category: 'povos', label: 'Bandido', cost: CREATURE_SUMMON_COSTS.bandit, icon: '🗡️' },
+  ];
+
+  const fauna: SummonCreatureCatalogEntry[] = [
+    { id: 'rabbit', category: 'fauna', label: 'Coelho', cost: CREATURE_SUMMON_COSTS.rabbit, icon: '🐇' },
+    { id: 'deer', category: 'fauna', label: 'Cervo', cost: CREATURE_SUMMON_COSTS.deer, icon: '🦌' },
+    { id: 'boar', category: 'fauna', label: 'Javali', cost: CREATURE_SUMMON_COSTS.boar, icon: '🐗' },
+  ];
+
+  // Todos os monstros comuns do catálogo (~34), ordenados por Tier (T1 -> T2 -> T3)
+  const commonMonsters: SummonCreatureCatalogEntry[] = (
+    Object.values(MONSTER_CATALOG)
+  )
+    .filter((entry) => !entry.isBoss && !BOSS_SUMMON_SET.has(entry.species))
+    .sort((a, b) => a.dangerTier - b.dangerTier || a.label.localeCompare(b.label, 'pt-BR'))
+    .map((entry) => ({
+      id: entry.species,
+      category: 'monsters' as const,
+      label: entry.label,
+      cost: CREATURE_SUMMON_COSTS[entry.species],
+      icon: getMonsterIcon(entry.species),
+      dangerTier: entry.dangerTier,
+    }));
+
+  const bosses: SummonCreatureCatalogEntry[] = BOSS_SUMMON_IDS.map((species) => {
+    const entry = MONSTER_CATALOG[species];
+    return {
+      id: species,
+      category: 'bosses' as const,
+      label: entry?.label ?? species,
+      cost: CREATURE_SUMMON_COSTS[species],
+      icon: getMonsterIcon(species),
+      dangerTier: entry?.dangerTier ?? 4,
+    };
+  });
+
+  return [...povos, ...fauna, ...commonMonsters, ...bosses];
+}
+
+export const SUMMON_CREATURE_CATALOG: readonly SummonCreatureCatalogEntry[] =
+  buildSummonCreatureCatalog();
+
+export function getSummonCreatureLabel(id: SummonCreatureId): string {
+  const found = SUMMON_CREATURE_CATALOG.find((entry) => entry.id === id);
+  if (found) return found.label;
+  if (id in MONSTER_CATALOG) return MONSTER_CATALOG[id as MonsterSpecies].label;
+  return id;
+}
 
 /**
  * Registra de forma esparsa os últimos 3 milagres ou catástrofes divinas no vale (v0.29.3).
@@ -77,21 +259,6 @@ export function recordMiracleMemory(
   world.miracleMemories = [entry, ...existing].slice(0, MAX_MIRACLE_MEMORIES);
   return entry;
 }
-
-export const CREATURE_SUMMON_COSTS: Record<SummonCreatureId, number> = {
-  boar: 10,
-  wolf: 12,
-  skeleton: 12,
-  zombie: 14,
-  troll: 20,
-  king_slime: 20,
-  alpha_wolf: 22,
-  spider_matriarch: 22,
-  skeleton_knight: 24,
-  golem: 25,
-  dragon: 30,
-  lich: 30,
-};
 
 export const WEATHER_SUMMON_COSTS: Record<SummonWeatherId, number> = {
   severe_storm: 25,
@@ -926,9 +1093,12 @@ export function castMapControlledStorm(
 }
 
 /**
- * Invocação Divina de Criaturas e Chefes (v0.19.6b).
- * Posiciona a criatura no vale respeitando piso de terreno seco e limites do mapa.
- * Para Lich e Chefes, configura alarme e Ameaça de Chefe (activeBossThreat).
+ * Invocação Divina de Criaturas, Povos, Fauna e Chefes (v0.19.6b → v0.40.8 WorldBox).
+ * - Respeita trava alta de emergência mobile (150 monstros / 120 habitantes / 120 fauna) sem descontar Fé.
+ * - Ajusta spawn de água para terra seca próxima com aviso discreto; se impossível, não desconta Fé.
+ * - Povos civilizados: alterna gênero, entra em vila <= 600 px ou inicia fundação em 2 toques (<= 350 px).
+ * - Goblin e Bandido: 1 unidade no acampamento ativo mais próximo ou âncora mínima sem extras.
+ * - Lich manual: exatamente 1 unidade (sem lacaios instantâneos, salvo `options.withMinions: true`).
  */
 export function summonDivineCreature(
   world: WorldState,
@@ -938,10 +1108,10 @@ export function summonDivineCreature(
   isFreeMode?: boolean,
   rng?: () => number,
   emitEvent?: DivineEventEmitter,
-  options?: { skipFaithCost?: boolean; ignoreCooldown?: boolean }
+  options?: { skipFaithCost?: boolean; ignoreCooldown?: boolean; withMinions?: boolean }
 ): DivinePowerResult {
   const effectiveFreeMode = options?.skipFaithCost || (isFreeMode ?? Boolean(world.freeFaithMode));
-  const cost = effectiveFreeMode ? 0 : CREATURE_SUMMON_COSTS[species];
+  const cost = effectiveFreeMode ? 0 : (CREATURE_SUMMON_COSTS[species] ?? 12);
   const currentFaith = world.divineFaith ?? 100;
 
   if (!options?.skipFaithCost && currentFaith < cost) {
@@ -953,8 +1123,50 @@ export function summonDivineCreature(
     };
   }
 
+  const isPeople =
+    CIVILIZED_SUMMON_SET.has(species) || species === 'goblin' || species === 'bandit';
+  const isFauna = species === 'rabbit' || species === 'deer' || species === 'boar';
+
+  // Trava alta de emergência anti-crash mobile (totalmente separada dos tetos automáticos)
+  if (isPeople) {
+    const aliveAgents = (world.agents ?? []).filter((a) => a.alive).length;
+    if (aliveAgents >= EMERGENCY_MAX_ALIVE_AGENTS) {
+      return {
+        ok: false,
+        kind: 'map',
+        blockedReason: 'safety_cap',
+        message: `Limite de segurança atingido (${aliveAgents}/${EMERGENCY_MAX_ALIVE_AGENTS} habitantes vivos).`,
+      };
+    }
+  } else if (isFauna) {
+    const aliveAnimals = (world.animals ?? []).filter(
+      (a) => a.state !== 'dead' && a.health > 0
+    ).length;
+    if (aliveAnimals >= EMERGENCY_MAX_ALIVE_ANIMALS) {
+      return {
+        ok: false,
+        kind: 'map',
+        blockedReason: 'safety_cap',
+        message: `Limite de segurança atingido (${aliveAnimals}/${EMERGENCY_MAX_ALIVE_ANIMALS} animais vivos).`,
+      };
+    }
+  } else {
+    const aliveMonsters = (world.monsters ?? []).filter(
+      (m) => m.state !== 'dead' && m.hp > 0
+    ).length;
+    if (aliveMonsters >= EMERGENCY_MAX_ALIVE_MONSTERS) {
+      return {
+        ok: false,
+        kind: 'map',
+        blockedReason: 'safety_cap',
+        message: `Limite de segurança atingido (${aliveMonsters}/${EMERGENCY_MAX_ALIVE_MONSTERS} monstros vivos).`,
+      };
+    }
+  }
+
   const rand = rng ?? getDivineRng(world, 73);
   let pos = clampWorldPoint(world, wx, wy);
+  let displacedFromWater = false;
 
   // Evita spawn dentro de lagos profundos ou rio buscando em raios crescentes;
   // se não encontrar terreno seco, retorna falha controlada sem gastar Fé.
@@ -970,6 +1182,7 @@ export function summonDivineCreature(
         if (!isPointInWater(cand.x, cand.y, world.map, 16)) {
           pos = cand;
           foundDry = true;
+          displacedFromWater = true;
           break;
         }
       }
@@ -984,6 +1197,287 @@ export function summonDivineCreature(
     }
   }
 
+  const waterNote = displacedFromWater ? ' (deslocado para terra seca próxima)' : '';
+  const deductFaithIfNeeded = () => {
+    if (!effectiveFreeMode) {
+      world.divineFaith = Math.max(0, currentFaith - cost);
+    }
+  };
+
+  // ── 1. Povos Civilizados (Humano, Elfo, Anão, Orc) com Auto-Fundação WorldBox ──
+  if (CIVILIZED_SUMMON_SET.has(species)) {
+    const race = species as CivilizedRace;
+    const raceLabel = getRaceLabel(race);
+
+    const prevGender = world.lastSummonedGenderByRace?.[race];
+    const nextGender: AgentGender = prevGender === 'male' ? 'female' : 'male';
+    world.lastSummonedGenderByRace = {
+      ...(world.lastSummonedGenderByRace ?? {}),
+      [race]: nextGender,
+    };
+
+    // Procura vila existente até 600 px
+    let nearestVillage = null as WorldState['villages'][number] | null;
+    let nearestVillageDist = Infinity;
+    for (const v of world.villages) {
+      const d = Math.hypot(v.centerX - pos.x, v.centerY - pos.y);
+      if (d < nearestVillageDist) {
+        nearestVillageDist = d;
+        nearestVillage = v;
+      }
+    }
+
+    if (nearestVillage && nearestVillageDist <= DIVINE_VILLAGE_JOIN_RADIUS) {
+      const agent = createSummonedCivilizedAgent(
+        world,
+        race,
+        pos.x,
+        pos.y,
+        nextGender,
+        nearestVillage.id,
+        false,
+        rand
+      );
+      world.agents.push(agent);
+      recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, true);
+      pushVisualEffectSafe(world, { kind: 'mastery_glow', x: pos.x, y: pos.y - 16 });
+      world.pendingSounds.push('discovery');
+      deductFaithIfNeeded();
+
+      emitEvent?.(
+        'social',
+        `${agent.name} (${raceLabel}) despertou sob o olhar divino e juntou-se a ${nearestVillage.name}.`,
+        { x: pos.x, y: pos.y, agentId: agent.id }
+      );
+
+      return {
+        ok: true,
+        kind: 'map',
+        message: `${agent.name} (${raceLabel}) juntou-se a ${nearestVillage.name} (-${cost} Fé)${waterNote}.`,
+      };
+    }
+
+    // Fora de 600 px de qualquer vila: verifica se há outro habitante provisório da mesma raça até 350 px
+    let partnerUnsettled: Agent | null = null;
+    let partnerDist = Infinity;
+    for (const a of world.agents) {
+      if (
+        !a.alive ||
+        !a.isUnsettled ||
+        a.species !== 'human' ||
+        (a.race ?? 'human') !== race
+      ) {
+        continue;
+      }
+      const d = Math.hypot(a.x - pos.x, a.y - pos.y);
+      if (d <= DIVINE_VILLAGE_FOUND_PAIR_RADIUS && d < partnerDist) {
+        partnerDist = d;
+        partnerUnsettled = a;
+      }
+    }
+
+    if (partnerUnsettled) {
+      const founderB = createSummonedCivilizedAgent(
+        world,
+        race,
+        pos.x,
+        pos.y,
+        nextGender,
+        '',
+        false,
+        rand
+      );
+      world.agents.push(founderB);
+
+      const midX = (partnerUnsettled.x + pos.x) * 0.5;
+      const midY = (partnerUnsettled.y + pos.y) * 0.5;
+      const center = isPointInWater(midX, midY, world.map, 24)
+        ? { x: pos.x, y: pos.y }
+        : clampWorldPoint(world, midX, midY);
+
+      const { village, campfire } = foundVillageFromCouple(
+        world,
+        partnerUnsettled,
+        founderB,
+        center.x,
+        center.y,
+        rand
+      );
+
+      // Registra relações diplomáticas com todas as demais vilas existentes
+      for (const other of world.villages) {
+        if (other.id === village.id) continue;
+        getOrCreateDiplomaticRelation(world, village.id, other.id);
+      }
+
+      // Garante Campo de Slimes dedicado para a nova vila
+      ensureSlimeFields(world, rand);
+
+      // Revela névoa ao redor da nova vila (se o mapa estiver com névoa ativa)
+      if (world.fogOfWar) {
+        const fogBytes = new Uint8Array(getCachedFogBytes(world.fogOfWar));
+        if (
+          revealFogAroundPosition(
+            fogBytes,
+            village.centerX,
+            village.centerY,
+            520,
+            world.fogOfWar.cols,
+            world.fogOfWar.rows,
+            world.fogOfWar.cellSize
+          )
+        ) {
+          world.fogOfWar.exploredData = uint8ArrayToBase64(fogBytes);
+        }
+      }
+
+      recordMiracleMemory(world, 'divine_creature', village.centerX, village.centerY, true);
+      pushVisualEffectSafe(world, { kind: 'mastery_glow', x: village.centerX, y: village.centerY - 18 });
+      world.pendingSounds.push('discovery');
+      deductFaithIfNeeded();
+
+      emitEvent?.(
+        'social',
+        `${partnerUnsettled.name} e ${founderB.name} (${raceLabel}) acenderam a fogueira e fundaram ${village.name}!`,
+        { x: village.centerX, y: village.centerY, structureId: campfire.id, agentId: founderB.id }
+      );
+
+      return {
+        ok: true,
+        kind: 'map',
+        message: `${partnerUnsettled.name} e ${founderB.name} fundaram ${village.name}! (-${cost} Fé)${waterNote}.`,
+      };
+    }
+
+    // 1º toque longe de vilas: nasce habitante provisório sem vila
+    const nomad = createSummonedCivilizedAgent(
+      world,
+      race,
+      pos.x,
+      pos.y,
+      nextGender,
+      '',
+      true,
+      rand
+    );
+    world.agents.push(nomad);
+    recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, true);
+    pushVisualEffectSafe(world, { kind: 'mastery_glow', x: pos.x, y: pos.y - 16 });
+    world.pendingSounds.push('discovery');
+    deductFaithIfNeeded();
+
+    emitEvent?.(
+      'social',
+      `${nomad.name} (${raceLabel}) despertou nos ermos; invoque outro ${raceLabel} próximo para fundar uma vila.`,
+      { x: pos.x, y: pos.y, agentId: nomad.id }
+    );
+
+    return {
+      ok: true,
+      kind: 'map',
+      message: `${nomad.name} (${raceLabel}) invocado nos ermos — toque próximo novamente para fundar uma vila (-${cost} Fé)${waterNote}.`,
+    };
+  }
+
+  // ── 2. Goblin & Bandido (1 unidade exata, vinculada ao acampamento ativo ou âncora mínima) ──
+  if (species === 'goblin') {
+    const { goblin, camp, createdAnchorCamp } = summonSingleDivineGoblin(world, pos.x, pos.y, rand);
+    recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, false);
+    pushVisualEffectSafe(world, { kind: 'mastery_glow', x: pos.x, y: pos.y - 16 });
+    world.pendingSounds.push('discovery');
+    deductFaithIfNeeded();
+
+    emitEvent?.(
+      'raid',
+      createdAnchorCamp
+        ? `O Deus Observador manifestou o goblin ${goblin.name} nos ermos do vale.`
+        : `O Deus Observador enviou o goblin ${goblin.name} para reforçar o ${camp.name}.`,
+      { x: pos.x, y: pos.y, agentId: goblin.id }
+    );
+
+    return {
+      ok: true,
+      kind: 'map',
+      message: `Goblin ${goblin.name} invocado com sucesso (-${cost} Fé)${waterNote}.`,
+    };
+  }
+
+  if (species === 'bandit') {
+    const { bandit, camp, createdAnchorCamp } = summonSingleDivineBandit(world, pos.x, pos.y, rand);
+    recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, false);
+    pushVisualEffectSafe(world, { kind: 'mastery_glow', x: pos.x, y: pos.y - 16 });
+    world.pendingSounds.push('discovery');
+    deductFaithIfNeeded();
+
+    emitEvent?.(
+      'raid',
+      createdAnchorCamp
+        ? `O Deus Observador manifestou o bandido ${bandit.name} nas estradas do vale.`
+        : `O Deus Observador enviou o bandido ${bandit.name} para reforçar o ${camp.name}.`,
+      { x: pos.x, y: pos.y, agentId: bandit.id }
+    );
+
+    return {
+      ok: true,
+      kind: 'map',
+      message: `Bandido ${bandit.name} invocado com sucesso (-${cost} Fé)${waterNote}.`,
+    };
+  }
+
+  // ── 3. Fauna Calibrada (Coelho HP 7, Cervo HP 20, Javali HP 30) ──
+  if (isFauna) {
+    world.animals = world.animals ?? [];
+    const faunaSpec: Record<
+      SummonFaunaId,
+      { label: string; hp: number; ac: number; scale: number; coat: string; antlers: boolean }
+    > = {
+      rabbit: { label: 'Coelho Silvestre', hp: 7, ac: 10, scale: 0.72, coat: '#BFA78A', antlers: false },
+      deer: { label: 'Cervo do Vale', hp: 20, ac: 11, scale: 1.0, coat: '#9C724A', antlers: rand() < 0.5 },
+      boar: { label: 'Javali Silvestre', hp: 30, ac: 11, scale: 1.0, coat: '#5D4432', antlers: false },
+    };
+    const spec = faunaSpec[species as SummonFaunaId];
+    const animal: Animal = {
+      id: `${species}_summon_${world.nextId++}`,
+      species: species as SummonFaunaId,
+      x: pos.x,
+      y: pos.y,
+      vx: 0,
+      vy: 0,
+      facing: rand() > 0.5 ? 1 : -1,
+      walkPhase: rand() * Math.PI * 2,
+      state: 'grazing',
+      stateTimer: 0.15,
+      targetPos: null,
+      health: spec.hp,
+      maxHealth: spec.hp,
+      armorClass: spec.ac,
+      combatCooldown: 0,
+      aggroTargetId: null,
+      chargeTimer: 0,
+      hasAntlers: spec.antlers,
+      scale: spec.scale,
+      coatColor: spec.coat,
+      fadeTimer: 0,
+    };
+    world.animals.push(animal);
+    recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, true);
+    pushVisualEffectSafe(world, { kind: 'mastery_glow', x: pos.x, y: pos.y - 14 });
+    world.pendingSounds.push('discovery');
+    deductFaithIfNeeded();
+
+    emitEvent?.(
+      'hunt',
+      `O Deus Observador materializou um ${spec.label} nas florestas do vale!`,
+      { x: pos.x, y: pos.y }
+    );
+
+    return {
+      ok: true,
+      kind: 'map',
+      message: `${spec.label} invocado com sucesso (-${cost} Fé)${waterNote}.`,
+    };
+  }
+
   const hasActiveLivingBossThreat = (): boolean =>
     Boolean(
       world.activeBossThreat &&
@@ -994,55 +1488,10 @@ export function summonDivineCreature(
     );
 
   const currentDay = world.time.totalDays;
+  const monsterSpecies = species as MonsterSpecies;
 
-  if (species === 'boar') {
-    world.animals = world.animals ?? [];
-    const boar: Animal = {
-      id: `boar_summon_${world.nextId++}`,
-      species: 'boar',
-      x: pos.x,
-      y: pos.y,
-      vx: 0,
-      vy: 0,
-      facing: rand() > 0.5 ? 1 : -1,
-      walkPhase: rand() * Math.PI * 2,
-      state: 'grazing',
-      stateTimer: 0.15,
-      targetPos: null,
-      health: 48,
-      maxHealth: 48,
-      armorClass: 11,
-      combatCooldown: 0,
-      aggroTargetId: null,
-      chargeTimer: 0,
-      hasAntlers: false,
-      scale: 1.0,
-      coatColor: '#5D4432',
-      fadeTimer: 0,
-    };
-    world.animals.push(boar);
-    recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, true);
-    pushVisualEffectSafe(world, { kind: 'mastery_glow', x: pos.x, y: pos.y - 14 });
-    world.pendingSounds.push('discovery');
-
-    if (!effectiveFreeMode) {
-      world.divineFaith = Math.max(0, currentFaith - cost);
-    }
-
-    emitEvent?.(
-      'hunt',
-      `O Deus Observador materializou um Javali Silvestre nas florestas do vale!`,
-      { x: pos.x, y: pos.y }
-    );
-
-    return {
-      ok: true,
-      kind: 'map',
-      message: `Javali Silvestre invocado com sucesso (-${cost} Fé).`,
-    };
-  }
-
-  if (species === 'lich') {
+  // ── 4. Chefe Lich (v0.40.8: estritamente 1 unidade no clique manual, salvo options.withMinions) ──
+  if (monsterSpecies === 'lich') {
     const lich = createMonsterEntity(`boss_lich_${world.nextId++}`, 'lich', pos.x, pos.y, null, rand);
     lich.isBoss = true;
     lich.dangerTier = 4;
@@ -1054,28 +1503,31 @@ export function summonDivineCreature(
     world.monsters = world.monsters ?? [];
     world.monsters.push(lich);
 
-    // Lacaios iniciais zumbi e esqueleto vinculados em terra seca
-    const safeMinionPos = (ox: number, oy: number) => {
-      const cand = clampWorldPoint(world, pos.x + ox, pos.y + oy);
-      return isPointInWater(cand.x, cand.y, world.map, 14) ? { x: pos.x, y: pos.y } : cand;
-    };
-    const zPos = safeMinionPos(-35, 20);
-    const z = createMonsterEntity(`min_z_${world.nextId++}`, 'zombie', zPos.x, zPos.y, null, rand);
-    z.summonedById = lich.id;
-    z.isDivineSummon = true;
-    z.canEnterCentralChunk = true;
-    z.leashRadius = Math.max(z.leashRadius, 1100);
-    z.state = 'patrolling';
-    z.stateTimer = 0;
-    const sPos = safeMinionPos(35, 20);
-    const s = createMonsterEntity(`min_s_${world.nextId++}`, 'skeleton', sPos.x, sPos.y, null, rand);
-    s.summonedById = lich.id;
-    s.isDivineSummon = true;
-    s.canEnterCentralChunk = true;
-    s.leashRadius = Math.max(s.leashRadius, 1100);
-    s.state = 'patrolling';
-    s.stateTimer = 0;
-    world.monsters.push(z, s);
+    const spawnedMinionIds: string[] = [];
+    if (options?.withMinions) {
+      const safeMinionPos = (ox: number, oy: number) => {
+        const cand = clampWorldPoint(world, pos.x + ox, pos.y + oy);
+        return isPointInWater(cand.x, cand.y, world.map, 14) ? { x: pos.x, y: pos.y } : cand;
+      };
+      const zPos = safeMinionPos(-35, 20);
+      const z = createMonsterEntity(`min_z_${world.nextId++}`, 'zombie', zPos.x, zPos.y, null, rand);
+      z.summonedById = lich.id;
+      z.isDivineSummon = true;
+      z.canEnterCentralChunk = true;
+      z.leashRadius = Math.max(z.leashRadius, 1100);
+      z.state = 'patrolling';
+      z.stateTimer = 0;
+      const sPos = safeMinionPos(35, 20);
+      const s = createMonsterEntity(`min_s_${world.nextId++}`, 'skeleton', sPos.x, sPos.y, null, rand);
+      s.summonedById = lich.id;
+      s.isDivineSummon = true;
+      s.canEnterCentralChunk = true;
+      s.leashRadius = Math.max(s.leashRadius, 1100);
+      s.state = 'patrolling';
+      s.stateTimer = 0;
+      world.monsters.push(z, s);
+      spawnedMinionIds.push(z.id, s.id);
+    }
 
     if (!hasActiveLivingBossThreat()) {
       world.activeBossThreat = {
@@ -1086,7 +1538,7 @@ export function summonDivineCreature(
         riftX: pos.x,
         riftY: pos.y,
         spawnedDay: currentDay,
-        minionIds: [z.id, s.id],
+        minionIds: spawnedMinionIds,
         state: 'rift',
         lastWaveDay: currentDay,
       };
@@ -1098,10 +1550,7 @@ export function summonDivineCreature(
     recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, false);
     pushVisualEffectSafe(world, { kind: 'storm_bolt', x: pos.x, y: pos.y, color: '#A855F7' });
     world.pendingSounds.push('storm');
-
-    if (!effectiveFreeMode) {
-      world.divineFaith = Math.max(0, currentFaith - cost);
-    }
+    deductFaithIfNeeded();
 
     emitEvent?.(
       'monster',
@@ -1112,12 +1561,19 @@ export function summonDivineCreature(
     return {
       ok: true,
       kind: 'map',
-      message: `Chefe Especial Lich invocado com sua hoste de mortos-vivos! (-${cost} Fé).`,
+      message: `Chefe Especial Lich invocado! (-${cost} Fé)${waterNote}.`,
     };
   }
 
-  // Demais monstros: wolf, skeleton, zombie, troll, golem, dragon
-  const monster = createMonsterEntity(`mon_summon_${world.nextId++}`, species, pos.x, pos.y, null, rand);
+  // ── 5. Todos os Monstros Comuns (T1–T3) e Demais Chefes ──
+  const monster = createMonsterEntity(
+    `mon_summon_${world.nextId++}`,
+    monsterSpecies,
+    pos.x,
+    pos.y,
+    null,
+    rand
+  );
   monster.isDivineSummon = true;
   monster.canEnterCentralChunk = true;
   monster.leashRadius = Math.max(monster.leashRadius, monster.isBoss ? 1400 : 1100);
@@ -1130,7 +1586,7 @@ export function summonDivineCreature(
   if (monster.isBoss && monster.dangerTier >= 4 && !hasActiveLivingBossThreat()) {
     world.activeBossThreat = {
       bossId: monster.id,
-      species,
+      species: monsterSpecies,
       chunkX: Math.floor(pos.x / CHUNK_WIDTH),
       chunkY: Math.floor(pos.y / CHUNK_HEIGHT),
       riftX: pos.x,
@@ -1156,9 +1612,7 @@ export function summonDivineCreature(
     world.pendingSounds.push('discovery');
   }
 
-  if (!effectiveFreeMode) {
-    world.divineFaith = Math.max(0, currentFaith - cost);
-  }
+  deductFaithIfNeeded();
 
   const specLabel = monster.name;
   emitEvent?.(
@@ -1172,7 +1626,7 @@ export function summonDivineCreature(
   return {
     ok: true,
     kind: 'map',
-    message: `${specLabel} invocado com sucesso (-${cost} Fé).`,
+    message: `${specLabel} invocado com sucesso (-${cost} Fé)${waterNote}.`,
   };
 }
 

@@ -672,6 +672,8 @@ export interface Agent {
   species: AgentSpecies;
   /** Fase 5A: sub-raça civilizada (default 'human' quando species === 'human') */
   race?: CivilizedRace;
+  /** v0.40.8: Habitante civilizado invocado em campo aberto (> 600 px de vilas) sem vila ainda */
+  isUnsettled?: boolean;
   goblinRole?: GoblinRole;
   goblinCampId?: string | null;
   goblinRaidState?: 'idle' | 'raiding' | 'retreating';
@@ -1594,6 +1596,8 @@ export interface GoblinCamp {
   lastHobgoblinDeathDay?: number | null;
   /** Instante contínuo em dias (`totalDays + dayProgress`) da morte do último Hobgoblin (espera exata de 3.0 dias). */
   lastHobgoblinDeathTime?: number | null;
+  /** v0.40.8: Acampamento âncora mínimo criado por invocação divina de 1 goblin (sem extras) */
+  isDivineAnchor?: boolean;
 }
 
 export interface GoblinRaidState {
@@ -1631,6 +1635,8 @@ export interface BanditCamp {
   food?: number;
   lastMigrationDay?: number;
   anchorChunkKey?: string;
+  /** v0.40.8: Acampamento âncora mínimo criado por invocação divina de 1 bandido (não dissolve com 1 vivo) */
+  isDivineAnchor?: boolean;
 }
 
 export interface WorldEventTarget {
@@ -1744,7 +1750,7 @@ export interface WorldTime {
 }
 
 export type MapSizePreset = '3x3' | '5x5' | '7x7';
-export type StartingMode = 'single_village' | 'four_kingdoms';
+export type StartingMode = 'single_village' | 'four_kingdoms' | 'genesis';
 
 export const CHUNK_WIDTH = 2400;
 export const CHUNK_HEIGHT = 1600;
@@ -2360,6 +2366,9 @@ export interface WorldState {
   /** v0.40.7: Campos de Slimes dedicados por vila (1 por vila ativa) e cooldown global do Rei Slime natural */
   slimeFields?: Record<string, SlimeFieldState>;
   kingSlimeCooldownUntilDay?: number;
+  /** v0.40.8: Modo inicial do mundo ('single_village' | 'four_kingdoms' | 'genesis') e alternância de sexo por raça */
+  startingMode?: StartingMode;
+  lastSummonedGenderByRace?: Partial<Record<CivilizedRace, AgentGender>>;
 }
 
 export type LostGodAspect = 'light' | 'flame' | 'nature' | 'shadow';

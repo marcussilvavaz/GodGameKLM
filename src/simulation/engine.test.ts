@@ -5623,7 +5623,7 @@ test('50. v0.19.6b: Gaveta Divina de Invocação (Criaturas, Chefes, Clima Extre
   assert.equal(lichBoss.isBoss, true);
 
   const lichMinions = (world.monsters ?? []).filter((m) => m.summonedById === lichBoss.id);
-  assert.ok(lichMinions.length >= 2, 'Lich invocado pelo jogador deve nascer acompanhado de lacaios');
+  assert.equal(lichMinions.length, 0, 'v0.40.8: Lich invocado manualmente nasce como unidade única (sem lacaios instantâneos)');
 
   // 5. Bloqueio por Fé insuficiente
   world.divineFaith = 5;
@@ -5847,7 +5847,16 @@ test('52. v0.19.7 Bloco 0: Monstros invocados (Gaveta Divina), travessia de chun
     h.action = 'wandering';
     h.targetId = null;
   }
-  const lichRes = summonDivineCreature(world, 'lich', village.centerX + 260, village.centerY, true);
+  const lichRes = summonDivineCreature(
+    world,
+    'lich',
+    village.centerX + 260,
+    village.centerY,
+    true,
+    undefined,
+    undefined,
+    { withMinions: true }
+  );
   assert.equal(lichRes.ok, true);
   const lich = (world.monsters ?? []).find((m) => m.species === 'lich');
   assert.ok(lich);

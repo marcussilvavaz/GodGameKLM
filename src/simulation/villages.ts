@@ -17,7 +17,12 @@ import type {
   WorldTime,
 } from '../types/world';
 import { createRng, isBridgeActive, isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
-import { evaluateNaturalObstacles, overlapsBuiltObjects } from './placement';
+import {
+  clearNaturalObstaclesInFootprint,
+  evaluateNaturalObstacles,
+  overlapsBuiltObjects,
+} from './placement';
+import { createDefaultBag } from './inventory';
 import {
   buildVisibleTraits,
   ELDER_HAIR_COLORS,
@@ -187,8 +192,9 @@ export function getLifeStage(age: number): LifeStage {
  */
 export function getAgentVillage(
   world: Pick<WorldState, 'villages'>,
-  agent?: Partial<Pick<Agent, 'villageId' | 'x' | 'y'>> | null
+  agent?: Partial<Pick<Agent, 'villageId' | 'x' | 'y' | 'isUnsettled'>> | null
 ): Village | undefined {
+  if (agent && (agent.isUnsettled || agent.villageId === '')) return undefined;
   const villages = world.villages;
   if (!villages || villages.length === 0) return undefined;
   if (agent?.villageId) {
@@ -737,3 +743,312 @@ export function pickHouseStyle(index: number): { roofColor: string; woodTone: st
     woodTone: WOOD_TONES[index % WOOD_TONES.length],
   };
 }
+
+const DIVINE_FOUNDED_VILLAGE_NAMES: Record<CivilizedRace, string[]> = {
+  human: [
+    'Aldeia da Alvorada',
+    'Vila do Horizonte',
+    'Recanto da Esperança',
+    'Povoado da Clareira',
+    'Porto da Colina',
+    'Vila Nova do Sul',
+  ],
+  elf: [
+    'Bosque de Prata',
+    'Clareira das Brumas',
+    'Refúgio Silvestre',
+    'Santuário das Folhas',
+    'Vale do Orvalho',
+  ],
+  dwarf: [
+    'Fortaleza de Ferro',
+    'Forja Ancestral',
+    'Pico Cinzento',
+    'Salão da Bigorna',
+    'Bastilha de Granito',
+  ],
+  orc: [
+    'Acampamento Presa Negra',
+    'Fronteira Selvagem',
+    'Posto do Machado',
+    'Reduto do Trovão',
+    'Clã da Pedra Bruta',
+  ],
+};
+
+/**
+ * Cria um habitante adulto civilizado invocado diretamente pela mão divina (v0.40.8).
+ * Pode nascer já vinculado a uma vila existente (`isUnsettled: false`) ou como
+ * habitante provisório sem vila (`villageId: ''`, `isUnsettled: true`).
+ */
+export function createSummonedCivilizedAgent(
+  world: WorldState,
+  race: CivilizedRace,
+  x: number,
+  y: number,
+  gender: AgentGender,
+  villageId: string,
+  isUnsettled: boolean,
+  rng: () => number
+): Agent {
+  const profile = getRaceProfile(race);
+  const existingNames = new Set(world.agents.map((a) => a.name));
+  const poolBase =
+    race === 'human'
+      ? gender === 'female'
+        ? FEMALE_HUMAN_NAMES
+        : MALE_HUMAN_NAMES
+      : gender === 'female'
+        ? profile.femaleNames
+        : profile.maleNames;
+  const available = poolBase.filter((n) => !existingNames.has(n));
+  const pool = available.length > 0 ? available : poolBase;
+  const name = pool[Math.floor(rng() * pool.length)];
+
+  const magicChanceByRace: Record<CivilizedRace, number> = {
+    human: 0.1,
+    elf: 0.25,
+    dwarf: 0.08,
+    orc: 0.08,
+  };
+  const { personality, innateTraits } = rollFounderPersonality(
+    rng,
+    undefined,
+    magicChanceByRace[race]
+  );
+  const visibleTraits = buildVisibleTraits(personality, innateTraits, []);
+  const stats = rollAgentStats(personality, innateTraits, 'adult', rng, race);
+  const maxHp = computeAgentMaxHp({
+    stats,
+    level: 1,
+    innateTraits,
+    lifeStage: 'adult',
+    race,
+  });
+
+  const appearance = createAppearance(rng, 'adult', gender);
+  if (race !== 'human') {
+    appearance.skinTone = profile.skinTones[Math.floor(rng() * profile.skinTones.length)];
+    appearance.hairColor = profile.hairColors[Math.floor(rng() * profile.hairColors.length)];
+    appearance.originalHairColor = appearance.hairColor;
+  }
+
+  const id = `agt_${world.nextId++}`;
+  const age = 20 + Math.floor(rng() * 12);
+
+  return {
+    id,
+    name,
+    gender,
+    species: 'human',
+    race,
+    isProtagonist: false,
+    isUnsettled: isUnsettled || undefined,
+    traits: visibleTraits,
+    personality,
+    innateTraits,
+    acquiredTraits: [],
+    profession: 'Sobrevivente',
+    mastery: 'Aprendiz',
+    masteryXp: 0,
+    careerHistory: ['Sobrevivente'],
+    tasksCompleted: 0,
+    villageId: isUnsettled ? '' : villageId,
+    homeId: null,
+    isInsideHouse: false,
+    age,
+    lifeStage: 'adult',
+    maxAge: rollRaceMaxAge(race, rng),
+    alive: true,
+
+    clanId: null,
+    parents: null,
+    partnerId: null,
+    childrenIds: [],
+    relationships: {},
+    fertilityCooldown: 0,
+
+    thought: isUnsettled
+      ? 'Explorando estas terras ermas em busca de companhia e abrigo.'
+      : 'Chegou ao assentamento pronto para ajudar na sobrevivência.',
+    speech: null,
+    speechCooldown: 4 + rng() * 6,
+    diary: [
+      {
+        id: `dia_${id}_summon`,
+        day: world.time.dayOfSeason,
+        year: world.time.year,
+        season: world.time.season,
+        category: 'milestone',
+        text: isUnsettled
+          ? 'Despertou nos ermos sob o olhar divino, buscando outros de seu povo.'
+          : 'Despertou sob o olhar divino e juntou-se ao assentamento próximo.',
+      },
+    ],
+
+    x: Math.round(x),
+    y: Math.round(y),
+    vx: 0,
+    vy: 0,
+    facing: rng() > 0.5 ? 1 : -1,
+    walkPhase: rng() * Math.PI * 2,
+    actionProgress: 0,
+    stats,
+    level: 1,
+    xp: 0,
+    hp: maxHp,
+    maxHp,
+    combatCooldown: 0,
+    carryingMeat: false,
+    coins: FOUNDER_STARTING_COINS,
+    carryingPelts: 0,
+    equipment: createDefaultEquipment('Sobrevivente', 'adult'),
+    bag: createDefaultBag(),
+
+    needs: {
+      hunger: 14 + rng() * 14,
+      energy: 82 + rng() * 16,
+      health: 100,
+    },
+    action: 'wandering',
+    actionLabel: isUnsettled ? 'Explorando os ermos' : 'Observando a aldeia',
+    heldItem: 'none',
+    targetPos: null,
+    targetId: null,
+    carryingFood: 0,
+    carryingWood: 0,
+    actionTimer: 0.4 + rng() * 0.8,
+    thoughtCooldown: 2 + rng() * 4,
+
+    appearance,
+  };
+}
+
+/**
+ * Funda organicamente uma nova vila a partir de 2 habitantes civilizados da mesma raça
+ * invocados próximos entre si longe de vilas existentes (v0.40.8).
+ */
+export function foundVillageFromCouple(
+  world: WorldState,
+  founderA: Agent,
+  founderB: Agent,
+  centerX: number,
+  centerY: number,
+  rng: () => number
+): { village: Village; campfire: Structure } {
+  const race: CivilizedRace = founderA.race ?? founderB.race ?? 'human';
+  const profile = getRaceProfile(race);
+  const existingNames = new Set(world.villages.map((v) => v.name));
+  const pool = DIVINE_FOUNDED_VILLAGE_NAMES[race];
+  const available = pool.filter((n) => !existingNames.has(n));
+  const finalPool = available.length > 0 ? available : pool;
+  const baseName = finalPool[Math.floor(rng() * finalPool.length)];
+  const name = existingNames.has(baseName)
+    ? `${baseName} ${world.villages.length + 1}`
+    : baseName;
+
+  const cx = Math.round(centerX);
+  const cy = Math.round(centerY);
+  const chunkKey = getChunkKeyFromPosition(cx, cy, world.map);
+  const villageId = `vil_${race}_${world.nextId++}`;
+  const origin: Village['settlementOrigin'] = race === 'human' ? 'founding' : 'racial';
+
+  const village: Village = {
+    id: villageId,
+    name,
+    centerX: cx,
+    centerY: cy,
+    food: 35,
+    wood: 35,
+    pelts: 4,
+    materials: { [profile.tradeSpecialty]: 10 },
+    nextHouseNumber: 1,
+    race,
+    settlementOrigin: origin,
+    foundedYear: world.time.year,
+    foundedDay: world.time.totalDays,
+    influence: 10,
+    claimedChunks: [chunkKey],
+    history: [
+      buildLegacyVillageFoundingEntry({
+        name,
+        foundedYear: world.time.year,
+        settlementOrigin: origin,
+        race,
+        parentVillageId: null,
+      }),
+    ],
+    council: {
+      chiefAgentId: null,
+      marshalAgentId: null,
+      treasurerAgentId: null,
+      chiefClanId: null,
+      nextElectionYear: Math.max(2, world.time.year + 1),
+      rulingFocus: race === 'orc' ? 'defense' : 'balanced',
+    },
+  };
+
+  world.villages.push(village);
+
+  // Acende a fogueira inaugural e garante descoberta do fogo no mundo
+  if (!world.discoveries.fire) {
+    world.discoveries.fire = true;
+  }
+
+  clearNaturalObstaclesInFootprint(world, cx, cy, 'campfire', village);
+  const campfire: Structure = {
+    id: `str_${world.nextId++}`,
+    kind: 'campfire',
+    name: `Fogueira de ${village.name}`,
+    villageId: village.id,
+    x: cx,
+    y: cy,
+    buildProgress: 100,
+    complete: true,
+    level: 1,
+    targetLevel: 1,
+    upgrading: false,
+    capacity: 0,
+    roofColor: '#C25934',
+    woodTone: '#8C5B32',
+    variant: 0,
+  };
+  world.structures.push(campfire);
+
+  // Vincula ambos fundadores à nova vila com afinidade amigável inicial (~35)
+  const founders: [Agent, Agent] = [founderA, founderB];
+  for (const founder of founders) {
+    founder.villageId = village.id;
+    founder.isUnsettled = false;
+    founder.action = 'wandering';
+    founder.actionLabel = `Fundando ${village.name}`;
+    founder.targetPos = null;
+    founder.targetId = null;
+    founder.thought = `Acendemos a fogueira de ${village.name}!`;
+    founder.diary.push({
+      id: `dia_${world.nextId++}`,
+      day: world.time.dayOfSeason,
+      year: world.time.year,
+      season: world.time.season,
+      category: 'milestone',
+      text: `Fundou ${village.name} junto de ${founder.id === founderA.id ? founderB.name : founderA.name}.`,
+    });
+  }
+
+  const baseAffinity = 35;
+  const relA = founderA.relationships[founderB.id];
+  founderA.relationships[founderB.id] = {
+    targetId: founderB.id,
+    affinity: Math.max(baseAffinity, relA?.affinity ?? 0),
+    relation: relA && relA.relation !== 'stranger' ? relA.relation : 'friend',
+  };
+  const relB = founderB.relationships[founderA.id];
+  founderB.relationships[founderA.id] = {
+    targetId: founderA.id,
+    affinity: Math.max(baseAffinity, relB?.affinity ?? 0),
+    relation: relB && relB.relation !== 'stranger' ? relB.relation : 'friend',
+  };
+
+  return { village, campfire };
+}
+

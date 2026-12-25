@@ -1015,6 +1015,79 @@ export function foundGoblinCamp(
   return camp;
 }
 
+/**
+ * Invocação divina de 1 único Goblin (v0.40.8):
+ * - Se houver acampamento goblin ativo, vincula a unidade ao mais próximo (0 extras).
+ * - Se não houver nenhum acampamento ativo, cria um acampamento âncora mínimo (`isDivineAnchor: true`)
+ *   sem tendas, sem estandarte e sem goblins adicionais.
+ */
+export function summonSingleDivineGoblin(
+  world: WorldState,
+  x: number,
+  y: number,
+  rng: () => number
+): { goblin: Agent; camp: GoblinCamp; createdAnchorCamp: boolean } {
+  if (!Array.isArray(world.goblinCamps)) {
+    world.goblinCamps = [];
+  }
+
+  const activeCamps = world.goblinCamps.filter((c) => c.state === 'active');
+  let targetCamp: GoblinCamp | null = null;
+  let bestDist = Infinity;
+  for (const camp of activeCamps) {
+    const d = Math.hypot(camp.centerX - x, camp.centerY - y);
+    if (d < bestDist) {
+      bestDist = d;
+      targetCamp = camp;
+    }
+  }
+
+  let createdAnchorCamp = false;
+  if (!targetCamp) {
+    const col = Math.max(0, Math.floor(x / CHUNK_WIDTH));
+    const row = Math.max(0, Math.floor(y / CHUNK_HEIGHT));
+    const biomeTheme = getChunkBiomeAt(x, y, world.map)?.theme ?? 'whispering_woods';
+    const campId = `gcamp_${world.nextId++}`;
+    const usedNames = new Set(world.goblinCamps.map((c) => c.name));
+    const availableNames = GOBLIN_CAMP_NAMES.filter((n) => !usedNames.has(n));
+    const name =
+      availableNames.length > 0
+        ? availableNames[Math.floor(rng() * availableNames.length)]
+        : GOBLIN_CAMP_NAMES[world.goblinCamps.length % GOBLIN_CAMP_NAMES.length];
+
+    targetCamp = {
+      id: campId,
+      name,
+      chunkCol: col,
+      chunkRow: row,
+      biomeTheme,
+      centerX: Math.round(x),
+      centerY: Math.round(y),
+      bannerId: null,
+      food: 4,
+      wood: 2,
+      plunder: 0,
+      foundedDay: world.time.totalDays,
+      nextTentNumber: 1,
+      state: 'active',
+      destroyedDay: null,
+      respawnAfterDays:
+        GOBLIN_CAMP_RESPAWN_MIN_DAYS +
+        Math.floor(rng() * (GOBLIN_CAMP_RESPAWN_MAX_DAYS - GOBLIN_CAMP_RESPAWN_MIN_DAYS + 1)),
+      lastRaidDay: world.time.totalDays,
+      lastSpawnDay: world.time.totalDays,
+      isDivineAnchor: true,
+    };
+    world.goblinCamps.push(targetCamp);
+    createdAnchorCamp = true;
+  }
+
+  const role: GoblinRole = rng() < 0.65 ? 'warrior' : 'scavenger';
+  const goblin = createGoblinAgent(world, targetCamp, role, x, y, null, rng, 'adult');
+  world.agents.push(goblin);
+  return { goblin, camp: targetCamp, createdAnchorCamp };
+}
+
 function findTotemSpotAroundBanner(
   world: WorldState,
   camp: GoblinCamp,
@@ -1202,11 +1275,14 @@ export function hydrateGoblinCamps(world: WorldState, providedRng?: () => number
   }
 
   if (world.goblinCamps.length === 0) {
+    if (world.startingMode === 'genesis') {
+      return mutated;
+    }
     const created = foundGoblinCamp(world, rng);
     if (created) mutated = true;
   } else {
     for (const camp of world.goblinCamps) {
-      if (camp.state === 'active') {
+      if (camp.state === 'active' && !camp.isDivineAnchor) {
         if (ensureCampTotem(world, camp)) mutated = true;
         if (ensureCampCage(world, camp)) mutated = true;
       }

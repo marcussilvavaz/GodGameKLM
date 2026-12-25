@@ -139,7 +139,7 @@ export function WorldMenuModal({
   const [activeTab, setActiveTab] = useState<WorldMenuTab>('mundo');
   const [confirmingNew, setConfirmingNew] = useState(false);
   const [newWorldStoryteller, setNewWorldStoryteller] = useState<StorytellerId>(storytellerId);
-  const [newWorldMapSize, setNewWorldMapSize] = useState<MapSizePreset>('5x5');
+  const [newWorldMapSize, setNewWorldMapSize] = useState<MapSizePreset>('7x7');
   const [newWorldStartingMode, setNewWorldStartingMode] = useState<StartingMode>('single_village');
   const [copiedSeed, setCopiedSeed] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{
@@ -769,7 +769,7 @@ export function WorldMenuModal({
                       <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-[#752B21]/80">
                         Tamanho do Mundo
                       </div>
-                      <div className="grid grid-cols-3 gap-1.5">
+                      <div className="grid grid-cols-2 gap-1.5">
                         <button
                           type="button"
                           onClick={() => setNewWorldMapSize('3x3')}
@@ -793,27 +793,6 @@ export function WorldMenuModal({
                         </button>
                         <button
                           type="button"
-                          onClick={() => setNewWorldMapSize('5x5')}
-                          data-testid="new-world-size-5x5"
-                          className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
-                            newWorldMapSize === '5x5'
-                              ? 'border-[#C25934] bg-[#C25934] text-[#FFFDF8]'
-                              : 'border-[#D7C6A8] bg-[#FAF5E8] text-[#5C4B3C] hover:bg-[#EFE4CC]'
-                          }`}
-                        >
-                          <div className="text-[11px] font-semibold leading-tight">
-                            Reino Expandido
-                          </div>
-                          <div
-                            className={`text-[10px] leading-tight ${
-                              newWorldMapSize === '5x5' ? 'text-[#FFFDF8]/85' : 'text-[#7C6854]'
-                            }`}
-                          >
-                            5×5 · 25 chunks
-                          </div>
-                        </button>
-                        <button
-                          type="button"
                           onClick={() => setNewWorldMapSize('7x7')}
                           data-testid="new-world-size-7x7"
                           className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
@@ -823,7 +802,7 @@ export function WorldMenuModal({
                           }`}
                         >
                           <div className="text-[11px] font-semibold leading-tight">
-                            Continente (PC)
+                            Continente
                           </div>
                           <div
                             className={`text-[10px] leading-tight ${
@@ -839,7 +818,7 @@ export function WorldMenuModal({
                       <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-[#752B21]/80">
                         Início de Civilizações
                       </div>
-                      <div className="grid grid-cols-2 gap-1.5">
+                      <div className="grid grid-cols-3 gap-1.5">
                         <button
                           type="button"
                           onClick={() => setNewWorldStartingMode('single_village')}
@@ -854,13 +833,13 @@ export function WorldMenuModal({
                             Vale Único
                           </div>
                           <div
-                            className={`text-[10px] leading-tight ${
+                            className={`text-[9.5px] leading-tight ${
                               newWorldStartingMode === 'single_village'
                                 ? 'text-[#FFFDF8]/85'
                                 : 'text-[#7C6854]'
                             }`}
                           >
-                            1 aldeia humana inicial
+                            1 aldeia inicial
                           </div>
                         </button>
                         <button
@@ -874,16 +853,39 @@ export function WorldMenuModal({
                           }`}
                         >
                           <div className="text-[11px] font-semibold leading-tight">
-                            4 Reinos Iniciais
+                            4 Reinos
                           </div>
                           <div
-                            className={`text-[10px] leading-tight ${
+                            className={`text-[9.5px] leading-tight ${
                               newWorldStartingMode === 'four_kingdoms'
                                 ? 'text-[#FFFDF8]/85'
                                 : 'text-[#7C6854]'
                             }`}
                           >
-                            Humanos, Elfos, Anões e Orcs
+                            4 povos rivais
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewWorldStartingMode('genesis')}
+                          data-testid="new-world-mode-genesis"
+                          className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                            newWorldStartingMode === 'genesis'
+                              ? 'border-[#7E22CE] bg-[#7E22CE] text-[#FFFDF8]'
+                              : 'border-[#D7C6A8] bg-[#FAF5E8] text-[#5C4B3C] hover:bg-[#EFE4CC]'
+                          }`}
+                        >
+                          <div className="text-[11px] font-semibold leading-tight">
+                            Modo Gênesis
+                          </div>
+                          <div
+                            className={`text-[9.5px] leading-tight ${
+                              newWorldStartingMode === 'genesis'
+                                ? 'text-[#FFFDF8]/85'
+                                : 'text-[#7C6854]'
+                            }`}
+                          >
+                            Vazio · Fé livre
                           </div>
                         </button>
                       </div>

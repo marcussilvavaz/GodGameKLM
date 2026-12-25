@@ -733,7 +733,9 @@ export default function App() {
   if (!cameraRef.current) {
     const v = worldRef.current.villages[0];
     const initialW = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    cameraRef.current = createInitialCamera(v.centerX, v.centerY, initialW);
+    const camX = v ? v.centerX : worldRef.current.map.width * 0.5;
+    const camY = v ? v.centerY : worldRef.current.map.height * 0.5;
+    cameraRef.current = createInitialCamera(camX, camY, initialW);
   }
 
   const rendererRef = useRef(createWorldRenderer());
@@ -1061,8 +1063,8 @@ export default function App() {
       } else {
         const v = nextWorld.villages[0];
         cameraRef.current = createInitialCamera(
-          v.centerX,
-          v.centerY,
+          v ? v.centerX : nextWorld.map.width * 0.5,
+          v ? v.centerY : nextWorld.map.height * 0.5,
           viewportRef.current.width
         );
       }
@@ -1096,7 +1098,7 @@ export default function App() {
   const handleNewWorld = useCallback(
     (
       storytellerId: StorytellerId = 'classic',
-      mapSize: MapSizePreset = '5x5',
+      mapSize: MapSizePreset = '7x7',
       startingMode: StartingMode = 'single_village'
     ) => {
       unlockAudio();
@@ -1363,9 +1365,8 @@ export default function App() {
       (focusedVillageIdRef.current
         ? world.villages.find((item) => item.id === focusedVillageIdRef.current)
         : null) ?? world.villages[0];
-    if (!v) return;
-    cam.targetX = v.centerX;
-    cam.targetY = v.centerY - 6;
+    cam.targetX = v ? v.centerX : world.map.width * 0.5;
+    cam.targetY = v ? v.centerY - 6 : world.map.height * 0.5;
     cam.targetZoom =
       viewportRef.current.width < 640 ? DEFAULT_MOBILE_ZOOM : DEFAULT_DESKTOP_ZOOM;
   }, [clearTargetingState, unlockAudio]);

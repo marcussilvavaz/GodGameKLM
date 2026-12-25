@@ -3213,9 +3213,7 @@ export function resolveEquipmentInheritance(
   let remainingDeathPouchCoins = Math.max(0, Math.floor(deadAgent.coins ?? 0));
   let droppedDeathCoinsPouch = false;
 
-  for (const item of itemsToInherit) {
-    // Limpa o slot do falecido para evitar qualquer duplicação e propaga origem afetiva
-    item.heirloomFromName = item.heirloomFromName ?? deadAgent.name;
+  const clearDeadAgentSlotForItem = (item: CraftedItem) => {
     if (item.slot === 'weapon' && eq.weaponName === item.name) {
       eq.weaponRarity = 'Comum';
       eq.weaponName = undefined;
@@ -3248,6 +3246,10 @@ export function resolveEquipmentInheritance(
     } else if (item.slot === 'armor' && eq.armorTier === 'none') {
       syncAgentEquipmentSlots(deadAgent, 'armor');
     }
+  };
+
+  for (const item of itemsToInherit) {
+    item.heirloomFromName = item.heirloomFromName ?? deadAgent.name;
 
     const strictClassProficiency = getWorldRules(world).strictClassProficiency;
     const compatibleHeir = potentialHeirs.find(
@@ -3257,6 +3259,7 @@ export function resolveEquipmentInheritance(
           scoreCraftedItemForAgent(h, item) > scoreEquippedSlotForAgent(h, item.slot))
     );
     if (compatibleHeir && applyCraftedItemToAgent(compatibleHeir, item, world)) {
+      clearDeadAgentSlotForItem(item);
       addMoodMemory(compatibleHeir, 'heirloom_equipped', world.time.totalDays);
       recordBondMemory(compatibleHeir, deadAgent.id, 'inherited', world.time.totalDays);
       addDiaryEntry(
@@ -3282,6 +3285,7 @@ export function resolveEquipmentInheritance(
     if (guild) {
       guild.guildVault = guild.guildVault ?? [];
       guild.guildVault.push(item);
+      clearDeadAgentSlotForItem(item);
       emitEvent?.(
         'guild',
         `${item.name} [${item.rarity}] de ${deadAgent.name} foi guardado no Cofre da Guilda.`,
@@ -3290,18 +3294,11 @@ export function resolveEquipmentInheritance(
       continue;
     }
 
-    // Anti-limbo no chão: moedas do falecido saem em uma única bolsinha e nunca ultrapassam deadAgent.coins
+    // Anti-limbo no chão: cria/valida a bolsinha protegida ANTES de limpar o slot do falecido
     const pouchCoins = !droppedDeathCoinsPouch
       ? Math.min(remainingDeathPouchCoins, 8)
       : 0;
-    if (!droppedDeathCoinsPouch) {
-      droppedDeathCoinsPouch = true;
-      if (pouchCoins > 0) {
-        remainingDeathPouchCoins = Math.max(0, remainingDeathPouchCoins - pouchCoins);
-        deadAgent.coins = Math.max(0, Math.floor(deadAgent.coins ?? 0) - pouchCoins);
-      }
-    }
-    spawnLootPouch(world, {
+    const pouch = spawnLootPouch(world, {
       x: deadAgent.x,
       y: deadAgent.y,
       coins: pouchCoins,
@@ -3312,5 +3309,15 @@ export function resolveEquipmentInheritance(
       sourceName: `Espólio de ${deadAgent.name}`,
       expireDays: 3,
     });
+    if (Array.isArray(world.lootPouches) && world.lootPouches.includes(pouch)) {
+      if (!droppedDeathCoinsPouch) {
+        droppedDeathCoinsPouch = true;
+        if (pouchCoins > 0) {
+          remainingDeathPouchCoins = Math.max(0, remainingDeathPouchCoins - pouchCoins);
+          deadAgent.coins = Math.max(0, Math.floor(deadAgent.coins ?? 0) - pouchCoins);
+        }
+      }
+      clearDeadAgentSlotForItem(item);
+    }
   }
 }

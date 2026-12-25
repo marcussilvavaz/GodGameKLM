@@ -17,8 +17,11 @@ import {
 import type { DivineWeatherState, NaturalWeatherState } from '../types/world';
 import {
   CREATURE_SUMMON_COSTS,
+  SUMMON_CREATURE_CATALOG,
   WEATHER_SUMMON_COSTS,
+  getSummonCreatureLabel,
   type MapPowerId,
+  type SummonCreatureCategory,
   type SummonCreatureId,
   type SummonWeatherId,
 } from '../simulation/divinePowers';
@@ -70,27 +73,11 @@ const MAP_POWERS: Array<{
   },
 ];
 
-interface CreatureDef {
-  id: SummonCreatureId;
-  label: string;
-  tier: 'comum' | 'elite' | 'chefe' | 'especial';
-  badgeLabel: string;
-  summary: string;
-}
-
-const CREATURE_CATALOG: CreatureDef[] = [
-  { id: 'wolf', label: 'Lobo', tier: 'comum', badgeLabel: 'Comum', summary: 'Matilha ágil dos bosques' },
-  { id: 'boar', label: 'Javali', tier: 'comum', badgeLabel: 'Comum', summary: 'Presa silvestre com carne/couro' },
-  { id: 'skeleton', label: 'Esqueleto', tier: 'comum', badgeLabel: 'Comum', summary: 'Guerreiro morto-vivo implacável' },
-  { id: 'zombie', label: 'Zumbi', tier: 'comum', badgeLabel: 'Comum', summary: 'Resistente; avança sem recuar' },
-  { id: 'troll', label: 'Troll', tier: 'elite', badgeLabel: 'Elite', summary: 'Regeneração feroz (+3 HP/4s)' },
-  { id: 'king_slime', label: 'Rei Slime', tier: 'elite', badgeLabel: 'Elite', summary: 'Divide-se em 2 Slimes ao morrer' },
-  { id: 'alpha_wolf', label: 'Lobo Alfa', tier: 'elite', badgeLabel: 'Elite', summary: 'Líder feroz e veloz da matilha' },
-  { id: 'spider_matriarch', label: 'Aranha Matriarca', tier: 'elite', badgeLabel: 'Elite', summary: 'Predadora venenosa das cavernas' },
-  { id: 'skeleton_knight', label: 'Cavaleiro Esqueleto', tier: 'elite', badgeLabel: 'Elite', summary: 'Blindado com placa; fraco a maças' },
-  { id: 'golem', label: 'Golem', tier: 'chefe', badgeLabel: 'Chefe', summary: 'Carapaça de pedra colossal (-2 CA)' },
-  { id: 'dragon', label: 'Dragão', tier: 'chefe', badgeLabel: 'Chefe', summary: 'Sopro de fogo a cada 3º golpe' },
-  { id: 'lich', label: 'Lich', tier: 'especial', badgeLabel: 'Especial', summary: 'Fenda Necromântica & Lacaios' },
+const CREATURE_SUBTABS: Array<{ id: SummonCreatureCategory; label: string }> = [
+  { id: 'povos', label: 'Povos' },
+  { id: 'fauna', label: 'Fauna' },
+  { id: 'monsters', label: 'Monstros' },
+  { id: 'bosses', label: 'Chefes' },
 ];
 
 interface WeatherDef {
@@ -145,6 +132,7 @@ export function DivineToolbar({
   const [isSummonOpen, setIsSummonOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [summonTab, setSummonTab] = useState<'creatures' | 'weather'>('creatures');
+  const [creatureSubTab, setCreatureSubTab] = useState<SummonCreatureCategory>('povos');
 
   const weatherText = divineWeather
     ? `${divineWeather.kind === 'fertile_rain' ? 'Chuva Fértil' : 'Tempestade'} · ${Math.ceil(
@@ -161,9 +149,12 @@ export function DivineToolbar({
       : null;
 
   const activeDef = activePower ? MAP_POWERS.find((p) => p.id === activePower) ?? null : null;
-  const activeCreatureDef = activeSummonCreature
-    ? CREATURE_CATALOG.find((c) => c.id === activeSummonCreature) ?? null
+  const activeCreatureLabel = activeSummonCreature
+    ? getSummonCreatureLabel(activeSummonCreature)
     : null;
+  const filteredCreatures = SUMMON_CREATURE_CATALOG.filter(
+    (entry) => entry.category === creatureSubTab
+  );
 
   const hasFloatingMenuOpen = isMobileMenuOpen || isSummonOpen || isOpen;
   const displayFaith = Math.floor(divineFaith);
@@ -212,7 +203,7 @@ export function DivineToolbar({
       )}
 
       {/* Camada flutuante desacoplada acima do botão (nunca empurra o WorldLog nem vaza na borda direita) */}
-      {(notice || activeDef || activeCreatureDef || isSummonOpen || isOpen || isMobileMenuOpen) && (
+      {(notice || activeDef || activeCreatureLabel || isSummonOpen || isOpen || isMobileMenuOpen) && (
         <div className="pointer-events-none absolute bottom-full right-0 z-30 mb-2 flex w-max max-w-[calc(100vw-24px)] flex-col items-end gap-1.5">
           {notice && (
             <div
@@ -245,246 +236,284 @@ export function DivineToolbar({
             </div>
           )}
 
-          {/* Banner de mira para Invocação de Criatura */}
-          {activeCreatureDef && (
+          {/* Banner discreto de mira para Invocação de Criatura */}
+          {activeCreatureLabel && (
             <div
               data-testid="divine-summon-targeting-banner"
-              className="pointer-events-auto flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-lg border border-[#7E22CE]/60 bg-[#FAF5E8]/96 px-2.5 py-1 text-[11px] font-semibold text-[#2D241E] shadow-[0_4px_14px_rgba(45,36,30,0.18)] animate-pulse"
+              className="pointer-events-auto flex max-w-[calc(100vw-24px)] items-center gap-2 rounded-lg border border-[#7E22CE]/60 bg-[#FAF5E8]/96 px-2.5 py-1 text-[11px] font-semibold text-[#2D241E] shadow-[0_4px_14px_rgba(45,36,30,0.18)]"
             >
-              <span className="sm:whitespace-nowrap">
-                Invocar {activeCreatureDef.label}: toque no vale
+              <span className="truncate">
+                Toque no mapa · {activeCreatureLabel}
               </span>
               <button
                 type="button"
                 onClick={onCancelSummonCreature}
                 aria-label="Cancelar invocação"
                 title="Cancelar (Esc)"
-                className="flex h-11 w-11 sm:h-6 sm:w-6 -my-2 -mr-1.5 sm:m-0 shrink-0 items-center justify-center rounded-md text-[#6B5A49] transition-colors hover:bg-[#EFE4CC] hover:text-[#2D241E] cursor-pointer"
+                className="flex min-h-[32px] shrink-0 items-center gap-1 rounded-md border border-[#D4C3A3] bg-[#EFE6D4] px-2 py-0.5 text-[10.5px] font-semibold text-[#4A3B2F] transition-colors hover:bg-[#E4D5B8] hover:text-[#2D241E] cursor-pointer"
               >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <X className="h-3 w-3" aria-hidden="true" />
+                <span>Cancelar</span>
               </button>
             </div>
           )}
 
-          {/* Gaveteiro Divino de Invocação (v0.19.6b) */}
+          {/* Gaveteiro Divino de Invocação WorldBox (v0.40.8) */}
           {isSummonOpen && (
             <div
               role="dialog"
               aria-label="Gaveta de Invocação Divina"
               data-testid="divine-summon-drawer"
-              className="warm-scroll pointer-events-auto w-[335px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-132px)] overflow-y-auto overscroll-contain rounded-2xl border border-[#C9B390] bg-[#FAF5E8]/98 p-2.5 text-[#2D241E] shadow-[0_8px_24px_rgba(45,36,30,0.24)] backdrop-blur-sm flex flex-col gap-2"
+              className="pointer-events-auto flex w-[340px] max-w-[calc(100vw-24px)] max-h-[min(520px,calc(100dvh-148px-env(safe-area-inset-top)-env(safe-area-inset-bottom)))] flex-col gap-2 overflow-hidden rounded-2xl border border-[#C9B390] bg-[#FAF5E8]/98 p-2.5 text-[#2D241E] shadow-[0_8px_24px_rgba(45,36,30,0.24)] backdrop-blur-sm"
             >
-          {/* Cabeçalho da Gaveta: Título + Fé + Toggle Modo Livre + Fechar */}
-          <div className="flex items-center justify-between border-b border-[#E4D5B8] pb-1.5">
-            <div className="flex items-center gap-1.5">
-              <Flame className="h-4 w-4 text-[#C25934] shrink-0" aria-hidden="true" />
-              <span className="text-xs font-bold tracking-tight text-[#2D241E]">
-                Invocações & Eventos
-              </span>
-            </div>
+              {/* Cabeçalho fixo */}
+              <div className="shrink-0 flex flex-col gap-2">
+                <div className="flex items-center justify-between border-b border-[#E4D5B8] pb-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <Flame className="h-4 w-4 text-[#C25934] shrink-0" aria-hidden="true" />
+                    <span className="text-xs font-bold tracking-tight text-[#2D241E]">
+                      Invocações &amp; Clima
+                    </span>
+                  </div>
 
-            <div className="flex items-center gap-1.5">
-              {/* Badge de Fé */}
-              <span
-                data-testid="divine-faith-indicator"
-                title={freeFaithMode ? 'Modo Livre ativo (0 Fé)' : `Fé disponível: ${displayFaith}/100`}
-                className={`flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
-                  freeFaithMode
-                    ? 'bg-[#E0E7FF] text-[#3730A3]'
-                    : displayFaith < 15
-                      ? 'bg-[#FEE2E2] text-[#991B1B]'
-                      : 'bg-[#FEF3C7] text-[#92400E]'
-                }`}
-              >
-                <Sparkles className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                {freeFaithMode ? '0 Fé (Livre)' : `${displayFaith} Fé`}
-              </span>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      data-testid="divine-faith-indicator"
+                      title={freeFaithMode ? 'Modo Livre ativo (0 Fé)' : `Fé disponível: ${displayFaith}/100`}
+                      className={`flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                        freeFaithMode
+                          ? 'bg-[#E0E7FF] text-[#3730A3]'
+                          : displayFaith < 15
+                            ? 'bg-[#FEE2E2] text-[#991B1B]'
+                            : 'bg-[#FEF3C7] text-[#92400E]'
+                      }`}
+                    >
+                      <Sparkles className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                      {freeFaithMode ? '0 Fé (Livre)' : `${displayFaith} Fé`}
+                    </span>
 
-              <button
-                type="button"
-                onClick={() => setIsSummonOpen(false)}
-                aria-label="Fechar gaveta de invocação"
-                className="flex h-11 w-11 sm:h-6 sm:w-6 -my-2.5 -mr-2 sm:m-0 shrink-0 items-center justify-center rounded text-[#6B5A49] hover:bg-[#EFE4CC] hover:text-[#2D241E] cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsSummonOpen(false)}
+                      aria-label="Fechar gaveta de invocação"
+                      className="flex h-9 w-9 sm:h-6 sm:w-6 -my-1.5 -mr-1.5 sm:m-0 shrink-0 items-center justify-center rounded text-[#6B5A49] hover:bg-[#EFE4CC] hover:text-[#2D241E] cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
 
-          {/* Sub-barra: Toggle discreto Modo Livre (0 Fé) */}
-          <div className="flex items-center justify-between px-0.5 text-[10px]">
-            <span className="text-[#6B5A49]">Sandbox de Testes:</span>
-            <button
-              type="button"
-              onClick={onToggleFreeFaithMode}
-              data-testid="divine-free-mode-toggle"
-              aria-pressed={freeFaithMode}
-              className={`flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold transition-colors cursor-pointer border ${
-                freeFaithMode
-                  ? 'border-[#3730A3] bg-[#4338CA] text-[#FFFDF8]'
-                  : 'border-[#C9B390] bg-[#EFE6D4] text-[#4A3B2F] hover:bg-[#E4D5B8]'
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  freeFaithMode ? 'bg-[#34D399]' : 'bg-[#9CA3AF]'
-                }`}
-              />
-              <span>Modo Livre (0 Fé)</span>
-            </button>
-          </div>
-
-          {/* Abas: Criaturas & Chefes vs. Clima & Catástrofes */}
-          <div className="flex rounded-lg bg-[#EFE6D4] p-0.5 text-[11px] font-semibold text-[#6B5A49]">
-            <button
-              type="button"
-              onClick={() => setSummonTab('creatures')}
-              data-testid="divine-tab-creatures"
-              className={`flex-1 rounded-md py-1 text-center transition-colors cursor-pointer ${
-                summonTab === 'creatures'
-                  ? 'bg-[#FAF5E8] text-[#2D241E] shadow-sm'
-                  : 'hover:text-[#2D241E]'
-              }`}
-            >
-              Criaturas & Chefes
-            </button>
-            <button
-              type="button"
-              onClick={() => setSummonTab('weather')}
-              data-testid="divine-tab-weather"
-              className={`flex-1 rounded-md py-1 text-center transition-colors cursor-pointer ${
-                summonTab === 'weather'
-                  ? 'bg-[#FAF5E8] text-[#2D241E] shadow-sm'
-                  : 'hover:text-[#2D241E]'
-              }`}
-            >
-              Clima & Catástrofes
-            </button>
-          </div>
-
-          {/* Conteúdo Aba 1: Criaturas & Chefes */}
-          {summonTab === 'creatures' && (
-            <div className="grid grid-cols-2 gap-1.5 pr-0.5">
-              {CREATURE_CATALOG.map((creature) => {
-                const cost = freeFaithMode ? 0 : CREATURE_SUMMON_COSTS[creature.id];
-                const canAfford = freeFaithMode || divineFaith >= cost;
-                const isLich = creature.id === 'lich';
-                const isBoss = creature.tier === 'chefe' || isLich;
-
-                return (
+                {/* Toggle Modo Livre (0 Fé) */}
+                <div className="flex items-center justify-between px-0.5 text-[10px]">
+                  <span className="text-[#6B5A49]">Sandbox de Testes:</span>
                   <button
-                    key={creature.id}
                     type="button"
-                    disabled={!canAfford}
-                    onClick={() => {
-                      if (!canAfford) return;
-                      onArmSummonCreature?.(creature.id);
-                      setIsSummonOpen(false);
-                    }}
-                    data-testid={`summon-creature-${creature.id}`}
-                    title={`${creature.label} (${cost} Fé) — ${creature.summary}`}
-                    className={`flex flex-col items-start rounded-xl border p-2 text-left transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                      isLich
-                        ? 'border-[#A855F7]/70 bg-[#FAF5FF] hover:bg-[#F3E8FF] hover:border-[#9333EA]'
-                        : isBoss
-                          ? 'border-[#F87171]/70 bg-[#FEF2F2] hover:bg-[#FEE2E2] hover:border-[#EF4444]'
-                          : 'border-[#D6C4A5] bg-[#FFFDF9] hover:bg-[#F5EBD7] hover:border-[#BFA985]'
+                    onClick={onToggleFreeFaithMode}
+                    data-testid="divine-free-mode-toggle"
+                    aria-pressed={freeFaithMode}
+                    className={`flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold transition-colors cursor-pointer border ${
+                      freeFaithMode
+                        ? 'border-[#3730A3] bg-[#4338CA] text-[#FFFDF8]'
+                        : 'border-[#C9B390] bg-[#EFE6D4] text-[#4A3B2F] hover:bg-[#E4D5B8]'
                     }`}
                   >
-                    <div className="flex w-full items-center justify-between gap-1">
-                      <span className="font-bold text-[11px] text-[#2D241E] leading-tight">
-                        {creature.label}
-                      </span>
-                      <span
-                        className={`rounded px-1 text-[9px] font-extrabold uppercase tracking-wider ${
-                          isLich
-                            ? 'bg-[#E9D5FF] text-[#6B21A8]'
-                            : isBoss
-                              ? 'bg-[#FEE2E2] text-[#991B1B]'
-                              : creature.tier === 'elite'
-                                ? 'bg-[#FEF3C7] text-[#92400E]'
-                                : 'bg-[#E5E7EB] text-[#374151]'
-                        }`}
-                      >
-                        {creature.badgeLabel}
-                      </span>
-                    </div>
-
-                    <span className="mt-0.5 text-[9.5px] text-[#6B5A49] leading-tight line-clamp-1">
-                      {creature.summary}
-                    </span>
-
                     <span
-                      className={`mt-1 font-bold text-[10px] tabular-nums ${
-                        freeFaithMode
-                          ? 'text-[#4338CA]'
-                          : canAfford
-                            ? 'text-[#C25934]'
-                            : 'text-[#DC2626]'
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        freeFaithMode ? 'bg-[#34D399]' : 'bg-[#9CA3AF]'
                       }`}
-                    >
-                      {freeFaithMode ? 'Grátis (0 Fé)' : `${cost} Fé`}
-                    </span>
+                    />
+                    <span>Modo Livre (0 Fé)</span>
                   </button>
-                );
-              })}
-            </div>
-          )}
+                </div>
 
-          {/* Conteúdo Aba 2: Clima & Catástrofes */}
-          {summonTab === 'weather' && (
-            <div className="flex flex-col gap-1.5 pr-0.5">
-              {WEATHER_CATALOG.map((item) => {
-                const cost = freeFaithMode ? 0 : WEATHER_SUMMON_COSTS[item.id];
-                const canAfford = freeFaithMode || divineFaith >= cost;
-                const Icon = item.icon;
-
-                return (
+                {/* Abas principais: Criaturas | Clima */}
+                <div className="flex rounded-lg bg-[#EFE6D4] p-0.5 text-[11px] font-semibold text-[#6B5A49]">
                   <button
-                    key={item.id}
                     type="button"
-                    disabled={!canAfford}
-                    onClick={() => {
-                      if (!canAfford) return;
-                      onSummonWeather?.(item.id);
-                      setIsSummonOpen(false);
-                    }}
-                    data-testid={`summon-weather-${item.id}`}
-                    title={`${item.label} (${cost} Fé) — ${item.summary}`}
-                    className="flex items-center justify-between rounded-xl border border-[#D6C4A5] bg-[#FFFDF9] p-2 text-left transition-colors hover:bg-[#F5EBD7] hover:border-[#BFA985] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    onClick={() => setSummonTab('creatures')}
+                    data-testid="divine-tab-creatures"
+                    className={`flex-1 rounded-md py-1 text-center transition-colors cursor-pointer ${
+                      summonTab === 'creatures'
+                        ? 'bg-[#FAF5E8] text-[#2D241E] shadow-sm'
+                        : 'hover:text-[#2D241E]'
+                    }`}
                   >
-                    <div className="flex items-center gap-2">
-                      <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#EFE6D4] text-[#4A3B2F] shrink-0">
-                        <Icon className="h-4 w-4" aria-hidden="true" />
-                      </div>
-                      <div className="flex flex-col">
-                        <span className="text-[11px] font-bold text-[#2D241E] leading-tight">
-                          {item.label}
-                        </span>
-                        <span className="text-[9.5px] text-[#6B5A49] leading-tight">
-                          {item.summary}
-                        </span>
-                      </div>
-                    </div>
-
-                    <span
-                      className={`font-bold text-[10px] tabular-nums shrink-0 ml-1.5 ${
-                        freeFaithMode
-                          ? 'text-[#4338CA]'
-                          : canAfford
-                            ? 'text-[#C25934]'
-                            : 'text-[#DC2626]'
-                      }`}
-                    >
-                      {freeFaithMode ? 'Grátis' : `${cost} Fé`}
-                    </span>
+                    Criaturas
                   </button>
-                );
-              })}
+                  <button
+                    type="button"
+                    onClick={() => setSummonTab('weather')}
+                    data-testid="divine-tab-weather"
+                    className={`flex-1 rounded-md py-1 text-center transition-colors cursor-pointer ${
+                      summonTab === 'weather'
+                        ? 'bg-[#FAF5E8] text-[#2D241E] shadow-sm'
+                        : 'hover:text-[#2D241E]'
+                    }`}
+                  >
+                    Clima
+                  </button>
+                </div>
+
+                {/* 4 Sub-abas compactas dentro de Criaturas: Povos | Fauna | Monstros | Chefes */}
+                {summonTab === 'creatures' && (
+                  <div className="grid grid-cols-4 gap-0.5 rounded-lg border border-[#E2D4B7] bg-[#F3EBD8] p-0.5 text-[10.5px] font-semibold text-[#6B5A49]">
+                    {CREATURE_SUBTABS.map((tab) => {
+                      const active = creatureSubTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setCreatureSubTab(tab.id)}
+                          data-testid={`divine-subtab-${tab.id}`}
+                          className={`rounded-md py-1 text-center transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#FAF5E8] text-[#8E4E14] shadow-xs'
+                              : 'hover:text-[#2D241E]'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Lista rolável (apenas o miolo rola, mantendo cabeçalho e abas fixos) */}
+              <div className="warm-scroll flex-1 min-h-0 overflow-y-auto overscroll-contain pr-0.5">
+                {summonTab === 'creatures' && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {filteredCreatures.map((creature) => {
+                      const cost = freeFaithMode ? 0 : (CREATURE_SUMMON_COSTS[creature.id] ?? creature.cost);
+                      const canAfford = freeFaithMode || divineFaith >= cost;
+                      const isLich = creature.id === 'lich';
+                      const isBoss = creature.category === 'bosses';
+                      const badgeText =
+                        creature.category === 'monsters' && creature.dangerTier
+                          ? `T${creature.dangerTier}`
+                          : creature.category === 'bosses'
+                            ? isLich
+                              ? 'Especial'
+                              : 'Chefe'
+                            : creature.category === 'povos'
+                              ? 'Povo'
+                              : 'Fauna';
+
+                      return (
+                        <button
+                          key={creature.id}
+                          type="button"
+                          disabled={!canAfford}
+                          onClick={() => {
+                            if (!canAfford) return;
+                            onArmSummonCreature?.(creature.id);
+                            setIsSummonOpen(false);
+                          }}
+                          data-testid={`summon-creature-${creature.id}`}
+                          title={`${creature.label} (${cost} Fé)`}
+                          className={`flex flex-col items-start rounded-xl border p-2 text-left transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                            isLich
+                              ? 'border-[#A855F7]/70 bg-[#FAF5FF] hover:bg-[#F3E8FF] hover:border-[#9333EA]'
+                              : isBoss
+                                ? 'border-[#F87171]/70 bg-[#FEF2F2] hover:bg-[#FEE2E2] hover:border-[#EF4444]'
+                                : 'border-[#D6C4A5] bg-[#FFFDF9] hover:bg-[#F5EBD7] hover:border-[#BFA985]'
+                          }`}
+                        >
+                          <div className="flex w-full items-center justify-between gap-1">
+                            <span className="truncate font-bold text-[11px] text-[#2D241E] leading-tight">
+                              <span className="mr-1" aria-hidden="true">
+                                {creature.icon}
+                              </span>
+                              {creature.label}
+                            </span>
+                            <span
+                              className={`shrink-0 rounded px-1 text-[8.5px] font-extrabold uppercase tracking-wider ${
+                                isLich
+                                  ? 'bg-[#E9D5FF] text-[#6B21A8]'
+                                  : isBoss
+                                    ? 'bg-[#FEE2E2] text-[#991B1B]'
+                                    : creature.category === 'monsters' && (creature.dangerTier ?? 1) >= 3
+                                      ? 'bg-[#FEF3C7] text-[#92400E]'
+                                      : creature.category === 'povos'
+                                        ? 'bg-[#EBF3ED] text-[#2B4E3B]'
+                                        : 'bg-[#E5E7EB] text-[#374151]'
+                              }`}
+                            >
+                              {badgeText}
+                            </span>
+                          </div>
+
+                          <span
+                            className={`mt-1 font-bold text-[10px] tabular-nums ${
+                              freeFaithMode
+                                ? 'text-[#4338CA]'
+                                : canAfford
+                                  ? 'text-[#C25934]'
+                                  : 'text-[#DC2626]'
+                            }`}
+                          >
+                            {freeFaithMode ? 'Grátis (0 Fé)' : `${cost} Fé`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {summonTab === 'weather' && (
+                  <div className="flex flex-col gap-1.5">
+                    {WEATHER_CATALOG.map((item) => {
+                      const cost = freeFaithMode ? 0 : WEATHER_SUMMON_COSTS[item.id];
+                      const canAfford = freeFaithMode || divineFaith >= cost;
+                      const Icon = item.icon;
+
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          disabled={!canAfford}
+                          onClick={() => {
+                            if (!canAfford) return;
+                            onSummonWeather?.(item.id);
+                            setIsSummonOpen(false);
+                          }}
+                          data-testid={`summon-weather-${item.id}`}
+                          title={`${item.label} (${cost} Fé) — ${item.summary}`}
+                          className="flex items-center justify-between rounded-xl border border-[#D6C4A5] bg-[#FFFDF9] p-2 text-left transition-colors hover:bg-[#F5EBD7] hover:border-[#BFA985] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <div className="flex items-center gap-2">
+                            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#EFE6D4] text-[#4A3B2F] shrink-0">
+                              <Icon className="h-4 w-4" aria-hidden="true" />
+                            </div>
+                            <div className="flex flex-col">
+                              <span className="text-[11px] font-bold text-[#2D241E] leading-tight">
+                                {item.label}
+                              </span>
+                              <span className="text-[9.5px] text-[#6B5A49] leading-tight">
+                                {item.summary}
+                              </span>
+                            </div>
+                          </div>
+
+                          <span
+                            className={`font-bold text-[10px] tabular-nums shrink-0 ml-1.5 ${
+                              freeFaithMode
+                                ? 'text-[#4338CA]'
+                                : canAfford
+                                  ? 'text-[#C25934]'
+                                  : 'text-[#DC2626]'
+                            }`}
+                          >
+                            {freeFaithMode ? 'Grátis' : `${cost} Fé`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           )}
-        </div>
-      )}
 
       {/* Menu clássico de Poderes de Mapa */}
       {isOpen && (

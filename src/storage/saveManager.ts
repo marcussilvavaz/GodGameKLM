@@ -43,6 +43,7 @@ import {
   type DungeonRoomKind,
   type HolyWarReason,
   type DungeonRoomMonster,
+  type StartingMode,
   type DungeonRunPhase,
   type DungeonSite,
   type DungeonTheme,
@@ -602,6 +603,9 @@ export function sanitizeWorldForSave(
       ...(cleanAgent.species === 'goblin' && cleanAgent.goblinRelicAscended
         ? { goblinRelicAscended: true }
         : { goblinRelicAscended: undefined }),
+      ...(cleanAgent.species === 'human' && cleanAgent.isUnsettled
+        ? { isUnsettled: true, villageId: '' }
+        : { isUnsettled: undefined }),
       ...(validEquippedValuables ? { equippedValuableItems: validEquippedValuables } : { equippedValuableItems: undefined }),
       ...(validStoredValuables ? { storedValuableItems: validStoredValuables } : { storedValuableItems: undefined }),
       ...(validStoredRelics ? { storedRelics: validStoredRelics } : { storedRelics: undefined }),
@@ -998,6 +1002,14 @@ export function sanitizeWorldForSave(
     ...(isFiniteNumber(world.kingSlimeCooldownUntilDay)
       ? { kingSlimeCooldownUntilDay: Math.floor(world.kingSlimeCooldownUntilDay) }
       : { kingSlimeCooldownUntilDay: undefined }),
+    ...(world.startingMode === 'single_village' ||
+    world.startingMode === 'four_kingdoms' ||
+    world.startingMode === 'genesis'
+      ? { startingMode: world.startingMode }
+      : { startingMode: undefined }),
+    ...(sanitizeLastSummonedGenderByRace(world.lastSummonedGenderByRace)
+      ? { lastSummonedGenderByRace: sanitizeLastSummonedGenderByRace(world.lastSummonedGenderByRace) }
+      : { lastSummonedGenderByRace: undefined }),
     dangerZones: undefined,
     corpses: [],
     consumedCorpseIds: [],
@@ -1142,6 +1154,21 @@ function sanitizeSlimeFieldsRecord(
     hasAny = true;
   }
   return hasAny ? out : undefined;
+}
+
+function sanitizeLastSummonedGenderByRace(
+  raw: unknown
+): Partial<Record<CivilizedRace, AgentGender>> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Partial<Record<CivilizedRace, AgentGender>> = {};
+  const validRaces: readonly CivilizedRace[] = ['human', 'elf', 'dwarf', 'orc'];
+  for (const r of validRaces) {
+    const val = raw[r];
+    if (val === 'male' || val === 'female') {
+      out[r] = val;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function buildWorldSaveEnvelope(
@@ -1718,6 +1745,9 @@ function normalizeAgent(
       ...(species === 'goblin' && raw.goblinRelicAscended === true
         ? { goblinRelicAscended: true }
         : {}),
+      ...(species === 'human' && raw.isUnsettled === true
+        ? { isUnsettled: true, villageId: '' }
+        : {}),
       ...(goblinCampId ? { goblinCampId } : {}),
       ...(goblinRaidState ? { goblinRaidState } : {}),
       ...(banditCampId ? { banditCampId } : {}),
@@ -2224,12 +2254,21 @@ function validateAndMigrateWorld(rawWorld: unknown): {
     return null;
   }
 
+  const rawStartingMode: StartingMode | undefined =
+    rawWorld.startingMode === 'single_village' ||
+    rawWorld.startingMode === 'four_kingdoms' ||
+    rawWorld.startingMode === 'genesis'
+      ? rawWorld.startingMode
+      : undefined;
+  const allowsEmptyVillages = rawStartingMode === 'genesis';
+
   if (
     !Array.isArray(rawWorld.villages) ||
-    rawWorld.villages.length === 0 ||
-    !isRecord(rawWorld.villages[0]) ||
-    !isFiniteNumber(rawWorld.villages[0].centerX) ||
-    !isFiniteNumber(rawWorld.villages[0].centerY)
+    (!allowsEmptyVillages && rawWorld.villages.length === 0) ||
+    (rawWorld.villages.length > 0 &&
+      (!isRecord(rawWorld.villages[0]) ||
+        !isFiniteNumber(rawWorld.villages[0].centerX) ||
+        !isFiniteNumber(rawWorld.villages[0].centerY)))
   ) {
     return null;
   }
@@ -2563,7 +2602,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
     }
     return true;
   });
-  if (validVillagesRaw.length === 0) return null;
+  if (!allowsEmptyVillages && validVillagesRaw.length === 0) return null;
 
   const normalizedVillages = validVillagesRaw.map((v, vIdx) => {
     const rawV = v as unknown as Record<string, unknown>;
@@ -3089,12 +3128,14 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       : rawNormalizedEvents;
 
   const expectedFogDims = getFogGridDims(hydratedMapGrid);
+  const fogFocusX = normalizedVillages[0]?.centerX ?? hydratedMapGrid.width * 0.5;
+  const fogFocusY = normalizedVillages[0]?.centerY ?? hydratedMapGrid.height * 0.5;
   const normalizedFog = (() => {
     if (isLegacy1x1 || !isRecord(rawWorld.fogOfWar)) {
       migrated = true;
       return createInitialFog(
-        normalizedVillages[0].centerX,
-        normalizedVillages[0].centerY,
+        fogFocusX,
+        fogFocusY,
         undefined,
         hydratedMapGrid
       );
@@ -3119,13 +3160,13 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           return validFog;
         }
       } catch {
-        // Base64 corrompido: recria névoa limpa centrada na aldeia
+        // Base64 corrompido: recria névoa limpa centrada na aldeia ou centro do mapa
       }
     }
     migrated = true;
     return createInitialFog(
-      normalizedVillages[0].centerX,
-      normalizedVillages[0].centerY,
+      fogFocusX,
+      fogFocusY,
       undefined,
       hydratedMapGrid
     );
@@ -3772,6 +3813,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
               isFiniteNumber(c.lastHobgoblinDeathTime) && c.lastHobgoblinDeathTime >= 0
                 ? c.lastHobgoblinDeathTime
                 : null,
+            ...(c.isDivineAnchor === true ? { isDivineAnchor: true } : {}),
           }))
       : ((migrated = true), []),
     banditCamps: Array.isArray(rawWorld.banditCamps)
@@ -3792,6 +3834,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             ...c,
             centerX: c.centerX + shiftX,
             centerY: c.centerY + shiftY,
+            ...(c.isDivineAnchor === true ? { isDivineAnchor: true } : {}),
           }))
       : [],
     ...(isFiniteNumber(rawWorld.lastBanditRespawnDay)
@@ -4013,6 +4056,10 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             }))
         ).chronicles
       : [],
+    ...(rawStartingMode ? { startingMode: rawStartingMode } : {}),
+    ...(sanitizeLastSummonedGenderByRace(rawWorld.lastSummonedGenderByRace)
+      ? { lastSummonedGenderByRace: sanitizeLastSummonedGenderByRace(rawWorld.lastSummonedGenderByRace) }
+      : {}),
     divineEyeActive: Boolean(rawWorld.divineEyeActive ?? false),
     divineFaith: isFiniteNumber(rawWorld.divineFaith)
       ? Math.max(0, Math.min(100, Number(rawWorld.divineFaith)))

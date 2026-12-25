@@ -179,7 +179,11 @@ export function triggerLostTravelerEvent(
   const defaultVillageId = villages[0].id;
   const eligibleVillages = villages.filter((v) => {
     const count = world.agents.filter(
-      (a) => a.alive && a.species === 'human' && (a.villageId || defaultVillageId) === v.id
+      (a) =>
+        a.alive &&
+        a.species === 'human' &&
+        !a.isUnsettled &&
+        (a.villageId || defaultVillageId) === v.id
     ).length;
     return count < 18;
   });
@@ -220,6 +224,7 @@ export function trySalvationImmigration(
   rng: () => number,
   emitEvent?: WorldEventEmitter
 ): Agent[] {
+  if (world.startingMode === 'genesis') return [];
   if (world.time.totalDays < 8) return [];
   const villages = world.villages ?? [];
   if (villages.length === 0) return [];
@@ -236,7 +241,11 @@ export function trySalvationImmigration(
     if (world.time.totalDays - lastDay < 8) continue;
 
     const humans = world.agents.filter(
-      (a) => a.alive && a.species === 'human' && (a.villageId || defaultVillageId) === village.id
+      (a) =>
+        a.alive &&
+        a.species === 'human' &&
+        !a.isUnsettled &&
+        (a.villageId || defaultVillageId) === village.id
     );
     if (villages.length > 1 && humans.length === 0) continue;
     const aliveAdults = humans.filter((h) => h.lifeStage === 'adult').length;

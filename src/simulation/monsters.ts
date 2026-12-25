@@ -1673,7 +1673,14 @@ export const LOOT_POUCH_EXPIRE_DAYS = 3;
 
 export function isProtectedLootPouch(pouch: LootPouch): boolean {
   if (pouch.neverExpires) return true;
-  if (pouch.rarity === 'Único' || pouch.craftedItem?.rarity === 'Único') return true;
+  if (
+    pouch.rarity === 'Único' ||
+    pouch.rarity === 'Lendário' ||
+    pouch.rarity === 'Raro' ||
+    isValuableCraftedItem(pouch.craftedItem)
+  ) {
+    return true;
+  }
   if (pouch.specialItem) return true;
   if (pouch.tornMap) return true;
   const extra = pouch as unknown as Record<string, unknown>;
@@ -1770,16 +1777,21 @@ export function spawnLootPouch(
   return pouch;
 }
 
+const npcValuablesDroppedOnDeath = new WeakSet<Agent>();
+
 /**
  * Devolve EXATAMENTE UMA VEZ em `loot_pouch` no chão todos os itens valiosos (Únicos, Lendários,
  * Raros, T3) e Relíquias carregados ou equipados por um goblin/hobgoblin ou bandido ao morrer.
- * Limpa atomicamente o inventário do morto antes de gerar as bolsinhas (estritamente idempotente).
+ * Gera e valida as bolsinhas protegidas antes de limpar o inventário do morto (estritamente idempotente).
  */
 export function dropNpcPreservedValuablesOnDeath(
   deadAgent: Agent,
   world: WorldState
 ): LootPouch[] {
   if (deadAgent.species !== 'goblin' && deadAgent.species !== 'bandit') {
+    return [];
+  }
+  if (npcValuablesDroppedOnDeath.has(deadAgent)) {
     return [];
   }
 
@@ -1829,20 +1841,14 @@ export function dropNpcPreservedValuablesOnDeath(
     addRelic(deadAgent.bag.spareRelic);
   }
 
-  // Limpeza atômica ANTES de spawnar as bolsinhas — garante zero duplicação
-  deadAgent.equippedValuableItems = undefined;
-  deadAgent.storedValuableItems = undefined;
-  deadAgent.storedRelics = undefined;
-  if (deadAgent.equipment?.specialItem && !deadAgent.equipment.specialItem.id.startsWith('eff_')) {
-    deadAgent.equipment.specialItem = null;
-  }
-  if (deadAgent.bag?.spareCraftedItem && isValuableCraftedItem(deadAgent.bag.spareCraftedItem)) {
-    deadAgent.bag.spareCraftedItem = null;
-  }
-  if (deadAgent.bag?.spareRelic && !deadAgent.bag.spareRelic.id.startsWith('eff_')) {
-    deadAgent.bag.spareRelic = null;
+  const expectedCount = craftedMap.size + relicMap.size;
+  if (expectedCount === 0) {
+    return [];
   }
 
+  npcValuablesDroppedOnDeath.add(deadAgent);
+
+  // Cria e valida as bolsinhas protegidas ANTES de limpar o inventário do NPC morto
   const spawned: LootPouch[] = [];
   let dropIdx = 0;
 
@@ -1861,7 +1867,7 @@ export function dropNpcPreservedValuablesOnDeath(
         dungeonLoot: 0,
         craftedItem: item,
         rarity: item.rarity,
-        isHighRarity: isUnique || item.rarity === 'Lendário',
+        isHighRarity: true,
         neverExpires: isUnique,
         sourceName: `${deadAgent.name} (${item.name})`,
       })
@@ -1886,6 +1892,27 @@ export function dropNpcPreservedValuablesOnDeath(
       })
     );
     dropIdx++;
+  }
+
+  // Limpa o inventário somente após confirmar todas as bolsinhas presentes em world.lootPouches
+  const allPresent =
+    spawned.length === expectedCount &&
+    Array.isArray(world.lootPouches) &&
+    spawned.every((p) => world.lootPouches!.includes(p));
+
+  if (allPresent) {
+    deadAgent.equippedValuableItems = undefined;
+    deadAgent.storedValuableItems = undefined;
+    deadAgent.storedRelics = undefined;
+    if (deadAgent.equipment?.specialItem && !deadAgent.equipment.specialItem.id.startsWith('eff_')) {
+      deadAgent.equipment.specialItem = null;
+    }
+    if (deadAgent.bag?.spareCraftedItem && isValuableCraftedItem(deadAgent.bag.spareCraftedItem)) {
+      deadAgent.bag.spareCraftedItem = null;
+    }
+    if (deadAgent.bag?.spareRelic && !deadAgent.bag.spareRelic.id.startsWith('eff_')) {
+      deadAgent.bag.spareRelic = null;
+    }
   }
 
   return spawned;
@@ -4964,7 +4991,12 @@ export function repopulateRoamingMonstersDaily(world: WorldState, rng: () => num
   return added;
 }
 
-function isSlimeFieldSpawnSpotSafe(world: WorldState, x: number, y: number): boolean {
+function isSlimeFieldSpawnSpotSafe(
+  world: WorldState,
+  x: number,
+  y: number,
+  minMonsterSpacing = 42
+): boolean {
   if (x < 120 || x > world.map.width - 120 || y < MOUNTAIN_BAND_Y + 90 || y > world.map.height - 120) {
     return false;
   }
@@ -4979,6 +5011,13 @@ function isSlimeFieldSpawnSpotSafe(world: WorldState, x: number, y: number): boo
     const s = world.structures[i];
     if (Math.hypot(s.x - x, s.y - y) < 140) return false;
   }
+  if (minMonsterSpacing > 0 && Array.isArray(world.monsters)) {
+    for (let i = 0; i < world.monsters.length; i++) {
+      const m = world.monsters[i];
+      if (m.state === 'dead' || m.hp <= 0) continue;
+      if (Math.hypot(m.x - x, m.y - y) < minMonsterSpacing) return false;
+    }
+  }
   return true;
 }
 
@@ -4988,19 +5027,25 @@ function findSlimeFieldSpotNear(
   centerY: number,
   rng: () => number
 ): Vec2 | null {
-  const radii = [0, 48, 92, 138, 185, 240];
+  const radii = [36, 72, 112, 156, 204, 250];
   for (let ri = 0; ri < radii.length; ri++) {
     const r = radii[ri];
-    const steps = r === 0 ? 1 : 10;
+    const steps = 12;
     const baseAngle = rng() * Math.PI * 2;
     for (let ai = 0; ai < steps; ai++) {
       const a = baseAngle + (ai / steps) * Math.PI * 2;
       const cx = Math.round(centerX + Math.cos(a) * r);
       const cy = Math.round(centerY + Math.sin(a) * r);
-      if (isSlimeFieldSpawnSpotSafe(world, cx, cy)) {
+      if (isSlimeFieldSpawnSpotSafe(world, cx, cy, 42)) {
         return { x: cx, y: cy };
       }
     }
+  }
+  // Fallback extremo no centro apenas se todos os anéis com espaçamento mínimo falharem
+  const rx = Math.round(centerX);
+  const ry = Math.round(centerY);
+  if (isSlimeFieldSpawnSpotSafe(world, rx, ry, 0)) {
+    return { x: rx, y: ry };
   }
   return null;
 }

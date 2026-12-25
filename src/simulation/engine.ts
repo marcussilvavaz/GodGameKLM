@@ -276,7 +276,11 @@ import {
   updateDungeonsDaily,
   updateWorldCorpses,
 } from './monsters';
-import { stepGoblinWorld, updateGoblinCampsDaily } from './goblins';
+import {
+  resolveAgentVsAgentAttack,
+  stepGoblinWorld,
+  updateGoblinCampsDaily,
+} from './goblins';
 import {
   registerDefaultBanditHumanDamagedHandler,
   stepBanditWorld,
@@ -394,16 +398,23 @@ export function createWorldState(
   const actualSeed =
     seed !== undefined ? seed >>> 0 : Math.floor(Math.random() * 0xffffffff) >>> 0;
 
+  const startingMode = valleyOptions?.startingMode ?? 'single_village';
+  const isGenesis = startingMode === 'genesis';
   const valley = generateValley(actualSeed, forcedArchetype, valleyOptions);
-  const bundle = createInitialVillage(actualSeed, valley.villageCenter, valley.nextId, valley.map);
+  const bundle = isGenesis
+    ? null
+    : createInitialVillage(actualSeed, valley.villageCenter, valley.nextId, valley.map);
   const discoveries = createInitialDiscoveries();
   const initialDayProgress = 0.26; // Manhã dourada
   const resolvedStoryteller = sanitizeStorytellerId(storytellerId);
+  const mapCenterX = valley.map.width * 0.5;
+  const mapCenterY = valley.map.height * 0.5;
 
   const world: WorldState = {
     seed: actualSeed,
     seedCode: valley.seedCode,
     valleyName: valley.valleyName,
+    startingMode,
     eraLabel: getEraLabel(discoveries),
     time: {
       totalDays: 1,
@@ -416,15 +427,15 @@ export function createWorldState(
     },
     speed: 1,
     map: valley.map,
-    villages: [bundle.village],
-    structures: bundle.structures,
+    villages: bundle ? [bundle.village] : [],
+    structures: bundle ? bundle.structures : [],
     farmPlots: [],
     resources: valley.resources,
     animals: valley.animals,
     monsters: [],
     dungeons: [],
     lootPouches: [],
-    agents: bundle.agents,
+    agents: bundle ? bundle.agents : [],
     clans: [],
     lastRebellionDay: -999,
     divineWeather: null,
@@ -464,15 +475,20 @@ export function createWorldState(
     pendingEffects: [],
     pendingCombatTexts: [],
     pendingSurfaceVfx: [],
-    nextId: bundle.nextId,
+    nextId: bundle ? bundle.nextId : valley.nextId,
     elapsedRealSeconds: 0,
-    divineEyeActive: false,
+    divineEyeActive: isGenesis,
     divineFaith: 100,
-    freeFaithMode: false,
-    fogOfWar: createInitialFog(bundle.village.centerX, bundle.village.centerY, undefined, valley.map),
+    freeFaithMode: isGenesis,
+    fogOfWar: createInitialFog(
+      bundle ? bundle.village.centerX : mapCenterX,
+      bundle ? bundle.village.centerY : mapCenterY,
+      undefined,
+      valley.map
+    ),
   };
 
-  const isFourKingdoms = valleyOptions?.startingMode === 'four_kingdoms';
+  const isFourKingdoms = startingMode === 'four_kingdoms';
   if (isFourKingdoms) {
     const kingdomRng = createRng((actualSeed ^ 0x4b1d9c37) >>> 0);
     const startingRaces: Array<{ race: 'elf' | 'dwarf' | 'orc'; focus: 'balanced' | 'trade' | 'defense' | 'expansion' }> = [
@@ -517,14 +533,23 @@ export function createWorldState(
   world.pendingEffects.length = 0;
   world.pendingSounds.length = 0;
 
-  pushWorldEvent(
-    world,
-    'settlement',
-    isFourKingdoms && world.villages.length >= 2
-      ? `Quatro Reinos despertaram no ${valley.valleyName} (${valley.map.archetypeLabel}): Humanos, Elfos, Anões e Orcs iniciam sua história.`
-      : `Um bando fundador de 5 humanos chegou ao ${valley.valleyName} (${valley.map.archetypeLabel}) na Era Primitiva.`,
-    { x: bundle.village.centerX, y: bundle.village.centerY }
-  );
+  if (isGenesis) {
+    pushWorldEvent(
+      world,
+      'divine',
+      `Modo Gênesis iniciado no ${valley.valleyName} (${valley.map.archetypeLabel}): um continente virgem aguarda sua criação com Fé Livre e Olho Divino.`,
+      { x: mapCenterX, y: mapCenterY }
+    );
+  } else {
+    pushWorldEvent(
+      world,
+      'settlement',
+      isFourKingdoms && world.villages.length >= 2
+        ? `Quatro Reinos despertaram no ${valley.valleyName} (${valley.map.archetypeLabel}): Humanos, Elfos, Anões e Orcs iniciam sua história.`
+        : `Um bando fundador de 5 humanos chegou ao ${valley.valleyName} (${valley.map.archetypeLabel}) na Era Primitiva.`,
+      { x: bundle!.village.centerX, y: bundle!.village.centerY }
+    );
+  }
 
   return world;
 }
@@ -3504,7 +3529,12 @@ function isUrgentAgentDelivery(world: WorldState, agent: Agent, village: Village
     let aliveVillageHumans = 0;
     for (let i = 0; i < world.agents.length; i++) {
       const a = world.agents[i];
-      if (a.alive && a.species === 'human' && (a.villageId || world.villages[0]?.id) === village.id) {
+      if (
+        a.alive &&
+        a.species === 'human' &&
+        !a.isUnsettled &&
+        (a.villageId || world.villages[0]?.id) === village.id
+      ) {
         aliveVillageHumans++;
       }
     }
@@ -3701,6 +3731,260 @@ function findNearestHuntableAnimal(
   return best;
 }
 
+/**
+ * IA autônoma leve para habitante provisório invocado longe de vilas (`isUnsettled: true`, `villageId: ''`) (v0.40.8):
+ * - Nunca é puxado para `villages[0]`.
+ * - Vaga pelos arredores, colhe frutinhas quando sente fome, descansa quando cansado
+ *   e entra em combate 1v1 limpo contra monstros, goblins ou bandidos próximos.
+ */
+function stepUnsettledAgent(
+  world: WorldState,
+  agent: Agent,
+  simDt: number,
+  rng: () => number
+): void {
+  agent.combatCooldown = Math.max(0, (agent.combatCooldown ?? 0) - simDt);
+  tickWarriorChargeCooldown(agent, simDt);
+  tickRangedShotMovePause(agent, simDt);
+  if (agent.speech) {
+    agent.speech.timer -= simDt;
+    if (agent.speech.timer <= 0) agent.speech = null;
+  }
+
+  // Estado Inconsciente (Death Saves)
+  if (agent.unconscious || agent.action === 'unconscious') {
+    agent.vx = 0;
+    agent.vy = 0;
+    agent.isInsideHouse = false;
+    agent.heldItem = 'none';
+    const outcome = stepUnconsciousAgent(agent, simDt, world, rng);
+    if (outcome === 'died') {
+      agent.alive = false;
+      agent.unconscious = false;
+      registerWorldCorpse(world, {
+        entityId: agent.id,
+        kind: 'human',
+        x: agent.x,
+        y: agent.y,
+      });
+      pushWorldEvent(world, 'death', `${agent.name} tombou nos ermos sem conseguir se reerguer.`, {
+        agentId: agent.id,
+        x: agent.x,
+        y: agent.y,
+      });
+    } else if (outcome === 'woke') {
+      agent.action = 'resting';
+      agent.actionLabel = 'Recuperando o fôlego';
+    }
+    return;
+  }
+
+  // Necessidades suaves de sobrevivência
+  agent.needs.hunger = Math.min(92, agent.needs.hunger + 0.28 * simDt);
+  if (agent.action === 'resting') {
+    agent.needs.energy = Math.min(100, agent.needs.energy + 6.5 * simDt);
+    if (agent.needs.hunger < 65 && agent.needs.health < 100) {
+      agent.needs.health = Math.min(100, agent.needs.health + 1.8 * simDt);
+      syncAgentHpFromHealthPct(agent);
+    }
+  } else {
+    agent.needs.energy = Math.max(8, agent.needs.energy - 0.35 * simDt);
+  }
+
+  // 1. Defesa / combate 1v1 contra ameaça hostil próxima (<= 240 px): monstro, goblin ou bandido
+  let nearestMonster: Monster | null = null;
+  let bestMonsterDist = 240;
+  for (const m of world.monsters ?? []) {
+    if (m.state === 'dead' || m.hp <= 0) continue;
+    const d = Math.hypot(m.x - agent.x, m.y - agent.y);
+    if (d < bestMonsterDist) {
+      bestMonsterDist = d;
+      nearestMonster = m;
+    }
+  }
+
+  let nearestHostileAgent: Agent | null = null;
+  let bestHostileDist = 240;
+  for (const other of world.agents) {
+    if (
+      !other.alive ||
+      other.unconscious ||
+      other.id === agent.id ||
+      (other.species !== 'goblin' && other.species !== 'bandit')
+    ) {
+      continue;
+    }
+    const d = Math.hypot(other.x - agent.x, other.y - agent.y);
+    if (d < bestHostileDist) {
+      bestHostileDist = d;
+      nearestHostileAgent = other;
+    }
+  }
+
+  if (nearestMonster && (!nearestHostileAgent || bestMonsterDist <= bestHostileDist)) {
+    const weapon = getHunterWeapon(agent);
+    const isRanged = weapon === 'bow' || weapon === 'crossbow';
+    const stance = isRanged
+      ? resolveArcherWeaponStance(agent, world, { extraTarget: nearestMonster })
+      : 'bow';
+    const useDagger = isRanged && stance === 'dagger';
+    const range = useDagger
+      ? SPEAR_HUNTER_RANGE + 12
+      : isRanged
+        ? BOW_HUNTER_RANGE
+        : SPEAR_HUNTER_RANGE + 12;
+
+    agent.action = 'defending';
+    agent.actionLabel = `Enfrentando ${nearestMonster.name}`;
+    agent.targetId = nearestMonster.id;
+    agent.heldItem = weapon === 'bow' ? 'bow' : weapon === 'crossbow' ? 'crossbow' : 'spear';
+
+    if (bestMonsterDist > range) {
+      moveTowardWithBridge(
+        agent,
+        nearestMonster.x,
+        nearestMonster.y,
+        getAgentSpeed(agent, world) * 1.12,
+        simDt,
+        world
+      );
+    } else {
+      agent.vx = 0;
+      agent.vy = 0;
+      agent.facing = nearestMonster.x >= agent.x ? 1 : -1;
+      if ((agent.combatCooldown ?? 0) <= 0) {
+        agent.combatCooldown = isRanged && !useDagger ? 1.15 : 0.95;
+        agent.actionProgress += 2.6;
+        resolveAgentAttackMonster(
+          agent,
+          nearestMonster,
+          weapon,
+          world,
+          rng,
+          (type, msg, tgt) => pushWorldEvent(world, type, msg, tgt)
+        );
+      }
+    }
+    return;
+  }
+
+  if (nearestHostileAgent) {
+    const weapon = getHunterWeapon(agent);
+    const isRanged = weapon === 'bow' || weapon === 'crossbow';
+    const stance = isRanged
+      ? resolveArcherWeaponStance(agent, world, { extraTarget: nearestHostileAgent })
+      : 'bow';
+    const useDagger = isRanged && stance === 'dagger';
+    const range = useDagger
+      ? SPEAR_HUNTER_RANGE + 12
+      : isRanged
+        ? BOW_HUNTER_RANGE
+        : SPEAR_HUNTER_RANGE + 12;
+
+    agent.action = 'defending';
+    agent.actionLabel = `Enfrentando ${nearestHostileAgent.name}`;
+    agent.targetId = nearestHostileAgent.id;
+    agent.heldItem = weapon === 'bow' ? 'bow' : weapon === 'crossbow' ? 'crossbow' : 'spear';
+
+    if (bestHostileDist > range) {
+      moveTowardWithBridge(
+        agent,
+        nearestHostileAgent.x,
+        nearestHostileAgent.y,
+        getAgentSpeed(agent, world) * 1.12,
+        simDt,
+        world
+      );
+    } else {
+      agent.vx = 0;
+      agent.vy = 0;
+      agent.facing = nearestHostileAgent.x >= agent.x ? 1 : -1;
+      if ((agent.combatCooldown ?? 0) <= 0) {
+        agent.combatCooldown = isRanged && !useDagger ? 1.15 : 0.95;
+        agent.actionProgress += 2.6;
+        resolveAgentVsAgentAttack(agent, nearestHostileAgent, world, rng, {
+          isRanged: isRanged && !useDagger,
+          implicitDagger: useDagger,
+        });
+      }
+    }
+    return;
+  }
+
+  // 2. Descanso local quando cansado
+  if (agent.needs.energy <= 28 || (agent.action === 'resting' && agent.needs.energy < 78)) {
+    agent.action = 'resting';
+    agent.actionLabel = 'Descansando nos ermos';
+    agent.vx = 0;
+    agent.vy = 0;
+    agent.heldItem = 'none';
+    return;
+  }
+
+  // 3. Colher frutinhas próximas quando com fome
+  if (agent.needs.hunger >= 55) {
+    let bush: ResourceNode | null = null;
+    let bestBushDist = 320;
+    for (const r of world.resources) {
+      if (r.kind !== 'berry_bush' || r.amount <= 0) continue;
+      const d = Math.hypot(r.x - agent.x, r.y - agent.y);
+      if (d < bestBushDist) {
+        bestBushDist = d;
+        bush = r;
+      }
+    }
+    if (bush) {
+      agent.action = 'foraging';
+      agent.actionLabel = 'Colhendo frutos nos ermos';
+      if (bestBushDist > 26) {
+        moveTowardWithBridge(agent, bush.x, bush.y, getAgentSpeed(agent, world), simDt, world);
+      } else {
+        agent.vx = 0;
+        agent.vy = 0;
+        agent.needs.hunger = Math.max(8, agent.needs.hunger - 38);
+        bush.amount = Math.max(0, bush.amount - 1);
+      }
+      return;
+    }
+    // Sem arbusto próximo: coleta raízes simples no local para não morrer de fome enquanto espera parceiro
+    agent.needs.hunger = Math.max(25, agent.needs.hunger - 12 * simDt);
+  }
+
+  // 4. Caminhada calma pelos arredores da posição atual (sem jamais puxar para villages[0])
+  agent.action = 'wandering';
+  agent.actionLabel = 'Explorando os ermos';
+  agent.heldItem = 'none';
+  agent.actionTimer = Math.max(0, agent.actionTimer - simDt);
+
+  if (!agent.targetPos || Math.hypot(agent.targetPos.x - agent.x, agent.targetPos.y - agent.y) < 14) {
+    agent.vx = 0;
+    agent.vy = 0;
+    if (agent.actionTimer <= 0) {
+      const ang = rng() * Math.PI * 2;
+      const dist = 45 + rng() * 95;
+      const candX = Math.max(80, Math.min(world.map.width - 80, agent.x + Math.cos(ang) * dist));
+      const candY = Math.max(
+        MOUNTAIN_BAND_Y + 40,
+        Math.min(world.map.height - 80, agent.y + Math.sin(ang) * dist)
+      );
+      if (!isPointInWater(candX, candY, world.map, 16)) {
+        agent.targetPos = { x: candX, y: candY };
+      }
+      agent.actionTimer = 2.2 + rng() * 2.5;
+    }
+    return;
+  }
+
+  moveTowardWithBridge(
+    agent,
+    agent.targetPos.x,
+    agent.targetPos.y,
+    getAgentSpeed(agent, world) * 0.72,
+    simDt,
+    world
+  );
+}
+
 function updateAgent(
   world: WorldState,
   agent: Agent,
@@ -3710,8 +3994,16 @@ function updateAgent(
 ): void {
   if (!agent.alive || agent.inDungeonId) return;
 
+  if (agent.isUnsettled || agent.villageId === '') {
+    stepUnsettledAgent(world, agent, simDt, rng);
+    return;
+  }
+
   const village = getAgentVillage(world, agent) ?? world.villages[0];
-  if (!village) return;
+  if (!village) {
+    stepUnsettledAgent(world, agent, simDt, rng);
+    return;
+  }
   const night = isNightTime(world.time.dayProgress);
   const territoryWorkBonus = isPositionInOwnClaimedTerritory(world, agent) ? 1.1 : 1.0;
   const workMult = getWorkSpeedMultiplier(agent) * territoryWorkBonus;
@@ -3996,9 +4288,13 @@ function updateAgent(
   }
   const agentVillageId = agent.villageId || world.villages[0]?.id;
   const aliveHumansCount =
-    aliveHumansByVillage?.get(agentVillageId) ??
+    (agentVillageId ? aliveHumansByVillage?.get(agentVillageId) : undefined) ??
     world.agents.filter(
-      (a) => a.alive && a.species === 'human' && (a.villageId || world.villages[0]?.id) === agentVillageId
+      (a) =>
+        a.alive &&
+        a.species === 'human' &&
+        !a.isUnsettled &&
+        (a.villageId || world.villages[0]?.id) === agentVillageId
     ).length;
   stepAgentHealthCondition(agent, simDt, aliveHumansCount);
   syncAgentHpFromHealthPct(agent);
@@ -8099,7 +8395,9 @@ function updateHumanDefenseVsMonsters(
     ) {
       continue;
     }
+    if (h.isUnsettled || h.villageId === '') continue;
     const hVillage = getAgentVillage(world, h) ?? fallbackVillage;
+    if (!hVillage) continue;
 
     if (h.guildClass === 'Clérigo' && tryCastClericHealingPrayer(h, world, rng)) {
       continue;
@@ -8920,7 +9218,7 @@ export function stepWorld(world: WorldState, rawDt: number): void {
       const fallbackVid = world.villages[0]?.id;
       for (let i = 0; i < world.agents.length; i++) {
         const ag = world.agents[i];
-        if (!ag.alive || ag.species !== 'human') continue;
+        if (!ag.alive || ag.species !== 'human' || ag.isUnsettled || ag.villageId === '') continue;
         const vid = ag.villageId || fallbackVid;
         if (vid) {
           aliveHumansByVillage.set(vid, (aliveHumansByVillage.get(vid) ?? 0) + 1);
