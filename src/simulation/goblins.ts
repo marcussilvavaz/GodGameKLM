@@ -3,13 +3,16 @@ import type {
   AgentEquipment,
   AgentStats,
   BasePersonality,
+  ChronicleChapter,
   ChunkBiomeRegion,
+  CraftedItem,
   GoblinCamp,
   GoblinRaidState,
   GoblinRole,
   GuildQuest,
   HeldItem,
   LootPouch,
+  SpecialItem,
   Structure,
   WeaponKind,
   WorldEventTarget,
@@ -49,11 +52,13 @@ import {
 import {
   applyAgentHpDelta,
   applyHitToUnconsciousAgent,
+  applyNpcValuableCraftedItemToSlot,
   applyPointBlankDisadvantage,
   computeAgentArmorClass,
   computeAgentMaxHp,
   computeEffectiveTargetAc,
   enterUnconsciousState,
+  equipValuableLootOnNpc,
   getAgentDamageReduction,
   getAgentEquipmentDefense,
   getStatModifier,
@@ -62,8 +67,10 @@ import {
   HUNTER_RETREAT_HEALTH_PCT,
   isAgentHoldingSunblade,
   isEquipmentSlotIntact,
+  isLootPouchMissionBlocked,
   isPointBlankHostileNearby,
   isValidHealingAlly,
+  isValuableCraftedItem,
   isWorldCooldownTickManaged,
   LOW_POP_PROTECTION_MAX_ALIVE,
   LOW_POP_SAFE_HP_FLOOR_PCT,
@@ -149,31 +156,202 @@ export type GoblinEventEmitter = (
 ) => void;
 
 /**
- * Goblins catadores jamais saqueiam bolsinhas que contenham equipamento,
- * material de bioma/forja, relíquia, item único ou item de missão/mapa rasgado.
+ * Goblins bloqueiam coleta APENAS de bolsinhas já coletadas ou que contenham item de missão
+ * (`tornMap`, `questItem`, `missionItem`). Se uma bolsinha misturar item valioso + item de missão,
+ * ela é ignorada por inteiro. Itens Únicos, Relíquias e equipamentos Raros/T3 SÃO elegíveis e são
+ * preservados/equipados de verdade pelo goblin coletor.
  */
 export function isLootPouchEligibleForGoblin(pouch: LootPouch): boolean {
-  if (pouch.claimed || pouch.neverExpires) return false;
-  if (pouch.rarity === 'Único') return false;
-  if (pouch.craftedItem) return false;
-  if (pouch.specialItem) return false;
-  if (pouch.tornMap) return false;
-  if (pouch.materials) {
-    for (const qty of Object.values(pouch.materials)) {
-      if (typeof qty === 'number' && qty > 0) return false;
+  return !isLootPouchMissionBlocked(pouch);
+}
+
+export interface GoblinPouchCollectResult {
+  collected: boolean;
+  ascended: boolean;
+  equippedCrafted: CraftedItem | null;
+  equippedRelic: SpecialItem | null;
+}
+
+/**
+ * Coleta uma `LootPouch` por um goblin, preservando e equipando de verdade itens valiosos
+ * (Único, Lendário, Raro, T3) e Relíquias (sem converter em sucata). Se um goblin não-hobgoblin
+ * equipar Arma Única ou Relíquia, ascende a `hobgoblin` com capítulo memorável na Crônica,
+ * coexistindo com o Chefe de Guerra do acampamento sem substituí-lo nem rebaixá-lo.
+ */
+export function collectLootPouchByGoblin(
+  goblin: Agent,
+  pouch: LootPouch,
+  camp: GoblinCamp | undefined,
+  world: WorldState,
+  rng: () => number,
+  options?: {
+    mode?: 'raid' | 'camp';
+    raid?: GoblinRaidState;
+    emitEvent?: GoblinEventEmitter;
+  }
+): GoblinPouchCollectResult {
+  if (!isLootPouchEligibleForGoblin(pouch)) {
+    return { collected: false, ascended: false, equippedCrafted: null, equippedRelic: null };
+  }
+  pouch.claimed = true;
+  if (Array.isArray(world.lootPouches)) {
+    const idx = world.lootPouches.indexOf(pouch);
+    if (idx >= 0) world.lootPouches.splice(idx, 1);
+  }
+
+  const preserved = equipValuableLootOnNpc(goblin, pouch);
+
+  // Espólio comum (moedas, loot de masmorra, materiais e equipamentos comuns) segue fluxo normal
+  const materialUnits = pouch.materials
+    ? Object.values(pouch.materials).reduce((acc, v) => acc + Math.max(0, v ?? 0), 0)
+    : 0;
+  const commonItemBonus =
+    pouch.craftedItem && !preserved.equippedCrafted
+      ? Math.max(1, Math.round(pouch.craftedItem.baseValue / 8))
+      : 0;
+  const rawCommon =
+    Math.max(0, Math.floor(pouch.coins ?? 0)) +
+    Math.max(0, Math.floor(pouch.dungeonLoot ?? 0)) * 3 +
+    materialUnits * 2 +
+    commonItemBonus;
+  const plunderGain = rawCommon > 0 ? Math.max(1, Math.min(4, Math.round(rawCommon / 6))) : 0;
+
+  if (plunderGain > 0) {
+    if (camp) {
+      camp.plunder += plunderGain;
+      if (options?.mode === 'camp') {
+        camp.food = Math.min(80, camp.food + 2);
+      }
+    }
+    if (options?.raid) {
+      options.raid.lootStolen += plunderGain;
+    }
+    if (options?.mode === 'raid' && goblin.goblinRole === 'scavenger' && !preserved.triggersGoblinAscension) {
+      goblin.carryingFood += 3;
+    }
+  } else if (!preserved.equippedCrafted && !preserved.equippedRelic) {
+    if (camp) {
+      camp.plunder += 1;
+      if (options?.mode === 'camp') {
+        camp.food = Math.min(80, camp.food + 2);
+      }
+    }
+    if (options?.raid) {
+      options.raid.lootStolen += 1;
+    }
+    if (options?.mode === 'raid' && goblin.goblinRole === 'scavenger') {
+      goblin.carryingFood += 3;
     }
   }
-  const extra = pouch as unknown as Record<string, unknown>;
-  if (
-    Boolean(extra.relic) ||
-    Boolean(extra.uniqueItem) ||
-    Boolean(extra.questItem) ||
-    Boolean(extra.missionItem) ||
-    Boolean(extra.equipment)
-  ) {
-    return false;
+
+  let ascended = false;
+  if (preserved.triggersGoblinAscension) {
+    ascended = true;
+    const prevMax = goblin.maxHp;
+    const hobGear = buildGoblinRoleStatsAndGear('hobgoblin', rng);
+    goblin.goblinRole = 'hobgoblin';
+    goblin.goblinRelicAscended = true;
+    goblin.stats = {
+      vig: Math.max(goblin.stats.vig, hobGear.stats.vig),
+      agi: Math.max(goblin.stats.agi, hobGear.stats.agi),
+      ast: Math.max(goblin.stats.ast, hobGear.stats.ast),
+      cor: Math.max(goblin.stats.cor, hobGear.stats.cor),
+    };
+    const eq = (goblin.equipment ??= { ...hobGear.equipment });
+    // Aplica equipamento base de hobgoblin APENAS nos slots que não guardam item valioso
+    if (!goblin.equippedValuableItems?.weapon) {
+      eq.weaponTier = hobGear.equipment.weaponTier;
+      eq.weaponKind = hobGear.equipment.weaponKind;
+      eq.weaponRarity = hobGear.equipment.weaponRarity;
+    }
+    if (!goblin.equippedValuableItems?.armor) {
+      eq.armorTier = hobGear.equipment.armorTier;
+      eq.armorRarity = hobGear.equipment.armorRarity;
+    }
+    if (!goblin.equippedValuableItems?.shield && !eq.weaponTwoHanded) {
+      eq.hasShield = hobGear.equipment.hasShield;
+      eq.shieldRarity = hobGear.equipment.shieldRarity;
+    }
+    syncAgentEquipmentSlots(goblin, 'all');
+    goblin.heldItem = getGoblinHeldItem(goblin);
+    goblin.level = Math.max(goblin.level, 3);
+    goblin.maxHp = Math.max(36, Math.round(computeAgentMaxHp(goblin) * 1.15));
+    const hpGain = Math.max(0, goblin.maxHp - prevMax);
+    goblin.hp = Math.min(goblin.maxHp, goblin.hp + hpGain);
+    goblin.needs.health = Math.round((goblin.hp / Math.max(1, goblin.maxHp)) * 100);
+
+    const artifactName =
+      preserved.equippedCrafted?.name ?? preserved.equippedRelic?.name ?? 'uma relíquia antiga';
+    goblin.thought = `Empunho ${artifactName}! Ascendi como Hobgoblin!`;
+    goblin.speech = { text: `${artifactName}! Poder supremo!`, timer: 4.5, priority: 3 };
+
+    const campName = camp?.name ?? 'as terras selvagens';
+    const aliveHumans = world.agents.filter((a) => a.alive && a.species === 'human').length;
+    const completedHouses = world.structures.filter(
+      (s) => s.kind === 'house' && s.complete
+    ).length;
+    const chapter: ChronicleChapter = {
+      id: `chron_goblin_asc_${world.nextId++}`,
+      year: world.time.year,
+      eraLabel: `Ano ${world.time.year} · Dia ${world.time.totalDays}`,
+      title: `A Ascensão de ${goblin.name}`,
+      summary: `Ao apoderar-se de ${artifactName} no campo de batalha, o goblin ${goblin.name} (${campName}) despertou uma fúria ancestral e ascendeu como um temível Hobgoblin.`,
+      highlights: [
+        `${goblin.name} empunhou ${artifactName} e ascendeu a Hobgoblin`,
+        `Acampamento: ${campName}`,
+      ],
+      vignetteKind: 'raid',
+      statsSnapshot: {
+        population: aliveHumans,
+        birthsOrNewcomers: 0,
+        deaths: 0,
+        houses: completedHouses,
+        clans: (world.clans ?? []).length,
+      },
+    };
+    if (!Array.isArray(world.chronicles)) {
+      world.chronicles = [];
+    }
+    world.chronicles.push(chapter);
+
+    pushCombatTextCue(world, {
+      x: goblin.x,
+      y: goblin.y - 32,
+      text: `ASCENSÃO: ${artifactName}!`,
+      outcome: 'crit',
+      targetAgentId: goblin.id,
+    });
+    pushVisualEffectCue(world, {
+      kind: 'mastery_glow',
+      x: goblin.x,
+      y: goblin.y - 16,
+      color: '#F59E0B',
+    });
+    options?.emitEvent?.(
+      'raid',
+      `${goblin.name} apoderou-se de ${artifactName} e ascendeu a Hobgoblin (${campName})!`,
+      { agentId: goblin.id, x: goblin.x, y: goblin.y }
+    );
+  } else {
+    const label = preserved.equippedCrafted?.name ?? preserved.equippedRelic?.name;
+    pushCombatTextCue(world, {
+      x: pouch.x,
+      y: pouch.y - 20,
+      text: label
+        ? `Equipou ${label}`
+        : options?.mode === 'raid'
+          ? '+espólio!'
+          : `+${Math.max(1, plunderGain)} saque`,
+      outcome: 'hit',
+    });
   }
-  return true;
+
+  return {
+    collected: true,
+    ascended,
+    equippedCrafted: preserved.equippedCrafted,
+    equippedRelic: preserved.equippedRelic,
+  };
 }
 
 export const GOBLIN_DEVOUR_CHANNEL_SECONDS = 2.5;
@@ -299,6 +477,9 @@ export function getGoblinRoleLabel(role?: GoblinRole): string {
 }
 
 export function getGoblinHeldItem(agent: Agent): HeldItem {
+  if (agent.equippedValuableItems?.weapon?.weaponKind) {
+    return agent.equippedValuableItems.weapon.weaponKind;
+  }
   if (agent.goblinRole === 'shaman') return 'staff';
   if (agent.goblinRole === 'archer') return 'bow';
   if (agent.goblinRole === 'tent_builder') {
@@ -1966,7 +2147,13 @@ export function resolveAgentVsAgentAttack(
     }
 
     // Morte de um Hobgoblin Chefe de Guerra gera desordem/recuo temporário e registra dia para sucessão (cooldown 3 dias)
-    if (defender.species === 'goblin' && defender.goblinRole === 'hobgoblin' && defender.goblinCampId) {
+    // Um Hobgoblin ascendido por relíquia coexiste sem quebrar a sucessão do Chefe de Guerra do acampamento.
+    if (
+      defender.species === 'goblin' &&
+      defender.goblinRole === 'hobgoblin' &&
+      !defender.goblinRelicAscended &&
+      defender.goblinCampId
+    ) {
       const fallenCamp = world.goblinCamps?.find((c) => c.id === defender.goblinCampId);
       if (fallenCamp) {
         const clampedProgress = Math.max(0, Math.min(0.999999, world.time.dayProgress ?? 0));
@@ -2295,18 +2482,31 @@ function stepGoblinRaid(
         raider.actionLabel = 'Saqueando espólio';
         const dPouch = moveGoblinToward(raider, nearbyPouch.x, nearbyPouch.y, 68, dt, world);
         if (dPouch <= 28) {
-          nearbyPouch.claimed = true;
-          const idx = lootPouchesList.indexOf(nearbyPouch);
-          if (idx >= 0) lootPouchesList.splice(idx, 1);
-          const plunderGain = Math.max(1, Math.min(3, Math.round((nearbyPouch.coins + nearbyPouch.dungeonLoot * 3) / 6)));
-          camp.plunder += plunderGain;
-          raider.carryingFood += 3;
-          raid.lootStolen += plunderGain;
-          pushCombatTextCue(world, {
-            x: nearbyPouch.x,
-            y: nearbyPouch.y - 20,
-            text: '+espólio!',
-            outcome: 'hit',
+          collectLootPouchByGoblin(raider, nearbyPouch, camp, world, rng, {
+            mode: 'raid',
+            raid,
+            emitEvent,
+          });
+        }
+        continue;
+      }
+    } else if (raider.lifeStage !== 'child' && Array.isArray(world.lootPouches) && world.lootPouches.length > 0) {
+      // Qualquer goblin adulto em raid também pode agarrar uma bolsinha próxima com item valioso ou relíquia
+      const nearbyValuable = world.lootPouches.find(
+        (p) =>
+          isLootPouchEligibleForGoblin(p) &&
+          (isValuableCraftedItem(p.craftedItem) ||
+            Boolean(p.specialItem && !p.specialItem.id.startsWith('eff_'))) &&
+          Math.hypot(p.x - raider.x, p.y - raider.y) <= 150
+      );
+      if (nearbyValuable) {
+        raider.actionLabel = 'Reivindicando artefato';
+        const dPouch = moveGoblinToward(raider, nearbyValuable.x, nearbyValuable.y, 68, dt, world);
+        if (dPouch <= 28) {
+          collectLootPouchByGoblin(raider, nearbyValuable, camp, world, rng, {
+            mode: 'raid',
+            raid,
+            emitEvent,
           });
         }
         continue;
@@ -3757,30 +3957,30 @@ export function stepGoblinWorld(
         }
       }
 
-      // Catador goblin saqueia apenas bolsinhas comuns sem equipamento/material/relíquia/item único/item de missão
-      if (goblin.goblinRole === 'scavenger' && Array.isArray(world.lootPouches)) {
-        const nearbyPouch = world.lootPouches.find(
-          (p) =>
-            isLootPouchEligibleForGoblin(p) &&
-            Math.hypot(p.x - camp.centerX, p.y - camp.centerY) <= 680
-        );
+      // Catador goblin coleta bolsinhas elegíveis (exceto bolsinhas com item de missão);
+      // qualquer adulto goblin também recolhe bolsinhas com item valioso/relíquia perto do acampamento
+      if (goblin.lifeStage !== 'child' && Array.isArray(world.lootPouches) && world.lootPouches.length > 0) {
+        const isScavenger = goblin.goblinRole === 'scavenger';
+        const nearbyPouch = world.lootPouches.find((p) => {
+          if (!isLootPouchEligibleForGoblin(p)) return false;
+          const isValuable =
+            isValuableCraftedItem(p.craftedItem) ||
+            Boolean(p.specialItem && !p.specialItem.id.startsWith('eff_'));
+          if (!isScavenger && !isValuable) return false;
+          const radius = isScavenger ? 680 : 220;
+          return Math.hypot(p.x - camp.centerX, p.y - camp.centerY) <= radius;
+        });
         if (nearbyPouch) {
           goblin.action = 'foraging';
           goblin.actionLabel = 'Saqueando espólio';
-          goblin.heldItem = 'dagger';
+          if (isScavenger && !goblin.equippedValuableItems?.weapon) {
+            goblin.heldItem = 'dagger';
+          }
           const dPouch = moveGoblinToward(goblin, nearbyPouch.x, nearbyPouch.y, 56, simDt, world);
           if (dPouch <= 26) {
-            nearbyPouch.claimed = true;
-            const bonusPlunder = Math.max(1, Math.round((nearbyPouch.coins + nearbyPouch.dungeonLoot * 4) / 6));
-            camp.plunder += bonusPlunder;
-            camp.food = Math.min(80, camp.food + 2);
-            const idx = world.lootPouches.indexOf(nearbyPouch);
-            if (idx >= 0) world.lootPouches.splice(idx, 1);
-            pushCombatTextCue(world, {
-              x: nearbyPouch.x,
-              y: nearbyPouch.y - 20,
-              text: `+${bonusPlunder} saque`,
-              outcome: 'hit',
+            collectLootPouchByGoblin(goblin, nearbyPouch, camp, world, rng, {
+              mode: 'camp',
+              emitEvent,
             });
           }
           continue;
@@ -4330,9 +4530,12 @@ export function updateGoblinCampsDaily(
         }
       }
 
-      // 1d. Promoção/sucessão determinística a Hobgoblin Chefe de Guerra (Dia >= 14, >= 3 vivos, máx 1, cooldown 3 dias pós-morte)
+      // 1d. Promoção/sucessão determinística a Hobgoblin Chefe de Guerra (Dia >= 14, >= 3 vivos, máx 1 Chefe de Guerra, cooldown 3 dias pós-morte)
+      // Um Hobgoblin ascendido por relíquia (`goblinRelicAscended`) coexiste sem substituir nem bloquear o Chefe de Guerra.
       if (world.time.totalDays >= 14 && alive.length >= 3) {
-        const hasHobgoblin = alive.some((g) => g.goblinRole === 'hobgoblin');
+        const hasWarChief = alive.some(
+          (g) => g.goblinRole === 'hobgoblin' && !g.goblinRelicAscended
+        );
         const nowContinuousDays =
           world.time.totalDays + Math.max(0, Math.min(0.999999, world.time.dayProgress ?? 0));
         const lastDeathRef =
@@ -4343,10 +4546,18 @@ export function updateGoblinCampsDaily(
               : null;
         const deathCooldownOk =
           lastDeathRef == null || nowContinuousDays - lastDeathRef >= 3 - 1e-9;
-        if (!hasHobgoblin && deathCooldownOk) {
+        if (!hasWarChief && deathCooldownOk) {
           const candidate = selectHobgoblinSuccessor(alive);
           if (candidate) {
             const prevMax = candidate.maxHp;
+            const preservedRelic =
+              candidate.equipment?.specialItem &&
+              !candidate.equipment.specialItem.id.startsWith('eff_')
+                ? { ...candidate.equipment.specialItem }
+                : null;
+            const preservedWeapon = candidate.equippedValuableItems?.weapon ?? null;
+            const preservedArmor = candidate.equippedValuableItems?.armor ?? null;
+            const preservedShield = candidate.equippedValuableItems?.shield ?? null;
             candidate.goblinRole = 'hobgoblin';
             const hobGear = buildGoblinRoleStatsAndGear('hobgoblin', rng);
             candidate.stats = {
@@ -4356,8 +4567,14 @@ export function updateGoblinCampsDaily(
               cor: Math.max(candidate.stats.cor, hobGear.stats.cor),
             };
             candidate.equipment = { ...hobGear.equipment };
+            if (preservedRelic) {
+              candidate.equipment.specialItem = preservedRelic;
+            }
+            if (preservedWeapon) applyNpcValuableCraftedItemToSlot(candidate, preservedWeapon);
+            if (preservedArmor) applyNpcValuableCraftedItemToSlot(candidate, preservedArmor);
+            if (preservedShield) applyNpcValuableCraftedItemToSlot(candidate, preservedShield);
             syncAgentEquipmentSlots(candidate, 'all');
-            candidate.heldItem = hobGear.heldItem;
+            candidate.heldItem = getGoblinHeldItem(candidate);
             candidate.level = Math.max(candidate.level, 3);
             candidate.maxHp = Math.max(36, Math.round(computeAgentMaxHp(candidate) * 1.15));
             const hpGain = Math.max(0, candidate.maxHp - prevMax);

@@ -46,6 +46,7 @@ import {
 import {
   applyCraftedItemToAgent,
   createMonsterEntity,
+  getMaxGlobalMonsters,
   resolveAgentAttackMonster,
   spawnLootPouch,
 } from './monsters';
@@ -1062,25 +1063,24 @@ export function refreshGuildQuestBoard(
       (m) => m.hp > 0 && m.state !== 'dead' && eliteSet.has(m.species) && !existingTargets.has(m.id)
     );
 
-    // Passo 6B.1: a partir do Dia 12 e >= 7 humanos vivos, pode surgir contrato de caça a um dos 4 Elites
+    // Passo 6B.1 + v0.40.7: a partir do Dia 12 e >= 7 humanos vivos, pode surgir contrato de caça a Elites
+    // (Rei Slime nasce exclusivamente pelos Campos de Slimes ou masmorras — nunca duplicado pela Guilda)
     if (
       !targetMonster &&
       world.time.totalDays >= 12 &&
       aliveHumans >= 7 &&
-      (world.monsters?.filter((m) => m.state !== 'dead').length ?? 0) < 36
+      (world.monsters?.filter((m) => m.state !== 'dead').length ?? 0) < getMaxGlobalMonsters(world)
     ) {
       const candidateDungeon = (world.dungeons ?? []).find(
         (d) =>
           d.state === 'active' &&
           !d.isBossLair &&
-          (d.guardianSpecies === 'slime' ||
-            d.guardianSpecies === 'wolf' ||
+          (d.guardianSpecies === 'wolf' ||
             d.guardianSpecies === 'spider' ||
             d.guardianSpecies === 'skeleton')
       );
       if (candidateDungeon) {
-        const eliteBySpecies: Record<string, 'king_slime' | 'alpha_wolf' | 'spider_matriarch' | 'skeleton_knight'> = {
-          slime: 'king_slime',
+        const eliteBySpecies: Record<string, 'alpha_wolf' | 'spider_matriarch' | 'skeleton_knight'> = {
           wolf: 'alpha_wolf',
           spider: 'spider_matriarch',
           skeleton: 'skeleton_knight',
@@ -2550,7 +2550,9 @@ export function stepAdventurerParties(
           m.coins += Math.round(quest.rewardCoins / Math.max(1, consciousMembers.length));
           m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
           m.guildRank = computeGuildRankForAgent(m);
-          grantCharacterXp(m, quest.rewardXp, world, emitEvent);
+          if (quest.kind !== 'mining') {
+            grantCharacterXp(m, quest.rewardXp, world, emitEvent);
+          }
         }
         emitEvent?.(
           'guild',

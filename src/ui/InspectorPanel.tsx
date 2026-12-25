@@ -1138,7 +1138,7 @@ export function InspectorPanel({
                         <span className="shrink-0 font-bold text-[#2D241E]">Nv. {level}</span>
                         <div
                           className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-[#E5DAC2]"
-                          title={level >= 10 ? 'Nível máximo' : `${xp}/${nextXp} XP`}
+                          title={level >= 10 ? 'Nível máximo de combate' : `${xp}/${nextXp} XP de combate`}
                         >
                           <div
                             className="h-full rounded-full bg-[#C89232]"
@@ -1163,6 +1163,58 @@ export function InspectorPanel({
                         </span>
                       </span>
                     </div>
+                    {agent.species === 'human' &&
+                      agent.lifeStage !== 'child' &&
+                      agent.profession !== 'Sobrevivente' && (() => {
+                        const mXp = Math.max(
+                          0,
+                          Math.floor(agent.professionMastery?.[agent.profession] ?? agent.masteryXp ?? 0)
+                        );
+                        const mRank = agent.mastery ?? (mXp >= 360 ? 'Mestre' : mXp >= 120 ? 'Experiente' : 'Aprendiz');
+                        const mTarget = mRank === 'Aprendiz' ? 120 : 360;
+                        const mPct = mRank === 'Mestre' ? 100 : Math.min(100, Math.round((mXp / mTarget) * 100));
+                        return (
+                          <div
+                            className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] text-[#5C4B3B] tabular-nums"
+                            data-testid="inspector-profession-mastery"
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="shrink-0 font-semibold text-[#4B5E2E]">
+                                Ofício: {mRank}
+                              </span>
+                              <div
+                                className="h-1.5 w-11 shrink-0 overflow-hidden rounded-full bg-[#E5DAC2]"
+                                title={
+                                  mRank === 'Mestre'
+                                    ? `${agent.profession} Mestre (${mXp} XP de ofício)`
+                                    : `${mXp}/${mTarget} XP de ofício`
+                                }
+                              >
+                                <div
+                                  className="h-full rounded-full bg-[#6B8A3E]"
+                                  style={{ width: `${mPct}%` }}
+                                />
+                              </div>
+                              <span className="text-[9.5px] text-[#7A6856] whitespace-nowrap">
+                                {mRank === 'Mestre' ? 'Máx' : `${mXp}/${mTarget}`}
+                              </span>
+                            </div>
+                            {breakdown.hasWeaponAffinity && (
+                              <span
+                                className="font-semibold text-[#5E471C] whitespace-nowrap"
+                                title={
+                                  breakdown.hasMasterDurabilityReduction
+                                    ? 'Afinidade de Profissão: +1 ataque com a arma empunhada e ~30% menos desgaste de durabilidade (Mestre)'
+                                    : 'Afinidade de Profissão: +1 ataque com a arma empunhada (Experiente+)'
+                                }
+                                data-testid="inspector-weapon-affinity"
+                              >
+                                +1 Afinidade{breakdown.hasMasterDurabilityReduction ? ' · -30% desg.' : ''}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     <div className="grid grid-cols-4 gap-1">
                       {statItems.map((item) => {
                         const mod = getStatModifier(item.value);
@@ -1207,6 +1259,11 @@ export function InspectorPanel({
                       </div>
                       <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[9.5px] text-[#7A6856]">
                         <span>Crítico {breakdown.critMinRoll}-20</span>
+                        {breakdown.hasWeaponAffinity && (
+                          <span className="font-semibold text-[#4B5E2E]">
+                            +1 Afinidade{breakdown.hasMasterDurabilityReduction ? ' (-30% desg.)' : ''}
+                          </span>
+                        )}
                         {breakdown.armorPiercing > 0 && <span>Perfuração +{breakdown.armorPiercing}</span>}
                         {breakdown.magicPowerPct > 0 && <span>Poder mágico +{breakdown.magicPowerPct}%</span>}
                         {breakdown.sunbladeEquipped && <span className="font-semibold text-[#9C6512]">Lâmina Solar</span>}

@@ -616,7 +616,14 @@ export function scoreProductiveActivities(agent: Agent, world: WorldState): Util
     agent.profession !== 'Curandeiro' &&
     agent.profession !== 'Ferreiro'
   ) {
-    const maxExplorers = aliveAdults.length >= 5 ? 2 : 1;
+    const maxExplorers =
+      aliveAdults.length >= 18
+        ? 4
+        : aliveAdults.length >= 11
+          ? 3
+          : aliveAdults.length >= 5
+            ? 2
+            : 1;
     const activeExplorers = aliveVillagers.filter((a) => a.action === 'exploring').length;
     if (activeExplorers < maxExplorers) {
       let expScore = foodAbundant ? 28 : 20;

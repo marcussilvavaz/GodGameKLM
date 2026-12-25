@@ -24,8 +24,10 @@ import { clearNaturalObstaclesInFootprint, overlapsBuiltObjects } from './placem
 import { createDefaultBag } from './inventory';
 import {
   computeAgentMaxHp,
+  equipValuableLootOnNpc,
   getStatModifier,
   GOBLIN_ARCHER_KITE_DISTANCE,
+  isLootPouchMissionBlocked,
   pushCombatTextCue,
   resolveArcherWeaponStance,
   stepRangedKiting,
@@ -37,7 +39,7 @@ import {
 import { resolveAgentVsAgentAttack } from './goblins';
 import { updateVillageProfessions } from './professions';
 import { getAgentVillage } from './villages';
-import { spawnLootPouch } from './monsters';
+import { dropNpcPreservedValuablesOnDeath, spawnLootPouch } from './monsters';
 import { revealRandomFogSector } from './fogOfWar';
 import { getWorldRules } from './worldRules';
 
@@ -496,6 +498,7 @@ export function updateBanditCampsDaily(
       world.structures = world.structures.filter((s) => !(s.kind === 'bandit_tent' && s.villageId === camp.id));
       for (const lone of alive) {
         clearBanditTransientState(lone);
+        dropNpcPreservedValuablesOnDeath(lone, world);
         lone.alive = false;
         lone.vx = 0;
         lone.vy = 0;
@@ -1440,7 +1443,7 @@ export function stepBanditWorld(
       let bestPouchDist = BANDIT_LOOT_RADIUS;
       for (let i = 0; i < world.lootPouches.length; i++) {
         const p = world.lootPouches[i];
-        if (p.claimed || p.neverExpires) continue;
+        if (isLootPouchMissionBlocked(p)) continue;
         const d = Math.hypot(p.x - bandit.x, p.y - bandit.y);
         if (d <= bestPouchDist) {
           bestPouchDist = d;
@@ -1458,6 +1461,7 @@ export function stepBanditWorld(
           nearestPouch.claimed = true;
           const idx = world.lootPouches.indexOf(nearestPouch);
           if (idx >= 0) world.lootPouches.splice(idx, 1);
+          const preserved = equipValuableLootOnNpc(bandit, nearestPouch);
           const coinsGain = Math.max(0, Math.floor(nearestPouch.coins ?? 0));
           const materialUnits = nearestPouch.materials
             ? Object.values(nearestPouch.materials).reduce(
@@ -1465,23 +1469,25 @@ export function stepBanditWorld(
                 0
               )
             : 0;
-          const extraPlunder =
-            (nearestPouch.dungeonLoot ?? 0) * 3 +
-            materialUnits +
-            (nearestPouch.craftedItem
+          const commonCraftedPlunder =
+            nearestPouch.craftedItem && !preserved.equippedCrafted
               ? Math.max(4, Math.round(nearestPouch.craftedItem.baseValue * 0.4))
-              : 0) +
-            (nearestPouch.specialItem ? 8 : 0);
-          const totalGain = Math.max(1, coinsGain + extraPlunder);
-          bandit.coins += totalGain;
-          if (camp) camp.plunder += totalGain;
+              : 0;
+          const extraPlunder =
+            (nearestPouch.dungeonLoot ?? 0) * 3 + materialUnits + commonCraftedPlunder;
+          const totalGain = coinsGain + extraPlunder;
+          if (totalGain > 0) {
+            bandit.coins += totalGain;
+            if (camp) camp.plunder += totalGain;
+          }
           bandit.action = 'wandering';
           bandit.targetId = null;
           bandit.targetPos = null;
+          const preservedLabel = preserved.equippedCrafted?.name ?? preserved.equippedRelic?.name;
           pushCombatTextCue(world, {
             x: nearestPouch.x,
             y: nearestPouch.y - 20,
-            text: `+${totalGain} saque`,
+            text: preservedLabel ? `Equipou ${preservedLabel}` : `+${Math.max(1, totalGain)} saque`,
             outcome: 'hit',
           });
         }

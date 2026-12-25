@@ -47,6 +47,7 @@ import {
   getBanditsOfCamp,
 } from './bandits';
 import { handleProphetLoss, isSacredProphet } from './lostGod';
+import { dropNpcPreservedValuablesOnDeath } from './monsters';
 
 export const FRIEND_AFFINITY_THRESHOLD = 28;
 export const PARTNER_AFFINITY_THRESHOLD = 44;
@@ -1571,6 +1572,8 @@ export function handleAgentLoss(
     recordDeceasedInMemorial(world, deceased, undefined, undefined, {
       protected: wasClanLeader || wasProtagonist,
     });
+  } else if (deceased.species === 'goblin' || deceased.species === 'bandit') {
+    dropNpcPreservedValuablesOnDeath(deceased, world);
   }
 
   for (const other of world.agents) {

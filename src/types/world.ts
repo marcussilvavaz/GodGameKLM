@@ -678,6 +678,12 @@ export interface Agent {
   goblinRitualBuffUntilDay?: number;
   /** Desordem temporária (em segundos simulados) após morte de Hobgoblin Chefe de Guerra (não persistida) */
   goblinDisorderTimer?: number;
+  /** v0.40.7: Verdadeiro quando o goblin ascendeu a hobgoblin ao equipar Arma Única/Relíquia (coexiste com o chefe do acampamento) */
+  goblinRelicAscended?: boolean;
+  /** v0.40.7: Cópias completas dos itens valiosos (Único/Relíquia/Raro-T3) equipados ou guardados por NPCs saqueadores */
+  equippedValuableItems?: Partial<Record<'weapon' | 'armor' | 'shield', CraftedItem>>;
+  storedValuableItems?: CraftedItem[];
+  storedRelics?: SpecialItem[];
   banditCampId?: string | null;
   banditRole?: BanditRole;
   banditState?: BanditState;
@@ -720,6 +726,8 @@ export interface Agent {
   profession: Profession;
   mastery: MasteryLevel;
   masteryXp: number;
+  /** v0.40.7: XP acumulado por profissão praticada (esparso — salva apenas chaves > 0) */
+  professionMastery?: Partial<Record<Profession, number>>;
   careerHistory: Profession[];
   tasksCompleted: number;
 
@@ -1105,6 +1113,18 @@ export interface Monster {
   disadvantageTimer?: number;
   /** v0.28.2: Indica guarda de entrada de portal infinito (não marca o portal como limpo ao morrer) */
   isPortalGuard?: boolean;
+  /** v0.40.7: Identificador da vila dona do Campo de Slimes dedicado (orçamento separado de roaming) */
+  slimeFieldVillageId?: string;
+}
+
+export interface SlimeFieldState {
+  villageId: string;
+  chunkCol: number;
+  chunkRow: number;
+  centerX: number;
+  centerY: number;
+  kills: number;
+  lastRefillDay?: number;
 }
 
 export type DungeonKind = 'cave' | 'ruins';
@@ -2337,6 +2357,9 @@ export interface WorldState {
   lastPrayerDay?: number;
   /** v0.36.10b: As 4 Estátuas antigas do Deus Perdido no mapa (fora de world.structures) */
   lostGodStatues?: LostGodStatue[];
+  /** v0.40.7: Campos de Slimes dedicados por vila (1 por vila ativa) e cooldown global do Rei Slime natural */
+  slimeFields?: Record<string, SlimeFieldState>;
+  kingSlimeCooldownUntilDay?: number;
 }
 
 export type LostGodAspect = 'light' | 'flame' | 'nature' | 'shadow';

@@ -22,7 +22,13 @@ import {
 } from './placement';
 import { addAcquiredTrait, addDiaryEntry, hasInnateTrait, hasMagicAffinity } from './traits';
 import { notifyProtagonistEvent } from './protagonists';
-import { getHunterWeapon, grantCharacterXp, pushVisualEffectCue } from './combat';
+import {
+  getHunterWeapon,
+  getWeaponProfessionAffinity,
+  PROFESSION_WEAPON_AFFINITY,
+  pushVisualEffectCue,
+} from './combat';
+export { getWeaponProfessionAffinity, PROFESSION_WEAPON_AFFINITY };
 import {
   FORGE_LV1_MIN_POPULATION,
   getCompletedBlacksmithForge,
@@ -35,6 +41,46 @@ import { getAgentVillage } from './villages';
 
 export const MASTERY_EXPERIENTE_XP = 120;
 export const MASTERY_MESTRE_XP = 360;
+
+export function getMasteryLevelForXp(xp: number): MasteryLevel {
+  if (xp >= MASTERY_MESTRE_XP) return 'Mestre';
+  if (xp >= MASTERY_EXPERIENTE_XP) return 'Experiente';
+  return 'Aprendiz';
+}
+
+/**
+ * Sincroniza e persiste o XP acumulado da profissão atual em `agent.professionMastery` (esparso: só > 0)
+ * e alterna para `target` restaurando eventual progresso prévio naquela profissão.
+ */
+export function switchAgentProfession(agent: Agent, target: Profession): void {
+  const prev = agent.profession;
+  if (prev !== 'Sobrevivente') {
+    const prevXp = Math.max(
+      0,
+      agent.masteryXp ?? 0,
+      agent.professionMastery?.[prev] ?? 0,
+      agent.mastery === 'Mestre'
+        ? MASTERY_MESTRE_XP
+        : agent.mastery === 'Experiente'
+          ? MASTERY_EXPERIENTE_XP
+          : 0
+    );
+    if (prevXp > 0) {
+      agent.professionMastery = agent.professionMastery ?? {};
+      agent.professionMastery[prev] = Math.round(prevXp * 100) / 100;
+    }
+  }
+
+  agent.profession = target;
+  const restoredXp =
+    target === 'Sobrevivente' ? 0 : Math.max(0, agent.professionMastery?.[target] ?? 0);
+  agent.masteryXp = restoredXp;
+  agent.mastery = getMasteryLevelForXp(restoredXp);
+
+  if (!agent.careerHistory.includes(target)) {
+    agent.careerHistory.push(target);
+  }
+}
 export const FARM_PLOT_WOOD_COST = 6;
 /**
  * Vetores isométricos da grade agrícola (aresta com aresta nos losangos pintados de 116px):
@@ -118,20 +164,19 @@ export function grantMasteryXp(
     (agent.personality === 'Ambicioso' ? 1.28 : 1) *
     (hasInnateTrait(agent, 'Trabalhador') ? 1.15 : 1);
 
-  agent.masteryXp += amount * bonus;
-  agent.tasksCompleted += 1;
-  // Tarefas rotineiras/comércio dão XP mínimo de nível; combates e masmorras lideram a progressão
-  const routineCharXp =
-    agent.profession === 'Mercador'
-      ? 0
-      : amount >= 12
-        ? Math.max(1, Math.round(amount * 0.14))
-        : amount >= 7
-          ? 1
-          : 0;
-  if (routineCharXp > 0) {
-    grantCharacterXp(agent, routineCharXp, world, emitEvent);
+  const baseProfXp = Math.max(
+    0,
+    agent.masteryXp ?? 0,
+    agent.professionMastery?.[agent.profession] ?? 0
+  );
+  const nextProfXp = Math.round((baseProfXp + amount * bonus) * 100) / 100;
+  agent.masteryXp = nextProfXp;
+  if (nextProfXp > 0) {
+    agent.professionMastery = agent.professionMastery ?? {};
+    agent.professionMastery[agent.profession] = nextProfXp;
   }
+  agent.tasksCompleted += 1;
+  // v0.40.7: Rotinas pacíficas elevam exclusivamente maestria da profissão (zero vazamento de XP de combate).
 
   // Traço adquirido Veterano após longa experiência prática
   if (agent.tasksCompleted >= 14 && !agent.acquiredTraits.includes('Veterano')) {
@@ -155,7 +200,8 @@ export function grantMasteryXp(
   if (agent.mastery === 'Aprendiz' && agent.masteryXp >= MASTERY_EXPERIENTE_XP) {
     agent.mastery = 'Experiente';
     promoted = 'Experiente';
-  } else if (agent.mastery === 'Experiente' && agent.masteryXp >= MASTERY_MESTRE_XP) {
+  }
+  if (agent.mastery === 'Experiente' && agent.masteryXp >= MASTERY_MESTRE_XP) {
     agent.mastery = 'Mestre';
     promoted = 'Mestre';
   }
@@ -417,13 +463,7 @@ export function assignOrSwitchProfession(
   if (target === agent.profession) return false;
 
   const previous = agent.profession;
-  agent.profession = target;
-  agent.mastery = 'Aprendiz';
-  agent.masteryXp = 0;
-
-  if (!agent.careerHistory.includes(target)) {
-    agent.careerHistory.push(target);
-  }
+  switchAgentProfession(agent, target);
 
   const agentVillageName = getAgentVillage(world, agent)?.name ?? world.villages[0]?.name ?? 'a aldeia';
   let diaryText = `Escolheu o ofício de ${target} para ajudar ${agentVillageName}.`;
@@ -538,12 +578,7 @@ export function updateVillageProfessions(
 
     if (candidate) {
       const prev = candidate.profession;
-      candidate.profession = 'Construtor';
-      candidate.mastery = 'Aprendiz';
-      candidate.masteryXp = 0;
-      if (!candidate.careerHistory.includes('Construtor')) {
-        candidate.careerHistory.push('Construtor');
-      }
+      switchAgentProfession(candidate, 'Construtor');
       addDiaryEntry(
         candidate,
         world.time,
@@ -594,12 +629,7 @@ export function updateVillageProfessions(
 
     if (candidate) {
       const prev = candidate.profession;
-      candidate.profession = 'Fazendeiro';
-      candidate.mastery = 'Aprendiz';
-      candidate.masteryXp = 0;
-      if (!candidate.careerHistory.includes('Fazendeiro')) {
-        candidate.careerHistory.push('Fazendeiro');
-      }
+      switchAgentProfession(candidate, 'Fazendeiro');
       addDiaryEntry(
         candidate,
         world.time,
@@ -677,12 +707,7 @@ export function updateVillageProfessions(
 
     if (candidate) {
       const prev = candidate.profession;
-      candidate.profession = 'Mercador';
-      candidate.mastery = 'Aprendiz';
-      candidate.masteryXp = 0;
-      if (!candidate.careerHistory.includes('Mercador')) {
-        candidate.careerHistory.push('Mercador');
-      }
+      switchAgentProfession(candidate, 'Mercador');
       if (candidate.equipment && candidate.equipment.weaponKind === 'spear') {
         candidate.equipment.weaponKind = 'dagger';
       }
@@ -764,12 +789,7 @@ export function updateVillageProfessions(
 
     if (candidate) {
       const prev = candidate.profession;
-      candidate.profession = 'Ferreiro';
-      candidate.mastery = 'Aprendiz';
-      candidate.masteryXp = 0;
-      if (!candidate.careerHistory.includes('Ferreiro')) {
-        candidate.careerHistory.push('Ferreiro');
-      }
+      switchAgentProfession(candidate, 'Ferreiro');
       if (candidate.equipment && candidate.equipment.weaponKind === 'spear') {
         candidate.equipment.weaponKind = 'mace';
       }

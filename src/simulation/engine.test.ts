@@ -4544,7 +4544,9 @@ test('v0.19.5: Sussurros/Protagonista em Goblins, Raids Periódicos com travas e
   assert.equal(humanPartnered, false, 'Induzir Encontro em goblin nunca pode parear com humano');
 
   // 2. Patrulhas Errantes Tier 1–2: apenas slime/wolf/spider/skeleton, nunca no Chunk (1,1), respeitando tetos
-  const roaming = (world.monsters ?? []).filter((m) => m.dungeonId === null && m.state !== 'dead');
+  const roaming = (world.monsters ?? []).filter(
+    (m) => m.dungeonId === null && !m.slimeFieldVillageId && m.state !== 'dead'
+  );
   assert.ok(roaming.length >= 6 && roaming.length <= MAX_ROAMING_MONSTERS);
   assert.ok((world.monsters?.length ?? 0) <= getMaxGlobalMonsters(world));
   for (const m of roaming) {

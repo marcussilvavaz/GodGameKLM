@@ -262,11 +262,13 @@ import {
   cleanupExpiredLootPouchesDaily,
   hydratePeripheralWorld,
   pickExplorationTarget,
+  recordMonsterCombatHeal,
   recordMonsterSightingRetreat,
   regenerateOreVeinsDaily,
   registerWorldCorpse,
   resolveAgentAttackMonster,
   shouldAgentFleeMonster,
+  shouldIgnoreMonsterForExploration,
   stepMonsters,
   tryLootDungeonChest,
   tryTriggerNightAmbush,
@@ -2977,7 +2979,57 @@ export function chooseNextAction(world: WorldState, agent: Agent, rng: () => num
         pushWorldEvent(world, t, msg, tgt)
       );
     }
-    const expTarget = pickExplorationTarget(agent, world, rng);
+
+    // v0.40.7: Agrupamento espontâneo leve de 2–3 novatos de nível parecido (±1) rumo ao mesmo campo de Slimes/alvo T1
+    let expTarget = null as ReturnType<typeof pickExplorationTarget>;
+    if ((agent.level ?? 1) <= 2 && !inWilderness) {
+      const peersExploring = world.agents.filter(
+        (other) =>
+          other.alive &&
+          other.id !== agent.id &&
+          other.species === 'human' &&
+          other.villageId === agent.villageId &&
+          other.action === 'exploring' &&
+          other.targetPos &&
+          Math.abs((other.level ?? 1) - (agent.level ?? 1)) <= 1
+      );
+      if (peersExploring.length >= 1 && peersExploring.length < 3) {
+        const leaderPeer = peersExploring[0];
+        const peerMonster = leaderPeer.targetId
+          ? (world.monsters ?? []).find(
+              (m) =>
+                m.id === leaderPeer.targetId &&
+                m.state !== 'dead' &&
+                m.hp > 0 &&
+                m.dangerTier <= 1
+            )
+          : undefined;
+        if (peerMonster && leaderPeer.targetPos) {
+          expTarget = {
+            kind: 'monster',
+            x: peerMonster.x,
+            y: peerMonster.y,
+            targetId: peerMonster.id,
+          };
+        } else if (leaderPeer.targetPos) {
+          const ownField = world.slimeFields?.[agent.villageId];
+          if (
+            ownField &&
+            Math.hypot(leaderPeer.targetPos.x - ownField.centerX, leaderPeer.targetPos.y - ownField.centerY) <= 460
+          ) {
+            expTarget = {
+              kind: 'scout',
+              x: leaderPeer.targetPos.x,
+              y: leaderPeer.targetPos.y,
+            };
+          }
+        }
+      }
+    }
+
+    if (!expTarget) {
+      expTarget = pickExplorationTarget(agent, world, rng);
+    }
     if (expTarget) {
       agent.action = 'exploring';
       agent.heldItem = getHunterWeapon(agent);
@@ -4568,7 +4620,6 @@ function updateAgent(
           stall.stallPelts = Math.max(0, (stall.stallPelts ?? 0) - 1);
           stall.stallCoins = (stall.stallCoins ?? 0) + 4;
           agent.coins = (agent.coins ?? 0) + 1;
-          grantCharacterXp(agent, 1, world, (t, msg, tgt) => pushWorldEvent(world, t, msg, tgt));
         }
         grantMasteryXp(agent, 4, world, (t, msg, tgt) => pushWorldEvent(world, t, msg, tgt));
         tryAutonomousGearUpgrade(agent, stall, world, rng, (t, msg, tgt) =>
@@ -4801,7 +4852,16 @@ function updateAgent(
         if (agent.actionTimer >= 1.6) {
           agent.actionTimer = 0;
           if (patient.unconscious) {
+            const prevReviveHp = patient.hp;
+            const inCombatRescue = Boolean(
+              findImmediateHostileThreatNear(world, patient, 260) ||
+                findImmediateHostileThreatNear(world, agent, 260)
+            );
             recoverFromUnconscious(patient, world, rng, agent.name);
+            const revivedHeal = Math.max(0, patient.hp - prevReviveHp);
+            if (revivedHeal > 0) {
+              recordMonsterCombatHeal(world, agent, patient, revivedHeal);
+            }
             addMoodMemory(patient, 'rescued', world.time.totalDays);
             patient.healCooldown = 15;
             agent.magicHealCooldown = 6 + rng() * 2;
@@ -4813,9 +4873,11 @@ function updateAgent(
               color: '#F5D57A',
             });
             adjustAffinity(agent, patient, 10, world, 'heal');
-            grantCharacterXp(agent, 5, world, (type, msg, target) =>
-              pushWorldEvent(world, type, msg, target)
-            );
+            if (inCombatRescue) {
+              grantCharacterXp(agent, 5, world, (type, msg, target) =>
+                pushWorldEvent(world, type, msg, target)
+              );
+            }
             if (agent.profession === 'Curandeiro') {
               grantMasteryXp(agent, 8, world, (type, msg, target) =>
                 pushWorldEvent(world, type, msg, target)
@@ -4861,7 +4923,11 @@ function updateAgent(
           syncAgentHpFromHealthPct(patient);
           patient.needs.energy = Math.min(100, patient.needs.energy + power * 1.1);
           patient.healCooldown = 15;
-          const healedHp = Math.max(1, Math.round(patient.hp - prevHp));
+          const effectiveHealed = Math.max(0, patient.hp - prevHp);
+          if (effectiveHealed > 0) {
+            recordMonsterCombatHeal(world, agent, patient, effectiveHealed);
+          }
+          const healedHp = Math.max(1, Math.round(effectiveHealed));
           pushCombatTextCue(world, {
             x: patient.x,
             y: patient.y - 34,
@@ -4877,9 +4943,6 @@ function updateAgent(
             color: sparkleColor,
           });
           adjustAffinity(agent, patient, 6, world, 'heal');
-          grantCharacterXp(agent, 2, world, (type, msg, target) =>
-            pushWorldEvent(world, type, msg, target)
-          );
           if (agent.profession === 'Curandeiro') {
             grantMasteryXp(agent, 5, world, (type, msg, target) =>
               pushWorldEvent(world, type, msg, target)
@@ -5059,9 +5122,12 @@ function updateAgent(
         const stats = getAnimalSpeciesStats(prey.species);
 
         if (atkRes.damage > 0) {
-          grantCharacterXp(agent, 1, world, (type, msg, target) =>
-            pushWorldEvent(world, type, msg, target)
-          );
+          // v0.40.7: Sem XP de combate por golpe em presas pacíficas (coelho/cervo); apenas caça perigosa (javali)
+          if (prey.species === 'boar') {
+            grantCharacterXp(agent, 1, world, (type, msg, target) =>
+              pushWorldEvent(world, type, msg, target)
+            );
+          }
           if (prey.species === 'boar' && prey.health > 0) {
             prey.aggroTargetId = agent.id;
             prey.state = 'fighting';
@@ -5165,11 +5231,13 @@ function updateAgent(
           Math.hypot(other.x - agent.x, other.y - agent.y) < 180
       ).length;
 
-      // Verifica se há um monstro perigoso próximo exigindo recuo tático
+      // Verifica se há um monstro perigoso próximo exigindo recuo tático ou engajamento oportunista
+      // v0.40.7: Veteranos Nv. 4+ ignoram Slimes comuns passivos no trajeto (mas sempre reagem em autodefesa ou contra Rei Slime)
       let nearestThreat = null as (typeof monsters)[number] | null;
       let nearestThreatDist = 175;
       for (const m of monsters) {
         if (m.state === 'dead' || m.hp <= 0) continue;
+        if (shouldIgnoreMonsterForExploration(agent, m)) continue;
         const d = Math.hypot(m.x - agent.x, m.y - agent.y);
         if (d < nearestThreatDist) {
           nearestThreatDist = d;
@@ -5855,7 +5923,6 @@ function updateAgent(
             (t, msg, tgt) => pushWorldEvent(world, t, msg, tgt)
           );
           if (crafted) {
-            grantCharacterXp(agent, 6, world, (t, msg, tgt) => pushWorldEvent(world, t, msg, tgt));
             grantMasteryXp(agent, 12, world, (t, msg, tgt) => pushWorldEvent(world, t, msg, tgt));
           }
           chooseNextAction(world, agent, rng);
@@ -6015,9 +6082,11 @@ function updateAgent(
           agent.lifeStage === 'youth' &&
           (agent.actionLabel === 'Treinando na Guilda' || agent.actionLabel === 'Treinando na Forja')
         ) {
-          grantCharacterXp(agent, 2, world, (type, msg, target) =>
-            pushWorldEvent(world, type, msg, target)
-          );
+          if (agent.actionLabel === 'Treinando na Guilda') {
+            grantCharacterXp(agent, 2, world, (type, msg, target) =>
+              pushWorldEvent(world, type, msg, target)
+            );
+          }
           if (rng() < 0.16) {
             const statKey: keyof Agent['stats'] =
               agent.actionLabel === 'Treinando na Forja'

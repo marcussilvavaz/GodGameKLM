@@ -12,7 +12,9 @@ import type {
   LootPouch,
   Monster,
   MonsterSpecies,
+  SlimeFieldState,
   SpecialItem,
+  Vec2,
   WeaponKind,
   WorldCorpse,
   WorldEventTarget,
@@ -68,6 +70,7 @@ import {
   enterUnconsciousState,
   getAgentDamageReduction,
   getAgentEquipmentDefense,
+  getSlimeCombatXpMultiplier,
   getStatModifier,
   grantCharacterXp,
   HUNTER_RETREAT_HEALTH_PCT,
@@ -75,6 +78,7 @@ import {
   isEquipmentSlotIntact,
   isMassiveBossLethalHit,
   isPointBlankHostileNearby,
+  isValuableCraftedItem,
   LOW_POP_PROTECTION_MAX_ALIVE,
   LOW_POP_SAFE_HP_FLOOR_PCT,
   POINT_BLANK_RANGED_DIST,
@@ -101,6 +105,7 @@ import {
   canAgentUseWeaponKind,
   FORGE_RECIPES,
   inferArmorCategory,
+  UNIQUE_SUNBLADE_ID,
   isWeaponTwoHanded,
   MONSTER_DROP_TABLE,
 } from './economyTable';
@@ -226,20 +231,146 @@ export type EventEmitterFn = (
   target?: WorldEventTarget
 ) => void;
 
+export const SLIME_FIELD_TARGET_MIN = 5;
+export const SLIME_FIELD_TARGET_MAX = 6;
+export const SLIME_FIELD_IDLE_THROTTLE_SEC = 0.35;
+export const SLIME_FIELD_WAKE_RADIUS = 340;
+export const KING_SLIME_FIELD_KILLS_THRESHOLD = 15;
+export const KING_SLIME_MIN_DAY = 12;
+export const KING_SLIME_COOLDOWN_DAYS = 10;
+
+function countActiveVillagesForSlimeFields(world?: Partial<WorldState> | null): number {
+  const villages = world?.villages;
+  if (!Array.isArray(villages) || villages.length === 0) return 0;
+  const agents = world?.agents;
+  if (!Array.isArray(agents) || agents.length === 0) return villages.length;
+  const activeIds = new Set<string>();
+  for (let i = 0; i < agents.length; i++) {
+    const ag = agents[i];
+    if (!ag.alive || ag.species !== 'human') continue;
+    activeIds.add(ag.villageId || villages[0].id);
+  }
+  return Math.max(1, activeIds.size);
+}
+
 export function getMaxRoamingMonsters(world?: Pick<WorldState, 'map'> | null): number {
   const { cols } = getMapGridDims(world?.map);
   return cols >= 7 ? 18 : MAX_ROAMING_MONSTERS;
 }
 
 export function getMaxGlobalMonsters(
-  world?: Pick<WorldState, 'rules' | 'map'> | null
+  world?: Pick<WorldState, 'rules' | 'map'> & Partial<Pick<WorldState, 'villages' | 'agents'>> | null
 ): number {
   const rulesLimit = getWorldRules(world).maxGlobalMonsters;
-  const { cols } = getMapGridDims(world?.map);
-  if (cols >= 7 && world?.rules?.maxGlobalMonsters === undefined) {
-    return Math.max(44, rulesLimit);
+  if (world?.rules?.maxGlobalMonsters !== undefined) {
+    return rulesLimit;
   }
-  return rulesLimit;
+  const { cols } = getMapGridDims(world?.map);
+  const baseLimit = cols >= 7 ? Math.max(44, rulesLimit) : rulesLimit;
+  const activeVillages = countActiveVillagesForSlimeFields(world);
+  return baseLimit + activeVillages * SLIME_FIELD_TARGET_MAX;
+}
+
+/**
+ * v0.40.7: Fonte única de verdade para unicidade natural do Rei Slime
+ * (verifica superfície em `world.monsters` e salas ativas de `world.dungeonRuns`).
+ */
+export function isKingSlimeAliveAnywhere(world: WorldState): boolean {
+  if (
+    (world.monsters ?? []).some(
+      (m) => m.species === 'king_slime' && m.state !== 'dead' && m.hp > 0
+    )
+  ) {
+    return true;
+  }
+  if (
+    (world.dungeonRuns ?? []).some((r) =>
+      (r.roomMonsters ?? []).some((rm) => rm.species === 'king_slime' && rm.hp > 0)
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isKingSlimeNaturalSpawnEligible(world: WorldState): boolean {
+  if (isKingSlimeAliveAnywhere(world)) return false;
+  const cooldownUntil = world.kingSlimeCooldownUntilDay ?? 0;
+  return world.time.totalDays >= cooldownUntil;
+}
+
+export function registerKingSlimeDefeatCooldown(
+  world: WorldState,
+  originVillageId?: string | null
+): void {
+  world.kingSlimeCooldownUntilDay = world.time.totalDays + KING_SLIME_COOLDOWN_DAYS;
+  if (originVillageId && world.slimeFields?.[originVillageId]) {
+    world.slimeFields[originVillageId].kills = Math.floor(
+      Math.max(0, world.slimeFields[originVillageId].kills) / 2
+    );
+  }
+}
+
+interface MonsterCombatContribution {
+  damage: number;
+  effectiveHealed: number;
+  lastSec: number;
+}
+
+const monsterCombatParticipants = new WeakMap<Monster, Map<string, MonsterCombatContribution>>();
+const slimeFieldIdleThrottleAccum = new WeakMap<Monster, number>();
+
+export function recordMonsterCombatDamage(
+  world: WorldState,
+  monster: Monster,
+  attacker: Agent,
+  damage: number
+): void {
+  if (!attacker.alive || attacker.species !== 'human' || damage <= 0) return;
+  let map = monsterCombatParticipants.get(monster);
+  if (!map) {
+    map = new Map<string, MonsterCombatContribution>();
+    monsterCombatParticipants.set(monster, map);
+  }
+  const nowSec = world.elapsedRealSeconds ?? 0;
+  const prev = map.get(attacker.id) ?? { damage: 0, effectiveHealed: 0, lastSec: nowSec };
+  prev.damage += damage;
+  prev.lastSec = nowSec;
+  map.set(attacker.id, prev);
+}
+
+/**
+ * Registra cura efetiva aplicada a um combatente que atingiu um monstro nos últimos 15s,
+ * habilitando participação legítima no XP em grupo.
+ */
+export function recordMonsterCombatHeal(
+  world: WorldState,
+  healer: Agent,
+  patient: Agent,
+  effectiveHealed: number
+): void {
+  if (!healer.alive || healer.species !== 'human' || patient.species !== 'human' || effectiveHealed <= 0) {
+    return;
+  }
+  const monsters = world.monsters;
+  if (!Array.isArray(monsters) || monsters.length === 0) return;
+  const nowSec = world.elapsedRealSeconds ?? 0;
+  for (let i = 0; i < monsters.length; i++) {
+    const m = monsters[i];
+    if (m.state === 'dead' || m.hp <= 0) continue;
+    const map = monsterCombatParticipants.get(m);
+    if (!map) continue;
+    const patientEntry = map.get(patient.id);
+    if (!patientEntry || patientEntry.damage <= 0 || nowSec - patientEntry.lastSec > 15) continue;
+    const healerEntry = map.get(healer.id) ?? { damage: 0, effectiveHealed: 0, lastSec: nowSec };
+    healerEntry.effectiveHealed += effectiveHealed;
+    healerEntry.lastSec = nowSec;
+    map.set(healer.id, healerEntry);
+  }
+}
+
+export function resetMonsterCombatParticipants(monster: Monster): void {
+  monsterCombatParticipants.delete(monster);
 }
 
 export function createMonsterEntity(
@@ -1272,15 +1403,23 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
 
   // 3. Patrulhas errantes Tier 1–2 (Slimes, Lobos, Aranhas e Esqueletos — individuais e duplas)
   // espalhadas pelos 8 chunks periféricos respeitando teto global e mantendo (1,1) 100% livre (v0.19.5)
-  const existingRoamers = world.monsters.filter((m) => m.state !== 'dead' && !m.dungeonId);
+  const existingRoamers = world.monsters.filter(
+    (m) => m.state !== 'dead' && !m.dungeonId && !m.slimeFieldVillageId
+  );
   const maxRoamers = getMaxRoamingMonsters(world);
   if (existingRoamers.length < 6) {
     const addedRoamers = populateRoamingTier12Patrols(world, rng, maxRoamers);
     if (addedRoamers > 0) mutated = true;
   }
 
-  // 3b. Acampamento Goblin periférico (v0.19.5 — idempotente para novos mundos e saves antigos)
+  // 3a. Acampamento Goblin periférico (v0.19.5 — idempotente para novos mundos e saves antigos)
   if (hydrateGoblinCamps(world, rng)) {
+    mutated = true;
+  }
+
+  // 3b. Campos de Slimes dedicados por vila ativa (orçamento próprio fora de MAX_ROAMING_MONSTERS;
+  // RNG determinístico isolado para preservar posições de acampamentos/biomas em seeds existentes)
+  if (ensureSlimeFields(world, createRng((world.seed ^ 0x511a3f27) >>> 0)) > 0) {
     mutated = true;
   }
 
@@ -1532,6 +1671,23 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
 export const MAX_GLOBAL_LOOT_POUCHES = 28;
 export const LOOT_POUCH_EXPIRE_DAYS = 3;
 
+export function isProtectedLootPouch(pouch: LootPouch): boolean {
+  if (pouch.neverExpires) return true;
+  if (pouch.rarity === 'Único' || pouch.craftedItem?.rarity === 'Único') return true;
+  if (pouch.specialItem) return true;
+  if (pouch.tornMap) return true;
+  const extra = pouch as unknown as Record<string, unknown>;
+  if (
+    Boolean(extra.relic) ||
+    Boolean(extra.uniqueItem) ||
+    Boolean(extra.questItem) ||
+    Boolean(extra.missionItem)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function spawnLootPouch(
   world: WorldState,
   params: {
@@ -1553,19 +1709,23 @@ export function spawnLootPouch(
     world.lootPouches = [];
   }
 
-  // Enforça teto global (25–30) removendo primeiro saquinhos antigos de baixa raridade (jamais apaga Únicos)
+  // Enforça teto global (28) removendo primeiro bolsinhas comuns/não protegidas;
+  // jamais descarta bolsinhas com Item Único, Relíquia ou item de missão enquanto houver comuns.
   while (world.lootPouches.length >= MAX_GLOBAL_LOOT_POUCHES) {
-    const lowIdx = world.lootPouches.findIndex((p) => !p.neverExpires && (!p.isHighRarity || p.claimed));
+    const lowIdx = world.lootPouches.findIndex(
+      (p) => !isProtectedLootPouch(p) && (!p.isHighRarity || p.claimed)
+    );
     if (lowIdx >= 0) {
       world.lootPouches.splice(lowIdx, 1);
-    } else {
-      const nonUniqueIdx = world.lootPouches.findIndex((p) => !p.neverExpires);
-      if (nonUniqueIdx >= 0) {
-        world.lootPouches.splice(nonUniqueIdx, 1);
-      } else {
-        world.lootPouches.shift();
-      }
+      continue;
     }
+    const nonProtectedIdx = world.lootPouches.findIndex((p) => !isProtectedLootPouch(p));
+    if (nonProtectedIdx >= 0) {
+      world.lootPouches.splice(nonProtectedIdx, 1);
+      continue;
+    }
+    // Todas as bolsinhas existentes contêm itens protegidos (Único/Relíquia/missão): nunca apaga!
+    break;
   }
 
   const rarity: ItemRarity = params.rarity ?? 'Comum';
@@ -1608,6 +1768,127 @@ export function spawnLootPouch(
   };
   world.lootPouches.push(pouch);
   return pouch;
+}
+
+/**
+ * Devolve EXATAMENTE UMA VEZ em `loot_pouch` no chão todos os itens valiosos (Únicos, Lendários,
+ * Raros, T3) e Relíquias carregados ou equipados por um goblin/hobgoblin ou bandido ao morrer.
+ * Limpa atomicamente o inventário do morto antes de gerar as bolsinhas (estritamente idempotente).
+ */
+export function dropNpcPreservedValuablesOnDeath(
+  deadAgent: Agent,
+  world: WorldState
+): LootPouch[] {
+  if (deadAgent.species !== 'goblin' && deadAgent.species !== 'bandit') {
+    return [];
+  }
+
+  const craftedMap = new Map<string, CraftedItem>();
+  const addCrafted = (item?: CraftedItem | null) => {
+    if (!item || !isValuableCraftedItem(item)) return;
+    if (!craftedMap.has(item.id)) {
+      craftedMap.set(item.id, {
+        ...item,
+        bonuses: { ...item.bonuses },
+        requirements: { ...item.requirements },
+      });
+    }
+  };
+
+  if (deadAgent.equippedValuableItems) {
+    addCrafted(deadAgent.equippedValuableItems.weapon);
+    addCrafted(deadAgent.equippedValuableItems.armor);
+    addCrafted(deadAgent.equippedValuableItems.shield);
+  }
+  if (Array.isArray(deadAgent.storedValuableItems)) {
+    for (const item of deadAgent.storedValuableItems) {
+      addCrafted(item);
+    }
+  }
+  if (deadAgent.bag?.spareCraftedItem && isValuableCraftedItem(deadAgent.bag.spareCraftedItem)) {
+    addCrafted(deadAgent.bag.spareCraftedItem);
+  }
+
+  const relicMap = new Map<string, SpecialItem>();
+  const addRelic = (relic?: SpecialItem | null) => {
+    if (!relic || relic.id.startsWith('eff_')) return;
+    if (!relicMap.has(relic.id)) {
+      relicMap.set(relic.id, { ...relic });
+    }
+  };
+
+  if (deadAgent.equipment?.specialItem && !deadAgent.equipment.specialItem.id.startsWith('eff_')) {
+    addRelic(deadAgent.equipment.specialItem);
+  }
+  if (Array.isArray(deadAgent.storedRelics)) {
+    for (const relic of deadAgent.storedRelics) {
+      addRelic(relic);
+    }
+  }
+  if (deadAgent.bag?.spareRelic && !deadAgent.bag.spareRelic.id.startsWith('eff_')) {
+    addRelic(deadAgent.bag.spareRelic);
+  }
+
+  // Limpeza atômica ANTES de spawnar as bolsinhas — garante zero duplicação
+  deadAgent.equippedValuableItems = undefined;
+  deadAgent.storedValuableItems = undefined;
+  deadAgent.storedRelics = undefined;
+  if (deadAgent.equipment?.specialItem && !deadAgent.equipment.specialItem.id.startsWith('eff_')) {
+    deadAgent.equipment.specialItem = null;
+  }
+  if (deadAgent.bag?.spareCraftedItem && isValuableCraftedItem(deadAgent.bag.spareCraftedItem)) {
+    deadAgent.bag.spareCraftedItem = null;
+  }
+  if (deadAgent.bag?.spareRelic && !deadAgent.bag.spareRelic.id.startsWith('eff_')) {
+    deadAgent.bag.spareRelic = null;
+  }
+
+  const spawned: LootPouch[] = [];
+  let dropIdx = 0;
+
+  for (const item of craftedMap.values()) {
+    const angle = dropIdx * 1.9;
+    const dist = dropIdx === 0 ? 0 : 14;
+    const isUnique =
+      item.rarity === 'Único' ||
+      item.id === UNIQUE_SUNBLADE_ID ||
+      item.recipeId === UNIQUE_SUNBLADE_ID;
+    spawned.push(
+      spawnLootPouch(world, {
+        x: deadAgent.x + Math.cos(angle) * dist,
+        y: deadAgent.y + Math.sin(angle) * dist,
+        coins: 0,
+        dungeonLoot: 0,
+        craftedItem: item,
+        rarity: item.rarity,
+        isHighRarity: isUnique || item.rarity === 'Lendário',
+        neverExpires: isUnique,
+        sourceName: `${deadAgent.name} (${item.name})`,
+      })
+    );
+    dropIdx++;
+  }
+
+  for (const relic of relicMap.values()) {
+    const angle = dropIdx * 1.9;
+    const dist = dropIdx === 0 ? 0 : 14;
+    spawned.push(
+      spawnLootPouch(world, {
+        x: deadAgent.x + Math.cos(angle) * dist,
+        y: deadAgent.y + Math.sin(angle) * dist,
+        coins: 0,
+        dungeonLoot: 0,
+        specialItem: relic,
+        rarity: 'Lendário',
+        isHighRarity: true,
+        neverExpires: true,
+        sourceName: `${deadAgent.name} (${relic.name})`,
+      })
+    );
+    dropIdx++;
+  }
+
+  return spawned;
 }
 
 export function applyCraftedItemToAgent(
@@ -2194,7 +2475,7 @@ export function resolveAgentAttackMonster(
     rng
   );
   if (!implicitDagger) {
-    wearEquipmentDurability(attacker, 'weapon', 1, world);
+    wearEquipmentDurability(attacker, 'weapon', 1, world, { weaponKind: metrics.weapon });
   }
 
   if (isRanged || skill.emitArrowShot) {
@@ -2305,6 +2586,7 @@ export function resolveAgentAttackMonster(
     }
 
     monster.hp = Math.max(0, monster.hp - totalDamage);
+    recordMonsterCombatDamage(world, monster, attacker, totalDamage);
     monster.hitAnimTimer = 0.3;
     monster.aggroTargetId = attacker.id;
     if (monster.state !== 'dead') {
@@ -2489,8 +2771,9 @@ export function handleMonsterDefeated(
     }
   }
 
-  // Passo 6B.1: Mecânica assinatura do Rei Slime — divide-se em 2 Slimes comuns ao morrer
+  // Passo 6B.1 + v0.40.7: Mecânica assinatura do Rei Slime — divide-se em 2 Slimes comuns ao morrer + registra cooldown natural
   if (monster.species === 'king_slime') {
+    registerKingSlimeDefeatCooldown(world, monster.slimeFieldVillageId);
     if (!world.monsters) world.monsters = [];
     const maxGlobal = getMaxGlobalMonsters(world);
     const aliveCount = world.monsters.filter((m) => m.state !== 'dead').length;
@@ -2520,6 +2803,9 @@ export function handleMonsterDefeated(
       splitSlime.homeY = monster.homeY;
       splitSlime.canEnterCentralChunk = monster.canEnterCentralChunk;
       splitSlime.isDivineSummon = monster.isDivineSummon;
+      if (monster.slimeFieldVillageId) {
+        splitSlime.slimeFieldVillageId = monster.slimeFieldVillageId;
+      }
       splitSlime.state = killer && killer.alive ? 'chasing' : 'patrolling';
       splitSlime.aggroTargetId = killer && killer.alive ? killer.id : null;
       world.monsters.push(splitSlime);
@@ -2645,8 +2931,72 @@ export function handleMonsterDefeated(
       sourceName: monster.name,
     });
 
+    // Acumula abates no Campo de Slimes de origem para gatilho natural do Rei Slime
+    if (
+      monster.species === 'slime' &&
+      monster.slimeFieldVillageId &&
+      world.slimeFields?.[monster.slimeFieldVillageId]
+    ) {
+      world.slimeFields[monster.slimeFieldVillageId].kills += 1;
+    }
+
     addMoodMemory(killer, 'combat_victory', world.time.totalDays);
-    grantCharacterXp(killer, spec.xpReward, world, emitEvent);
+
+    // v0.40.7: XP em grupo (45% igualitário / 40% contribuição / 15% golpe final) + decaimento exclusivo de Slime comum
+    const nowSec = world.elapsedRealSeconds ?? 0;
+    const rawMap = monsterCombatParticipants.get(monster);
+    const activeEntries: Array<{ agent: Agent; damage: number; effectiveHealed: number }> = [];
+    if (rawMap && rawMap.size > 0) {
+      for (const [agentId, entry] of rawMap.entries()) {
+        if (nowSec - entry.lastSec > 18) continue;
+        if (entry.damage <= 0 && entry.effectiveHealed <= 0) continue;
+        const ag = world.agents.find((a) => a.id === agentId && a.alive && a.species === 'human');
+        if (ag) {
+          activeEntries.push({
+            agent: ag,
+            damage: entry.damage,
+            effectiveHealed: entry.effectiveHealed,
+          });
+        }
+      }
+    }
+    if (activeEntries.length === 0) {
+      activeEntries.push({ agent: killer, damage: 1, effectiveHealed: 0 });
+    }
+    monsterCombatParticipants.delete(monster);
+
+    const n = activeEntries.length;
+    if (n === 1) {
+      const solo = activeEntries[0].agent;
+      const slimeMult = getSlimeCombatXpMultiplier(solo.level, monster.species);
+      if (slimeMult > 0) {
+        const finalXp = Math.max(1, Math.round(spec.xpReward * slimeMult));
+        grantCharacterXp(solo, finalXp, world, emitEvent);
+      }
+    } else {
+      const pool = Math.round(spec.xpReward * Math.min(1.4, 1 + 0.15 * (n - 1)));
+      const killerInList = activeEntries.some((e) => e.agent.id === killer.id);
+      const equalPool = killerInList ? pool * 0.45 : pool * (45 / 85);
+      const contribPool = killerInList ? pool * 0.4 : pool * (40 / 85);
+      const killerBonusPool = killerInList ? pool * 0.15 : 0;
+      const totalWeight = activeEntries.reduce(
+        (sum, e) => sum + e.damage + e.effectiveHealed * 0.8,
+        0
+      );
+
+      for (const entry of activeEntries) {
+        const weight = entry.damage + entry.effectiveHealed * 0.8;
+        const equalShare = equalPool / n;
+        const contribShare =
+          totalWeight > 0 ? contribPool * (weight / totalWeight) : contribPool / n;
+        const killShare = entry.agent.id === killer.id ? killerBonusPool : 0;
+        const rawShare = equalShare + contribShare + killShare;
+        const slimeMult = getSlimeCombatXpMultiplier(entry.agent.level, monster.species);
+        if (slimeMult <= 0) continue;
+        const finalXp = Math.max(1, Math.round(rawShare * slimeMult));
+        grantCharacterXp(entry.agent, finalXp, world, emitEvent);
+      }
+    }
 
     const biomeName =
       getChunkBiomeAt(monster.x, monster.y, world.map)?.name ?? 'as terras selvagens';
@@ -3221,8 +3571,42 @@ export function stepMonsters(
     // Hibernação leve em névoa: monstros sob Fog of War não explorado e distantes de humanos/caravanas
     // rodam em cadência controlada suave (respeitando divineEyeActive e sem saltos de 1.5s num único frame).
     // Quando chamado via pass dedicado de hibernação espacial (`onlyDistantPassive`), não re-acumula.
+    // v0.40.7: Throttle dedicado mobile (0.35s) para Slimes ociosos de Campo de Slimes sem agentes a <= 340px
     let stepDt = dt;
     if (
+      !onlyDistant &&
+      m.slimeFieldVillageId &&
+      m.species === 'slime' &&
+      !m.aggroTargetId &&
+      m.state === 'patrolling'
+    ) {
+      const wakeRadiusSq = SLIME_FIELD_WAKE_RADIUS * SLIME_FIELD_WAKE_RADIUS;
+      let agentNearby = false;
+      for (let ai = 0; ai < world.agents.length; ai++) {
+        const ag = world.agents[ai];
+        if (!ag.alive) continue;
+        if (ag.species !== 'human' && ag.species !== 'goblin' && ag.species !== 'bandit') continue;
+        const dxA = ag.x - m.x;
+        const dyA = ag.y - m.y;
+        if (dxA * dxA + dyA * dyA <= wakeRadiusSq) {
+          agentNearby = true;
+          break;
+        }
+      }
+      if (!agentNearby) {
+        const accum = (slimeFieldIdleThrottleAccum.get(m) ?? 0) + dt;
+        if (accum < SLIME_FIELD_IDLE_THROTTLE_SEC) {
+          slimeFieldIdleThrottleAccum.set(m, accum);
+          m.vx = 0;
+          m.vy = 0;
+          continue;
+        }
+        slimeFieldIdleThrottleAccum.set(m, 0);
+        stepDt = accum;
+      } else {
+        slimeFieldIdleThrottleAccum.set(m, 0);
+      }
+    } else if (
       !onlyDistant &&
       !world.divineEyeActive &&
       !spec.isBoss &&
@@ -4142,6 +4526,9 @@ export function updateDungeonsDaily(
   // Reposição orgânica suave de patrulhas errantes Tier 1–2 (1–2/dia até o teto global)
   repopulateRoamingMonstersDaily(world, rng);
 
+  // v0.40.7: Reposição diária dos Campos de Slimes por vila + gatilho natural único do Rei Slime
+  repopulateSlimeFieldsDaily(world, rng, emitEvent);
+
   return respawnedCount;
 }
 
@@ -4453,7 +4840,9 @@ export function populateRoamingTier12Patrols(
   maxTotalRoamers = getMaxRoamingMonsters(world)
 ): number {
   if (!Array.isArray(world.monsters)) world.monsters = [];
-  let currentRoamers = world.monsters.filter((m) => m.state !== 'dead' && !m.dungeonId).length;
+  let currentRoamers = world.monsters.filter(
+    (m) => m.state !== 'dead' && !m.dungeonId && !m.slimeFieldVillageId
+  ).length;
   let spawned = 0;
 
   const { cols: gridCols } = getMapGridDims(world.map);
@@ -4515,7 +4904,9 @@ export function repopulateRoamingMonstersDaily(world: WorldState, rng: () => num
   const maxGlobal = getMaxGlobalMonsters(world);
   const maxRoamers = getMaxRoamingMonsters(world);
   const statMult = getWorldRules(world).monsterStatMultiplier;
-  const currentRoamers = world.monsters.filter((m) => m.state !== 'dead' && !m.dungeonId).length;
+  const currentRoamers = world.monsters.filter(
+    (m) => m.state !== 'dead' && !m.dungeonId && !m.slimeFieldVillageId
+  ).length;
   if (currentRoamers >= maxRoamers || world.monsters.length >= maxGlobal) {
     return 0;
   }
@@ -4537,6 +4928,7 @@ export function repopulateRoamingMonstersDaily(world: WorldState, rng: () => num
       (m) =>
         m.state !== 'dead' &&
         !m.dungeonId &&
+        !m.slimeFieldVillageId &&
         m.x >= cLeft &&
         m.x < cLeft + CHUNK_WIDTH &&
         m.y >= cTop &&
@@ -4570,6 +4962,331 @@ export function repopulateRoamingMonstersDaily(world: WorldState, rng: () => num
   }
 
   return added;
+}
+
+function isSlimeFieldSpawnSpotSafe(world: WorldState, x: number, y: number): boolean {
+  if (x < 120 || x > world.map.width - 120 || y < MOUNTAIN_BAND_Y + 90 || y > world.map.height - 120) {
+    return false;
+  }
+  if (isPointInWater(x, y, world.map, 28)) return false;
+  if (isPointInAnyVillageChunk(world, x, y, 24)) return false;
+  for (let i = 0; i < world.agents.length; i++) {
+    const a = world.agents[i];
+    if (!a.alive) continue;
+    if (Math.hypot(a.x - x, a.y - y) < 140) return false;
+  }
+  for (let i = 0; i < world.structures.length; i++) {
+    const s = world.structures[i];
+    if (Math.hypot(s.x - x, s.y - y) < 140) return false;
+  }
+  return true;
+}
+
+function findSlimeFieldSpotNear(
+  world: WorldState,
+  centerX: number,
+  centerY: number,
+  rng: () => number
+): Vec2 | null {
+  const radii = [0, 48, 92, 138, 185, 240];
+  for (let ri = 0; ri < radii.length; ri++) {
+    const r = radii[ri];
+    const steps = r === 0 ? 1 : 10;
+    const baseAngle = rng() * Math.PI * 2;
+    for (let ai = 0; ai < steps; ai++) {
+      const a = baseAngle + (ai / steps) * Math.PI * 2;
+      const cx = Math.round(centerX + Math.cos(a) * r);
+      const cy = Math.round(centerY + Math.sin(a) * r);
+      if (isSlimeFieldSpawnSpotSafe(world, cx, cy)) {
+        return { x: cx, y: cy };
+      }
+    }
+  }
+  return null;
+}
+
+function pickNeighborChunkForSlimeField(
+  world: WorldState,
+  village: WorldState['villages'][number],
+  usedChunkKeys: Set<string>,
+  rng: () => number
+): { col: number; row: number; centerX: number; centerY: number } | null {
+  const { cols, rows } = getMapGridDims(world.map);
+  const vCol = Math.max(0, Math.min(cols - 1, Math.floor(village.centerX / CHUNK_WIDTH)));
+  const vRow = Math.max(0, Math.min(rows - 1, Math.floor(village.centerY / CHUNK_HEIGHT)));
+  const offsets: Array<[number, number]> = [
+    [0, 1],
+    [1, 0],
+    [-1, 0],
+    [0, -1],
+    [1, 1],
+    [-1, 1],
+    [1, -1],
+    [-1, -1],
+  ];
+
+  const tryPick = (allowReuse: boolean): { col: number; row: number; centerX: number; centerY: number } | null => {
+    for (const [dc, dr] of offsets) {
+      const c = vCol + dc;
+      const r = vRow + dr;
+      if (c < 0 || c >= cols || r < 0 || r >= rows) continue;
+      const key = `${c},${r}`;
+      if (!allowReuse && usedChunkKeys.has(key)) continue;
+      const approxX = c * CHUNK_WIDTH + CHUNK_WIDTH * 0.5;
+      const approxY = r * CHUNK_HEIGHT + CHUNK_HEIGHT * 0.5;
+      if (isPointInAnyVillageChunk(world, approxX, approxY, 16)) continue;
+
+      const relX = dc > 0 ? 0.28 : dc < 0 ? 0.72 : 0.5;
+      const relY = dr > 0 ? 0.3 : dr < 0 ? 0.72 : 0.5;
+      const spot = findDryPeripheralSpotInChunk(
+        world,
+        c,
+        r,
+        relX,
+        relY,
+        Math.min(VILLAGE_MONSTER_SAFE_RADIUS, 780),
+        [],
+        rng
+      );
+      if (spot && isSlimeFieldSpawnSpotSafe(world, spot.x, spot.y)) {
+        return { col: c, row: r, centerX: Math.round(spot.x), centerY: Math.round(spot.y) };
+      }
+      const fallback = findSlimeFieldSpotNear(world, approxX, approxY, rng);
+      if (fallback) {
+        return { col: c, row: r, centerX: fallback.x, centerY: fallback.y };
+      }
+    }
+    return null;
+  };
+
+  return tryPick(false) ?? tryPick(true);
+}
+
+/**
+ * v0.40.7: Garante 1 Campo de Slimes em chunk vizinho seguro por vila ativa (alvo 5–6 Slimes),
+ * com orçamento próprio fora de MAX_ROAMING_MONSTERS e respeitando `getMaxGlobalMonsters(world)`.
+ */
+export function ensureSlimeFields(
+  world: WorldState,
+  rng: () => number,
+  options?: { initialPopulate?: boolean }
+): number {
+  if (!Array.isArray(world.monsters)) world.monsters = [];
+  if (!world.slimeFields) world.slimeFields = {};
+  const populate = options?.initialPopulate ?? true;
+
+  const activeVillages = world.villages
+    .filter(
+      (v) =>
+        world.villages.length === 1 ||
+        world.agents.some((a) => a.alive && a.species === 'human' && a.villageId === v.id)
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  const usedChunkKeys = new Set<string>();
+  for (const field of Object.values(world.slimeFields)) {
+    usedChunkKeys.add(`${field.chunkCol},${field.chunkRow}`);
+  }
+
+  let spawnedTotal = 0;
+  const maxGlobal = getMaxGlobalMonsters(world);
+  const statMult = getWorldRules(world).monsterStatMultiplier;
+
+  for (const village of activeVillages) {
+    let field: SlimeFieldState | undefined = world.slimeFields[village.id];
+    if (!field) {
+      const picked = pickNeighborChunkForSlimeField(world, village, usedChunkKeys, rng);
+      if (!picked) continue;
+      field = {
+        villageId: village.id,
+        chunkCol: picked.col,
+        chunkRow: picked.row,
+        centerX: picked.centerX,
+        centerY: picked.centerY,
+        kills: 0,
+        lastRefillDay: world.time.totalDays,
+      };
+      world.slimeFields[village.id] = field;
+      usedChunkKeys.add(`${picked.col},${picked.row}`);
+    }
+
+    if (!populate) continue;
+
+    let aliveInField = world.monsters.filter(
+      (m) =>
+        m.state !== 'dead' &&
+        m.hp > 0 &&
+        m.species === 'slime' &&
+        m.slimeFieldVillageId === village.id
+    ).length;
+
+    const targetCount = SLIME_FIELD_TARGET_MIN + (rng() < 0.5 ? 1 : 0); // 5 ou 6
+    while (aliveInField < targetCount) {
+      const totalAlive = world.monsters.filter((m) => m.state !== 'dead').length;
+      if (totalAlive >= maxGlobal) break;
+      const spot = findSlimeFieldSpotNear(world, field.centerX, field.centerY, rng);
+      if (!spot) break;
+      const slime = createMonsterEntity(
+        `mon_sf_${world.nextId++}`,
+        'slime',
+        spot.x,
+        spot.y,
+        null,
+        rng,
+        statMult
+      );
+      slime.slimeFieldVillageId = village.id;
+      slime.homeX = field.centerX;
+      slime.homeY = field.centerY;
+      slime.leashRadius = 360;
+      world.monsters.push(slime);
+      aliveInField++;
+      spawnedTotal++;
+    }
+  }
+
+  return spawnedTotal;
+}
+
+/**
+ * v0.40.7: Spawn natural único do Rei Slime no Campo de Slimes com mais abates acumulados
+ * (Dia >= 12, kills >= 15, desempate determinístico por villageId, respeitando cooldown de 10 dias).
+ */
+export function trySpawnNaturalKingSlime(
+  world: WorldState,
+  rng: () => number,
+  emitEvent?: EventEmitterFn
+): Monster | null {
+  if (world.time.totalDays < KING_SLIME_MIN_DAY) return null;
+  if (!isKingSlimeNaturalSpawnEligible(world)) return null;
+  if (!world.slimeFields) return null;
+  if (!Array.isArray(world.monsters)) world.monsters = [];
+
+  const maxGlobal = getMaxGlobalMonsters(world);
+  const aliveTotal = world.monsters.filter((m) => m.state !== 'dead').length;
+  if (aliveTotal >= maxGlobal) return null;
+
+  const candidates = Object.values(world.slimeFields)
+    .filter((f) => f.kills >= KING_SLIME_FIELD_KILLS_THRESHOLD)
+    .sort((a, b) => b.kills - a.kills || a.villageId.localeCompare(b.villageId));
+
+  const bestField = candidates[0];
+  if (!bestField) return null;
+
+  const spot = findSlimeFieldSpotNear(world, bestField.centerX, bestField.centerY, rng);
+  if (!spot) return null;
+
+  const king = createMonsterEntity(
+    `mon_king_slime_${world.nextId++}`,
+    'king_slime',
+    spot.x,
+    spot.y,
+    null,
+    rng,
+    getWorldRules(world).monsterStatMultiplier
+  );
+  king.slimeFieldVillageId = bestField.villageId;
+  king.homeX = bestField.centerX;
+  king.homeY = bestField.centerY;
+  king.leashRadius = 420;
+  world.monsters.push(king);
+
+  const villageName =
+    world.villages.find((v) => v.id === bestField.villageId)?.name ?? 'uma aldeia';
+  emitEvent?.(
+    'monster',
+    `Um Rei Slime emergiu no campo gelatinoso próximo a ${villageName} após tantos abates!`,
+    { monsterId: king.id, x: king.x, y: king.y }
+  );
+  return king;
+}
+
+/**
+ * v0.40.7: Reposição diária suave por campo (1–2 Slimes/dia até 5–6) + verificação natural do Rei Slime.
+ */
+export function repopulateSlimeFieldsDaily(
+  world: WorldState,
+  rng: () => number,
+  emitEvent?: EventEmitterFn
+): number {
+  ensureSlimeFields(world, rng, { initialPopulate: false });
+  if (!world.slimeFields || !Array.isArray(world.monsters)) return 0;
+
+  const maxGlobal = getMaxGlobalMonsters(world);
+  const statMult = getWorldRules(world).monsterStatMultiplier;
+  let addedTotal = 0;
+
+  const activeVillageIds = new Set(
+    world.villages
+      .filter(
+        (v) =>
+          world.villages.length === 1 ||
+          world.agents.some((a) => a.alive && a.species === 'human' && a.villageId === v.id)
+      )
+      .map((v) => v.id)
+  );
+
+  const orderedFields = Object.values(world.slimeFields).sort((a, b) =>
+    a.villageId.localeCompare(b.villageId)
+  );
+
+  for (const field of orderedFields) {
+    if (!activeVillageIds.has(field.villageId)) continue;
+    const aliveInField = world.monsters.filter(
+      (m) =>
+        m.state !== 'dead' &&
+        m.hp > 0 &&
+        m.species === 'slime' &&
+        m.slimeFieldVillageId === field.villageId
+    ).length;
+
+    if (aliveInField >= SLIME_FIELD_TARGET_MAX) continue;
+    const dailyQuota = Math.min(
+      1 + (rng() < 0.5 ? 1 : 0),
+      SLIME_FIELD_TARGET_MAX - aliveInField
+    );
+
+    let spawnedHere = 0;
+    for (let k = 0; k < dailyQuota; k++) {
+      const aliveTotal = world.monsters.filter((m) => m.state !== 'dead').length;
+      if (aliveTotal >= maxGlobal) break;
+      const spot = findSlimeFieldSpotNear(world, field.centerX, field.centerY, rng);
+      if (!spot) break;
+      const slime = createMonsterEntity(
+        `mon_sf_${world.nextId++}`,
+        'slime',
+        spot.x,
+        spot.y,
+        null,
+        rng,
+        statMult
+      );
+      slime.slimeFieldVillageId = field.villageId;
+      slime.homeX = field.centerX;
+      slime.homeY = field.centerY;
+      slime.leashRadius = 360;
+      world.monsters.push(slime);
+      spawnedHere++;
+      addedTotal++;
+    }
+    if (spawnedHere > 0) {
+      field.lastRefillDay = world.time.totalDays;
+    }
+  }
+
+  trySpawnNaturalKingSlime(world, rng, emitEvent);
+  return addedTotal;
+}
+
+/**
+ * v0.40.7: Filtro de roteamento por nível para exploração/treino.
+ * Veteranos Nv. 4+ ignoram Slimes comuns — sempre cedendo à autodefesa e nunca ignorando o Rei Slime.
+ */
+export function shouldIgnoreMonsterForExploration(agent: Agent, monster: Monster): boolean {
+  if (monster.species === 'king_slime') return false;
+  if (monster.aggroTargetId === agent.id) return false;
+  if (monster.species === 'slime' && (agent.level ?? 1) >= 4) return true;
+  return false;
 }
 
 /**
@@ -4634,14 +5351,41 @@ export function pickExplorationTarget(
     };
   }
 
-  // 2. Monstro vivo de Tier compatível mais próximo
-  let bestMonster: { m: Monster; dist: number } | null = null;
+  // 2. Monstro vivo de Tier compatível priorizado por nível do agente (v0.40.7)
+  // Nv. 1–2 priorizam Slimes/T1 (e campo próprio da vila); Nv. 3 migram para T2/Lobos; Nv. 4+ ignoram Slimes comuns (nunca Rei Slime).
+  const agentLvl = agent.level ?? 1;
+  let bestMonster: { m: Monster; score: number } | null = null;
   for (const m of monsters) {
     if (m.state === 'dead' || m.hp <= 0) continue;
     if (m.dangerTier > combatTier) continue;
+    if (shouldIgnoreMonsterForExploration(agent, m)) continue;
     const dist = Math.hypot(m.x - agent.x, m.y - agent.y);
-    if (dist < 2300 && (!bestMonster || dist < bestMonster.dist)) {
-      bestMonster = { m, dist };
+    if (dist >= 2300) continue;
+
+    let priorityOffset = 0;
+    if (agentLvl <= 2) {
+      if (m.species === 'slime') {
+        priorityOffset -= m.slimeFieldVillageId === agent.villageId ? 900 : 350;
+      } else if (m.dangerTier === 1) {
+        priorityOffset -= 120;
+      }
+      // Evita empurrar novato para campo de slimes de outra vila distante
+      if (m.slimeFieldVillageId && m.slimeFieldVillageId !== agent.villageId) {
+        priorityOffset += 650;
+      }
+    } else if (agentLvl === 3) {
+      if (m.species === 'slime') {
+        priorityOffset += 750;
+      } else if (m.dangerTier === 2 || m.species === 'wolf') {
+        priorityOffset -= 450;
+      }
+    } else if (m.species === 'king_slime') {
+      priorityOffset -= 500;
+    }
+
+    const score = dist + priorityOffset;
+    if (!bestMonster || score < bestMonster.score) {
+      bestMonster = { m, score };
     }
   }
   if (bestMonster) {

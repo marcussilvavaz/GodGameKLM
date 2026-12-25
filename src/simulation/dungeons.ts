@@ -61,6 +61,10 @@ import { getAgentVillage, pushVillageHistory } from './villages';
 import { addClanHistoryMilestone, getClanById } from './clans';
 import { computeGuildRankForAgent, handleGuildPartyMemberLoss } from './guild';
 import {
+  isKingSlimeNaturalSpawnEligible,
+  registerKingSlimeDefeatCooldown,
+} from './monsters';
+import {
   applyPoisonOrToxicResistance,
   resetRelentlessEndurance,
   tryTriggerRelentlessEndurance,
@@ -183,18 +187,28 @@ function pickBossForThemeAndFloor(
 function pickEliteForThemeAndFloor(
   themeSpec: DungeonThemeSpec,
   floor: number,
-  rng: () => number
+  rng: () => number,
+  allowKingSlime = true
 ): MonsterSpecies {
+  const filteredPool = allowKingSlime
+    ? themeSpec.elitePool
+    : themeSpec.elitePool.filter((sp) => sp !== 'king_slime');
+  const safePool = filteredPool.length > 0 ? filteredPool : themeSpec.elitePool;
+
+  let picked: MonsterSpecies;
   if (themeSpec.theme === 'toxic_pit') {
-    return floor >= 15 && rng() < 0.5 ? 'green_hag' : 'shambling_mound';
+    picked = floor >= 15 && rng() < 0.5 ? 'green_hag' : 'shambling_mound';
+  } else if (themeSpec.theme === 'spider_den' && floor % 5 === 0) {
+    picked = rng() < 0.65 ? 'drider' : 'spider_matriarch';
+  } else if (themeSpec.theme === 'volcanic_cavern' && floor % 5 === 0) {
+    picked = rng() < 0.65 ? 'salamander' : 'golem';
+  } else {
+    picked = safePool[Math.floor(rng() * safePool.length)];
   }
-  if (themeSpec.theme === 'spider_den' && floor % 5 === 0) {
-    return rng() < 0.65 ? 'drider' : 'spider_matriarch';
+  if (!allowKingSlime && picked === 'king_slime') {
+    return safePool[Math.floor(rng() * safePool.length)];
   }
-  if (themeSpec.theme === 'volcanic_cavern' && floor % 5 === 0) {
-    return rng() < 0.65 ? 'salamander' : 'golem';
-  }
-  return themeSpec.elitePool[Math.floor(rng() * themeSpec.elitePool.length)];
+  return picked;
 }
 
 export type DungeonEventEmitter = (
@@ -547,8 +561,10 @@ function markPotionUsedInRoom(run: ActiveDungeonRun, agentId: string): void {
 export function generateCurrentDungeonRoom(
   run: ActiveDungeonRun,
   preserveExistingMonsters = false,
-  statMultiplier = 1
+  statMultiplier = 1,
+  options?: { allowKingSlime?: boolean }
 ): void {
+  const allowKingSlime = options?.allowKingSlime ?? true;
   const themeSpec = DUNGEON_THEME_CATALOG[run.theme];
   const roomSeed = (run.seed ^ (run.floor * 7919) ^ ((run.roomIndex + 1) * 104729)) >>> 0;
   const rng = createRng(roomSeed || 1337);
@@ -647,7 +663,7 @@ export function generateCurrentDungeonRoom(
     const leaderSpecies =
       roomKind === 'boss'
         ? pickBossForThemeAndFloor(themeSpec, run.floor, rng)
-        : pickEliteForThemeAndFloor(themeSpec, run.floor, rng);
+        : pickEliteForThemeAndFloor(themeSpec, run.floor, rng, allowKingSlime);
     const scaled = scaleDungeonMonsterStats(leaderSpecies, run.floor, {
       isBoss: roomKind === 'boss',
       isElite: roomKind === 'elite',
@@ -787,7 +803,9 @@ export function startDungeonRun(
     roomMonsters: [],
   };
 
-  generateCurrentDungeonRoom(run, false, getWorldRules(world).monsterStatMultiplier);
+  generateCurrentDungeonRoom(run, false, getWorldRules(world).monsterStatMultiplier, {
+    allowKingSlime: isKingSlimeNaturalSpawnEligible(world),
+  });
 
   dungeon.activeRunId = run.id;
   recordDungeonFloorVisited(world, theme, startFloor, dungeon);
@@ -1426,9 +1444,10 @@ function advanceDungeonRoomOrFloor(
   emitEvent?: DungeonEventEmitter
 ): void {
   const statMult = getWorldRules(world).monsterStatMultiplier;
+  const allowKingSlime = isKingSlimeNaturalSpawnEligible(world);
   if (run.roomIndex + 1 < run.totalRooms) {
     run.roomIndex += 1;
-    generateCurrentDungeonRoom(run, false, statMult);
+    generateCurrentDungeonRoom(run, false, statMult, { allowKingSlime });
     return;
   }
 
@@ -1447,7 +1466,7 @@ function advanceDungeonRoomOrFloor(
       m.actionLabel = `Andar ${run.floor} · ${DUNGEON_THEME_CATALOG[run.theme].name}`;
     }
   }
-  generateCurrentDungeonRoom(run, false, statMult);
+  generateCurrentDungeonRoom(run, false, statMult, { allowKingSlime });
 
   const prevThemeRecord = world.deepestFloorByTheme?.[run.theme] ?? 0;
   const isMilestoneFive = run.floor % 5 === 0;
@@ -1527,7 +1546,9 @@ export function stepDungeonRuns(
       run.roomPositions = buildTransientRoomPositions(run);
     }
     if (!run.roomKind) {
-      generateCurrentDungeonRoom(run, true, getWorldRules(world).monsterStatMultiplier);
+      generateCurrentDungeonRoom(run, true, getWorldRules(world).monsterStatMultiplier, {
+        allowKingSlime: isKingSlimeNaturalSpawnEligible(world),
+      });
     }
 
     // Drena timers divinos transitórios
@@ -1684,7 +1705,9 @@ export function stepDungeonRuns(
             m.dungeonFloor = run.floor;
             m.actionLabel = `Andar ${run.floor} · ${DUNGEON_THEME_CATALOG[run.theme].name}`;
           }
-          generateCurrentDungeonRoom(run, false, getWorldRules(world).monsterStatMultiplier);
+          generateCurrentDungeonRoom(run, false, getWorldRules(world).monsterStatMultiplier, {
+            allowKingSlime: isKingSlimeNaturalSpawnEligible(world),
+          });
         }
       }
       continue;
@@ -1808,7 +1831,7 @@ export function stepDungeonRuns(
         },
         rng
       );
-      wearEquipmentDurability(hero, 'weapon', 1, world);
+      wearEquipmentDurability(hero, 'weapon', 1, world, { weaponKind: metrics.weapon });
 
       const swiftBonus = metrics.specialEffect === 'swift' ? 0.15 : 0;
       hero.combatCooldown = Math.max(0.85, (hero.guildClass === 'Arqueiro' ? 1.35 : 1.45) - swiftBonus);
@@ -1906,6 +1929,9 @@ export function stepDungeonRuns(
 
         if (target.hp <= 0) {
           awardRoomMonsterKillLoot(run, target, hero, rng);
+          if (target.species === 'king_slime') {
+            registerKingSlimeDefeatCooldown(world);
+          }
           // Arquétipo `explode_on_death` (ex.: Magmin explode em 1d4 de fogo ao morrer, respeitando DR e resistência)
           if (targetSpec.explodeDie && targetSpec.explodeDie > 0) {
             const rawExp = rollDie(targetSpec.explodeDie, rng);

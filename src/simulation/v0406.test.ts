@@ -541,13 +541,13 @@ test('v0.40.6: goblins catadores ignoram equipamento, material, relíquia, item 
   assert.equal(isLootPouchEligibleForGoblin({ ...basePouch }), true, 'Bolsinha comum só de moedas é elegível');
   assert.equal(
     isLootPouchEligibleForGoblin({ ...basePouch, craftedItem: makeCraftedEquipment('eq1', 'weapon', 'Espada de Ferro') }),
-    false,
-    'Equipamento deve ser protegido de goblins'
+    true,
+    'Equipamento é elegível na v0.40.7 (equipado/preservado pelo goblin sem virar sucata)'
   );
   assert.equal(
     isLootPouchEligibleForGoblin({ ...basePouch, materials: { ironOre: 2 } }),
-    false,
-    'Material deve ser protegido de goblins'
+    true,
+    'Material comum é elegível na v0.40.7'
   );
   assert.equal(
     isLootPouchEligibleForGoblin({
@@ -559,23 +559,18 @@ test('v0.40.6: goblins catadores ignoram equipamento, material, relíquia, item 
         weaponKind: 'sword',
       },
     }),
-    false,
-    'Relíquia (specialItem) deve ser protegida de goblins'
+    true,
+    'Relíquia (specialItem) é elegível na v0.40.7 para equipagem real e ascensão goblin'
   );
   assert.equal(
-    isLootPouchEligibleForGoblin({ ...basePouch, rarity: 'Único' }),
-    false,
-    'Item de raridade Único deve ser protegido de goblins'
-  );
-  assert.equal(
-    isLootPouchEligibleForGoblin({ ...basePouch, neverExpires: true }),
-    false,
-    'Bolsinha neverExpires deve ser protegida de goblins'
+    isLootPouchEligibleForGoblin({ ...basePouch, rarity: 'Único', neverExpires: true }),
+    true,
+    'Item Único (even neverExpires) é elegível na v0.40.7 sem ser destruído'
   );
   assert.equal(
     isLootPouchEligibleForGoblin({ ...basePouch, tornMap: true }),
     false,
-    'Item de missão / mapa rasgado (tornMap) deve ser protegido de goblins'
+    'Item de missão / mapa rasgado (tornMap) continua estritamente protegido de goblins'
   );
   assert.equal(
     isLootPouchEligibleForGoblin({
@@ -583,10 +578,20 @@ test('v0.40.6: goblins catadores ignoram equipamento, material, relíquia, item 
       questItem: 'Selo Antigo',
     } as LootPouch),
     false,
-    'Campo defensivo questItem deve ser protegido de goblins'
+    'Campo defensivo questItem continua estritamente protegido de goblins'
+  );
+  assert.equal(
+    isLootPouchEligibleForGoblin({
+      ...basePouch,
+      rarity: 'Único',
+      neverExpires: true,
+      tornMap: true,
+    }),
+    false,
+    'Bolsinha mista (item valioso + item de missão) deve ser ignorada por inteiro'
   );
 
-  // Simulação real: catador no acampamento ignora todas as bolsinhas protegidas e coleta só a comum
+  // Simulação real: catador no acampamento ignora bolsinha de missão e coleta a comum normalmente
   const world = createWorldState(40620);
   clearNonEssentialWorldHazards(world);
   const village = world.villages[0];
@@ -600,46 +605,19 @@ test('v0.40.6: goblins catadores ignoram equipamento, material, relíquia, item 
   scavenger.goblinRaidState = 'idle';
   world.agents = [scavenger];
 
-  const pEquip = spawnLootPouch(world, {
-    x: camp.centerX + 20,
-    y: camp.centerY,
-    coins: 5,
-    craftedItem: makeCraftedEquipment('eq_g1', 'armor', 'Armadura Protegida'),
-  });
-  const pMat = spawnLootPouch(world, {
-    x: camp.centerX + 20,
-    y: camp.centerY + 10,
-    coins: 5,
-    materials: { ironOre: 3 },
-  });
-  const pRelic = spawnLootPouch(world, {
-    x: camp.centerX + 20,
-    y: camp.centerY - 10,
-    coins: 5,
-    specialItem: { id: 'rel_g1', name: 'Relíquia Antiga', effect: 'lifesteal', weaponKind: 'sword' },
-  });
-  const pUnique = spawnLootPouch(world, {
-    x: camp.centerX - 20,
-    y: camp.centerY,
-    coins: 5,
-    rarity: 'Único',
-    neverExpires: true,
-  });
   const pMission = spawnLootPouch(world, {
     x: camp.centerX - 20,
     y: camp.centerY + 10,
     coins: 5,
+    rarity: 'Único',
+    neverExpires: true,
   });
   pMission.tornMap = true;
 
   for (let i = 0; i < 12; i++) {
     stepGoblinWorld(world, 0.25, rng);
   }
-  assert.equal(pEquip.claimed, false, 'Catador no acampamento não pode pegar equipamento');
-  assert.equal(pMat.claimed, false, 'Catador no acampamento não pode pegar material');
-  assert.equal(pRelic.claimed, false, 'Catador no acampamento não pode pegar relíquia');
-  assert.equal(pUnique.claimed, false, 'Catador no acampamento não pode pegar item único');
-  assert.equal(pMission.claimed, false, 'Catador no acampamento não pode pegar item de missão');
+  assert.equal(pMission.claimed, false, 'Catador no acampamento não pode pegar bolsinha com item de missão');
 
   // Agora coloca uma bolsinha comum só de moedas -> catador coleta normalmente
   const pCommon = spawnLootPouch(world, {
@@ -653,7 +631,7 @@ test('v0.40.6: goblins catadores ignoram equipamento, material, relíquia, item 
   }
   assert.equal(pCommon.claimed, true, 'Catador goblin deve continuar coletando bolsinha comum só de moedas');
 
-  // Simulação real durante RAID: catador em raid também respeita a proteção
+  // Simulação real durante RAID: catador em raid também respeita bloqueio de item de missão
   scavenger.x = village.centerX + 40;
   scavenger.y = village.centerY + 40;
   scavenger.goblinRaidState = 'raiding';
@@ -672,16 +650,17 @@ test('v0.40.6: goblins catadores ignoram equipamento, material, relíquia, item 
     alertedVillage: true,
   };
   world.lootPouches = [];
-  const pRaidProtected = spawnLootPouch(world, {
+  const pRaidMission = spawnLootPouch(world, {
     x: scavenger.x + 15,
     y: scavenger.y,
     coins: 8,
     materials: { arcaneCrystal: 1 },
   });
+  pRaidMission.tornMap = true;
   for (let i = 0; i < 8; i++) {
     stepGoblinWorld(world, 0.2, rng);
   }
-  assert.equal(pRaidProtected.claimed, false, 'Catador goblin em raid não pode pegar bolsinha com material');
+  assert.equal(pRaidMission.claimed, false, 'Catador goblin em raid não pode pegar bolsinha de missão');
 });
 
 // ============================================================================

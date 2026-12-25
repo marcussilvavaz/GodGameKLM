@@ -98,7 +98,7 @@ export const MONSTER_CATALOG: Record<MonsterSpecies, MonsterCatalogEntry> = {
     aggroRadius: 110,
     leashRadius: 450,
     canFlee: true,
-    xpReward: 15,
+    xpReward: 7,
     minCoins: 2,
     maxCoins: 4,
     peltDrop: 0,

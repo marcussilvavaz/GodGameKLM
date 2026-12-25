@@ -15,8 +15,12 @@ import type {
   GuildClass,
   InnateTrait,
   LifeStage,
+  LootPouch,
   Monster,
+  MonsterSpecies,
+  Profession,
   ShieldKind,
+  SpecialItem,
   SurfaceCombatVfxCue,
   SurfaceCombatVfxKind,
   VisualEffectCue,
@@ -571,19 +575,146 @@ export function getAgentMagicPowerBonus(
   return Math.max(0, Math.min(0.6, itemMagic + setMagic));
 }
 
+const AFFINITY_EXPERIENTE_XP = 120;
+const AFFINITY_MESTRE_XP = 360;
+export const MASTER_WEAPON_DURABILITY_SAVE_RATE = 0.3;
+
+export const PROFESSION_WEAPON_AFFINITY: Record<
+  Exclude<Profession, 'Sobrevivente'>,
+  readonly WeaponKind[]
+> = {
+  Construtor: ['greataxe'],
+  Ferreiro: ['mace', 'sword'],
+  Caçador: ['bow', 'crossbow', 'spear'],
+  Fazendeiro: ['spear'],
+  Pescador: ['spear'],
+  Curandeiro: ['staff'],
+  Mercador: ['dagger'],
+};
+
+export interface WeaponProfessionAffinityResult {
+  attackBonus: 0 | 1;
+  hasAttackBonus: boolean;
+  hasDurabilityReduction: boolean;
+  matchedProfession: Profession | 'Mago' | null;
+}
+
+function getEffectiveProfessionXpForAffinity(
+  agent: Pick<Agent, 'profession' | 'mastery' | 'masteryXp'> &
+    Partial<Pick<Agent, 'professionMastery'>>,
+  prof: Exclude<Profession, 'Sobrevivente'>
+): number {
+  const stored = Math.max(0, agent.professionMastery?.[prof] ?? 0);
+  if (agent.profession !== prof) return stored;
+  const activeXp = Math.max(0, agent.masteryXp ?? 0);
+  const rankFloor =
+    agent.mastery === 'Mestre'
+      ? AFFINITY_MESTRE_XP
+      : agent.mastery === 'Experiente'
+        ? AFFINITY_EXPERIENTE_XP
+        : 0;
+  return Math.max(stored, activeXp, rankFloor);
+}
+
+/**
+ * v0.40.7: Afinidade de arma por histórico de profissão (estilo D&D, não cumulativa, teto +1).
+ * Experiente (>= 120 XP) em qualquer profissão ligada à arma empunhada concede +1 no acerto;
+ * Mestre (>= 360 XP) mantém +1 no acerto e reduz desgaste de durabilidade (~30%).
+ */
+export function getWeaponProfessionAffinity(
+  agent: Pick<Agent, 'profession' | 'mastery' | 'masteryXp'> &
+    Partial<Pick<Agent, 'professionMastery' | 'guildClass'>>,
+  weaponKind: WeaponKind
+): WeaponProfessionAffinityResult {
+  let bestXp = 0;
+  let matched: Profession | 'Mago' | null = null;
+
+  for (const [profKey, weapons] of Object.entries(PROFESSION_WEAPON_AFFINITY) as Array<
+    [Exclude<Profession, 'Sobrevivente'>, readonly WeaponKind[]]
+  >) {
+    if (!weapons.includes(weaponKind)) continue;
+    const xp = getEffectiveProfessionXpForAffinity(agent, profKey);
+    if (xp > bestXp) {
+      bestXp = xp;
+      matched = profKey;
+    }
+  }
+
+  // Fallback de ofício arcano: Mago da Guilda também pode ter afinidade com cajado a partir de Experiente/Mestre
+  if (weaponKind === 'staff' && agent.guildClass === 'Mago') {
+    const rankXp =
+      agent.mastery === 'Mestre'
+        ? AFFINITY_MESTRE_XP
+        : agent.mastery === 'Experiente'
+          ? AFFINITY_EXPERIENTE_XP
+          : Math.max(0, agent.masteryXp ?? 0);
+    if (rankXp > bestXp) {
+      bestXp = rankXp;
+      matched = 'Mago';
+    }
+  }
+
+  const hasAttackBonus = bestXp >= AFFINITY_EXPERIENTE_XP;
+  const hasDurabilityReduction = bestXp >= AFFINITY_MESTRE_XP;
+  return {
+    attackBonus: hasAttackBonus ? 1 : 0,
+    hasAttackBonus,
+    hasDurabilityReduction,
+    matchedProfession: hasAttackBonus ? matched : null,
+  };
+}
+
+/**
+ * v0.40.7: Decaimento de XP exclusivo contra Slime comum (nunca contra Rei Slime nem contratos).
+ * Nv. 1–2: 1.0× | Nv. 3: 0.5× | Nv. 4: 0.25× | Nv. 5+: 0× (estritamente 0 XP).
+ */
+export function getSlimeCombatXpMultiplier(agentLevel: number, species: MonsterSpecies): number {
+  if (species !== 'slime') return 1;
+  const lvl = Math.max(1, Math.floor(agentLevel || 1));
+  if (lvl <= 2) return 1;
+  if (lvl === 3) return 0.5;
+  if (lvl === 4) return 0.25;
+  return 0;
+}
+
+const masterWeaponWearCreditMap = new WeakMap<Agent, number>();
+
 export function wearEquipmentDurability(
   agent: Agent,
   slot: 'weapon' | 'armor' | 'shield',
   wear = 2,
-  world?: Pick<WorldState, 'rules'> & Partial<Pick<WorldState, 'time'>>
+  world?: Pick<WorldState, 'rules'> & Partial<Pick<WorldState, 'time'>>,
+  options?: { weaponKind?: WeaponKind }
 ): void {
   if (world && !getWorldRules(world).durabilityEnabled) return;
   const eq = agent.equipment;
   if (!eq || wear <= 0) return;
   const timeCtx = world?.time ? { time: world.time } : undefined;
   if (slot === 'weapon' && typeof eq.weaponDurability === 'number') {
+    let effectiveWear = wear;
+    const activeWeaponKind: WeaponKind | undefined =
+      options?.weaponKind ??
+      eq.weaponKind ??
+      (agent.heldItem === 'bow' ||
+      agent.heldItem === 'crossbow' ||
+      agent.heldItem === 'greataxe' ||
+      agent.heldItem === 'staff' ||
+      agent.heldItem === 'sword' ||
+      agent.heldItem === 'mace' ||
+      agent.heldItem === 'dagger' ||
+      agent.heldItem === 'spear'
+        ? agent.heldItem
+        : undefined);
+    if (activeWeaponKind && getWeaponProfessionAffinity(agent, activeWeaponKind).hasDurabilityReduction) {
+      const credit =
+        (masterWeaponWearCreditMap.get(agent) ?? 0) + wear * MASTER_WEAPON_DURABILITY_SAVE_RATE;
+      const savedPoints = Math.floor(credit + 1e-9);
+      masterWeaponWearCreditMap.set(agent, Math.max(0, credit - savedPoints));
+      effectiveWear = Math.max(0, wear - savedPoints);
+      if (effectiveWear <= 0) return;
+    }
     const prev = eq.weaponDurability;
-    const next = Math.max(0, prev - wear);
+    const next = Math.max(0, prev - effectiveWear);
     eq.weaponDurability = next;
     if (next > 0) {
       clearHeirloomBreakFlag(agent, 'weapon');
@@ -2045,8 +2176,8 @@ export function resolveHeroAttackMetrics(
       ? (attacker.stats?.agi ?? 4)
       : (attacker.stats?.vig ?? 4);
   const attrMod = getStatModifier(attrVal);
-  const masteryBonus =
-    attacker.mastery === 'Mestre' ? 2 : attacker.mastery === 'Experiente' ? 1 : 0;
+  const weaponAffinity = getWeaponProfessionAffinity(attacker, weapon);
+  const masteryBonus = weaponAffinity.attackBonus;
   const levelBonus = Math.floor((attacker.level ?? 1) / 2);
 
   const sunbladeEquipped = !isImplicitDagger && isAgentHoldingSunblade(attacker);
@@ -2172,6 +2303,8 @@ export interface AgentCombatBreakdown {
   isTwoHanded: boolean;
   weaponKind: WeaponKind;
   sunbladeEquipped: boolean;
+  hasWeaponAffinity: boolean;
+  hasMasterDurabilityReduction: boolean;
 }
 
 export function getAgentCombatBreakdown(agent: Agent): AgentCombatBreakdown {
@@ -2206,6 +2339,8 @@ export function getAgentCombatBreakdown(agent: Agent): AgentCombatBreakdown {
       : 'VIG';
   const damageFormula = `1d${metrics.baseDie}${metrics.damageBonus >= 0 ? `+${metrics.damageBonus}` : metrics.damageBonus}`;
 
+  const affinityInfo = getWeaponProfessionAffinity(agent, metrics.weapon);
+
   return {
     ac,
     baseAc,
@@ -2231,6 +2366,8 @@ export function getAgentCombatBreakdown(agent: Agent): AgentCombatBreakdown {
     isTwoHanded,
     weaponKind: metrics.weapon,
     sunbladeEquipped: metrics.sunbladeEquipped,
+    hasWeaponAffinity: affinityInfo.hasAttackBonus,
+    hasMasterDurabilityReduction: affinityInfo.hasDurabilityReduction,
   };
 }
 
@@ -2432,7 +2569,7 @@ export function resolveAgentWeaponAttack(
     rng
   );
   if (!implicitDagger) {
-    wearEquipmentDurability(attacker, 'weapon', 1, world);
+    wearEquipmentDurability(attacker, 'weapon', 1, world, { weaponKind: metrics.weapon });
   }
 
   if (metrics.isRanged) {
@@ -2947,4 +3084,245 @@ export function tryCastClericHealingPrayer(
 
   return lowestTarget;
 }
+
+/**
+ * Bloqueia coleta por goblins/bandidos APENAS para bolsinhas já coletadas ou que contenham
+ * item de missão (`tornMap`, `questItem`, `missionItem`). Se a bolsinha misturar item valioso
+ * com item de missão, retorna `true` para ignorar a bolsinha inteira.
+ */
+export function isLootPouchMissionBlocked(pouch: LootPouch): boolean {
+  if (pouch.claimed) return true;
+  if (pouch.tornMap) return true;
+  const extra = pouch as unknown as Record<string, unknown>;
+  if (Boolean(extra.questItem) || Boolean(extra.missionItem)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Identifica equipamentos que nunca podem virar sucata/plunder genérico nas mãos de goblins ou bandidos:
+ * Itens Únicos (ex.: Lâmina Solar), Lendários, Raros ou Tier 3+.
+ */
+export function isValuableCraftedItem(item?: CraftedItem | null): item is CraftedItem {
+  if (!item) return false;
+  return (
+    item.rarity === 'Único' ||
+    item.rarity === 'Lendário' ||
+    item.rarity === 'Raro' ||
+    item.tier === 'iron' ||
+    item.id === UNIQUE_SUNBLADE_ID ||
+    item.recipeId === UNIQUE_SUNBLADE_ID ||
+    item.spriteKey === 'weapon_sunblade'
+  );
+}
+
+/**
+ * Identifica Arma Única capaz de desencadear ascensão de um goblin comum a `hobgoblin`.
+ */
+export function isUniqueOrRelicCraftedWeapon(item?: CraftedItem | null): boolean {
+  if (!item || item.slot !== 'weapon') return false;
+  return (
+    item.rarity === 'Único' ||
+    item.id === UNIQUE_SUNBLADE_ID ||
+    item.recipeId === UNIQUE_SUNBLADE_ID ||
+    item.spriteKey === 'weapon_sunblade'
+  );
+}
+
+function pushStoredValuableItemUnique(npc: Agent, item: CraftedItem): void {
+  if (!Array.isArray(npc.storedValuableItems)) {
+    npc.storedValuableItems = [];
+  }
+  if (!npc.storedValuableItems.some((existing) => existing.id === item.id)) {
+    npc.storedValuableItems.push({
+      ...item,
+      bonuses: { ...item.bonuses },
+      requirements: { ...item.requirements },
+    });
+  }
+}
+
+function pushStoredRelicUnique(npc: Agent, relic: SpecialItem): void {
+  if (relic.id.startsWith('eff_')) return;
+  if (!Array.isArray(npc.storedRelics)) {
+    npc.storedRelics = [];
+  }
+  if (!npc.storedRelics.some((existing) => existing.id === relic.id)) {
+    npc.storedRelics.push({ ...relic });
+  }
+}
+
+/**
+ * Aplica diretamente um `CraftedItem` valioso nos campos `equipment` de um NPC (goblin/bandido),
+ * sem bloquear por proficiência humana e preservando qualquer item valioso anterior em `storedValuableItems`.
+ */
+export function applyNpcValuableCraftedItemToSlot(npc: Agent, item: CraftedItem): boolean {
+  const cloned: CraftedItem = {
+    ...item,
+    bonuses: { ...item.bonuses },
+    requirements: { ...item.requirements },
+  };
+  const eq = (npc.equipment ??= {
+    weaponTier: 'wood',
+    armorTier: 'none',
+    hasShield: false,
+    weaponKind: 'dagger',
+    specialItem: null,
+  });
+
+  if (cloned.slot !== 'weapon' && cloned.slot !== 'armor' && cloned.slot !== 'shield') {
+    pushStoredValuableItemUnique(npc, cloned);
+    return true;
+  }
+
+  npc.equippedValuableItems = npc.equippedValuableItems ?? {};
+
+  if (cloned.slot === 'shield' && isWeaponTwoHanded(eq.weaponKind, eq.weaponTwoHanded)) {
+    // Mantém o escudo valioso preservado no inventário do NPC caso esteja usando arma de 2 mãos
+    pushStoredValuableItemUnique(npc, cloned);
+    return true;
+  }
+
+  const prevInSlot = npc.equippedValuableItems[cloned.slot];
+  if (prevInSlot && prevInSlot.id !== cloned.id) {
+    pushStoredValuableItemUnique(npc, prevInSlot);
+  }
+  npc.equippedValuableItems[cloned.slot] = cloned;
+
+  if (cloned.slot === 'weapon') {
+    const prevWeaponKind = eq.weaponKind;
+    clearEquipmentSlotMetadata(eq, 'weapon');
+    eq.weaponTier = cloned.tier;
+    eq.weaponKind = cloned.weaponKind ?? prevWeaponKind ?? 'sword';
+    const twoHanded = isWeaponTwoHanded(eq.weaponKind, cloned.twoHanded);
+    eq.weaponTwoHanded = twoHanded;
+    eq.weaponDamageDie = cloned.damageDie;
+    if (twoHanded) {
+      if (npc.equippedValuableItems.shield) {
+        pushStoredValuableItemUnique(npc, npc.equippedValuableItems.shield);
+        delete npc.equippedValuableItems.shield;
+      }
+      clearEquipmentSlotMetadata(eq, 'shield');
+    }
+    eq.weaponRarity = cloned.rarity;
+    eq.weaponName = cloned.name;
+    eq.weaponCraftedBy = cloned.craftedByName;
+    eq.weaponDurability = cloned.durability;
+    eq.weaponMaxDurability = cloned.maxDurability;
+    eq.weaponBonuses = { ...cloned.bonuses };
+    eq.weaponRequirements = { ...cloned.requirements };
+    eq.weaponSpriteKey = cloned.spriteKey;
+    eq.weaponHeirloomFrom = cloned.heirloomFromName;
+    if (cloned.specialEffect && (!eq.specialItem || eq.specialItem.id.startsWith('eff_'))) {
+      eq.specialItem = {
+        id: `eff_${cloned.id}`,
+        name: cloned.name,
+        effect: cloned.specialEffect,
+        weaponKind:
+          cloned.weaponKind === 'sword' || cloned.weaponKind === 'dagger' || cloned.weaponKind === 'mace'
+            ? cloned.weaponKind
+            : undefined,
+      };
+    } else if (!cloned.specialEffect && eq.specialItem?.id.startsWith('eff_')) {
+      eq.specialItem = null;
+    }
+    npc.heldItem = eq.weaponKind;
+    syncAgentEquipmentSlots(npc, 'weapon');
+    return true;
+  }
+
+  if (cloned.slot === 'armor') {
+    clearEquipmentSlotMetadata(eq, 'armor');
+    eq.armorTier = cloned.tier;
+    eq.armorCategory = inferArmorCategory(cloned);
+    eq.armorSpriteKey = cloned.spriteKey;
+    eq.armorRarity = cloned.rarity;
+    eq.armorName = cloned.name;
+    eq.armorCraftedBy = cloned.craftedByName;
+    eq.armorDurability = cloned.durability;
+    eq.armorMaxDurability = cloned.maxDurability;
+    eq.armorBonuses = { ...cloned.bonuses };
+    eq.armorRequirements = { ...cloned.requirements };
+    eq.armorHeirloomFrom = cloned.heirloomFromName;
+    syncAgentEquipmentSlots(npc, 'armor');
+    const prevMax = npc.maxHp;
+    const recomputed = computeAgentMaxHp(npc);
+    if (recomputed > prevMax) {
+      npc.maxHp = recomputed;
+      applyAgentHpDelta(npc, recomputed - prevMax);
+    }
+    return true;
+  }
+
+  // Shield
+  clearEquipmentSlotMetadata(eq, 'shield');
+  eq.hasShield = true;
+  eq.shieldKind =
+    cloned.shieldKind ?? (cloned.spriteKey === 'offhand_buckler' ? 'buckler' : 'shield');
+  eq.shieldSpriteKey = cloned.spriteKey ?? 'offhand_shield';
+  eq.shieldRarity = cloned.rarity;
+  eq.shieldName = cloned.name;
+  eq.shieldCraftedBy = cloned.craftedByName;
+  eq.shieldDurability = cloned.durability;
+  eq.shieldMaxDurability = cloned.maxDurability;
+  eq.shieldBonuses = { ...cloned.bonuses };
+  eq.shieldRequirements = { ...cloned.requirements };
+  eq.shieldHeirloomFrom = cloned.heirloomFromName;
+  syncAgentEquipmentSlots(npc, 'shield');
+  return true;
+}
+
+export interface NpcValuableLootResult {
+  equippedCrafted: CraftedItem | null;
+  equippedRelic: SpecialItem | null;
+  triggersGoblinAscension: boolean;
+}
+
+/**
+ * Equipa/armazena de verdade qualquer item valioso (Único, Lendário, Raro, T3) ou Relíquia
+ * presente em uma `LootPouch` coletada por goblin ou bandido, sem jamais destruir ou converter em sucata.
+ */
+export function equipValuableLootOnNpc(npc: Agent, pouch: LootPouch): NpcValuableLootResult {
+  let equippedCrafted: CraftedItem | null = null;
+  let equippedRelic: SpecialItem | null = null;
+
+  if (pouch.craftedItem && isValuableCraftedItem(pouch.craftedItem)) {
+    applyNpcValuableCraftedItemToSlot(npc, pouch.craftedItem);
+    equippedCrafted = {
+      ...pouch.craftedItem,
+      bonuses: { ...pouch.craftedItem.bonuses },
+      requirements: { ...pouch.craftedItem.requirements },
+    };
+  }
+
+  if (pouch.specialItem && !pouch.specialItem.id.startsWith('eff_')) {
+    const eq = (npc.equipment ??= {
+      weaponTier: 'wood',
+      armorTier: 'none',
+      hasShield: false,
+      weaponKind: 'dagger',
+      specialItem: null,
+    });
+    const clonedRelic: SpecialItem = { ...pouch.specialItem };
+    if (eq.specialItem && !eq.specialItem.id.startsWith('eff_') && eq.specialItem.id !== clonedRelic.id) {
+      pushStoredRelicUnique(npc, eq.specialItem);
+    }
+    eq.specialItem = clonedRelic;
+    equippedRelic = clonedRelic;
+  }
+
+  const triggersGoblinAscension = Boolean(
+    npc.species === 'goblin' &&
+      npc.goblinRole !== 'hobgoblin' &&
+      (isUniqueOrRelicCraftedWeapon(equippedCrafted) || Boolean(equippedRelic))
+  );
+
+  return {
+    equippedCrafted,
+    equippedRelic,
+    triggersGoblinAscension,
+  };
+}
+
 

@@ -59,8 +59,8 @@ export interface AmbientViewBounds {
   bottom: number;
 }
 
-const BUTTERFLY_COLORS = ['#F6D46B', '#F4A261', '#E8F1F2', '#F2B5D4'] as const;
-const BIRD_TINTS = ['#5E5042', '#7A5438', '#4A5D6E', '#6B5B4A'] as const;
+const BUTTERFLY_COLORS = ['#FFD84D', '#FF9248', '#F8FAFC', '#F79AC0'] as const;
+const BIRD_TINTS = ['#3F342A', '#6A3E24', '#2E4A62', '#4D3F32'] as const;
 
 /**
  * Cria os pools pré-alocados fixos (zero alocação de array por frame no rAF).
@@ -436,12 +436,14 @@ export function drawAmbientLife(
       }
       if (isPointRevealed && !isPointRevealed(b.x, b.y)) continue;
       const flap = Math.abs(Math.sin(animTime * 12 + b.phase));
-      const wingW = 1.4 + flap * 2.2;
+      const wingW = 2.0 + flap * 2.8;
       ctx.fillStyle = b.color;
       ctx.beginPath();
-      ctx.ellipse(b.x - wingW * 0.55, b.y, wingW, 1.5, -0.25, 0, Math.PI * 2);
-      ctx.ellipse(b.x + wingW * 0.55, b.y, wingW, 1.5, 0.25, 0, Math.PI * 2);
+      ctx.ellipse(b.x - wingW * 0.56, b.y, wingW, 2.05, -0.25, 0, Math.PI * 2);
+      ctx.ellipse(b.x + wingW * 0.56, b.y, wingW, 2.05, 0.25, 0, Math.PI * 2);
       ctx.fill();
+      ctx.fillStyle = '#3B2E22';
+      ctx.fillRect(b.x - 0.55, b.y - 1.3, 1.1, 2.6);
     }
   }
 
@@ -477,18 +479,18 @@ export function drawAmbientLife(
     if (bd.state === 'perched') {
       ctx.fillStyle = bd.tint;
       ctx.beginPath();
-      ctx.ellipse(bd.x, bd.y, 2.8, 1.9, 0, 0, Math.PI * 2);
+      ctx.ellipse(bd.x, bd.y, 3.6, 2.45, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = '#E8B858';
-      ctx.fillRect(bd.x + 2.2, bd.y - 0.6, 1.6, 1.0);
+      ctx.fillStyle = '#F5B82E';
+      ctx.fillRect(bd.x + 2.8, bd.y - 0.75, 2.1, 1.25);
     } else {
-      const wingY = Math.sin(bd.wingPhase) * 3.8;
+      const wingY = Math.sin(bd.wingPhase) * 4.8;
       ctx.strokeStyle = bd.tint;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.9;
       ctx.beginPath();
-      ctx.moveTo(bd.x - 4.8, bd.y + wingY);
-      ctx.quadraticCurveTo(bd.x - 1.8, bd.y - 2.2, bd.x, bd.y);
-      ctx.quadraticCurveTo(bd.x + 1.8, bd.y - 2.2, bd.x + 4.8, bd.y + wingY);
+      ctx.moveTo(bd.x - 6.2, bd.y + wingY);
+      ctx.quadraticCurveTo(bd.x - 2.3, bd.y - 2.7, bd.x, bd.y);
+      ctx.quadraticCurveTo(bd.x + 2.3, bd.y - 2.7, bd.x + 6.2, bd.y + wingY);
       ctx.stroke();
     }
   }

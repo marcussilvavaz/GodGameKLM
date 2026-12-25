@@ -81,12 +81,14 @@ import {
   type NaturalWeatherState,
   type PrayerContextKind,
   type PrayerRequest,
+  type Profession,
   type ProtagonistAlert,
   type ResourceNode,
   type RiverOrientation,
   type Season,
   type ShieldKind,
   type SimulationSpeed,
+  type SlimeFieldState,
   type SpecialItem,
   type StorytellerId,
   type Structure,
@@ -579,6 +581,10 @@ export function sanitizeWorldForSave(
       cleanAgent.vendettaMission.expiresSec > 0
         ? cleanAgent.vendettaMission
         : undefined;
+    const validProfessionMastery = sanitizeProfessionMasteryRecord(cleanAgent.professionMastery);
+    const validEquippedValuables = sanitizeEquippedValuableItems(cleanAgent.equippedValuableItems);
+    const validStoredValuables = sanitizeValuableCraftedItemsArray(cleanAgent.storedValuableItems);
+    const validStoredRelics = sanitizeStoredRelicsArray(cleanAgent.storedRelics);
     return {
       ...cleanAgent,
       diplomaticMission: validDiplomaticMission,
@@ -592,6 +598,13 @@ export function sanitizeWorldForSave(
       ...(cleanBonds ? { bondMemories: cleanBonds } : { bondMemories: undefined }),
       ...(cleanAgent.lifeGoal ? { lifeGoal: cleanAgent.lifeGoal } : { lifeGoal: undefined }),
       ...(cleanNickname ? { nickname: cleanNickname } : { nickname: undefined }),
+      ...(validProfessionMastery ? { professionMastery: validProfessionMastery } : { professionMastery: undefined }),
+      ...(cleanAgent.species === 'goblin' && cleanAgent.goblinRelicAscended
+        ? { goblinRelicAscended: true }
+        : { goblinRelicAscended: undefined }),
+      ...(validEquippedValuables ? { equippedValuableItems: validEquippedValuables } : { equippedValuableItems: undefined }),
+      ...(validStoredValuables ? { storedValuableItems: validStoredValuables } : { storedValuableItems: undefined }),
+      ...(validStoredRelics ? { storedRelics: validStoredRelics } : { storedRelics: undefined }),
     };
   });
 
@@ -979,6 +992,12 @@ export function sanitizeWorldForSave(
     ...(sanitizedPrayers && sanitizedPrayers.length > 0 ? { pendingPrayers: sanitizedPrayers } : {}),
     ...(isFiniteNumber(rawLastPrayerDay) ? { lastPrayerDay: Math.floor(rawLastPrayerDay) } : {}),
     ...(sanitizedLostGodStatues ? { lostGodStatues: sanitizedLostGodStatues } : {}),
+    ...(sanitizeSlimeFieldsRecord(world.slimeFields, villageIdSet)
+      ? { slimeFields: sanitizeSlimeFieldsRecord(world.slimeFields, villageIdSet) }
+      : { slimeFields: undefined }),
+    ...(isFiniteNumber(world.kingSlimeCooldownUntilDay)
+      ? { kingSlimeCooldownUntilDay: Math.floor(world.kingSlimeCooldownUntilDay) }
+      : { kingSlimeCooldownUntilDay: undefined }),
     dangerZones: undefined,
     corpses: [],
     consumedCorpseIds: [],
@@ -988,6 +1007,141 @@ export function sanitizeWorldForSave(
     pendingCombatTexts: [],
     pendingSurfaceVfx: undefined,
   };
+}
+
+const VALID_PROFESSIONS_SET: ReadonlySet<string> = new Set<Profession>([
+  'Sobrevivente',
+  'Caçador',
+  'Pescador',
+  'Construtor',
+  'Fazendeiro',
+  'Curandeiro',
+  'Mercador',
+  'Ferreiro',
+]);
+
+function sanitizeProfessionMasteryRecord(
+  raw: unknown
+): Partial<Record<Profession, number>> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Partial<Record<Profession, number>> = {};
+  let hasAny = false;
+  for (const [k, v] of Object.entries(raw)) {
+    if (k === 'Sobrevivente' || !VALID_PROFESSIONS_SET.has(k)) continue;
+    if (isFiniteNumber(v) && v > 0) {
+      out[k as Profession] = Math.floor(v);
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function sanitizeCraftedItemEntry(raw: unknown): CraftedItem | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.name !== 'string') return null;
+  return raw as unknown as CraftedItem;
+}
+
+function sanitizeEquippedValuableItems(
+  raw: unknown
+): Partial<Record<'weapon' | 'armor' | 'shield', CraftedItem>> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Partial<Record<'weapon' | 'armor' | 'shield', CraftedItem>> = {};
+  let hasAny = false;
+  for (const slot of ['weapon', 'armor', 'shield'] as const) {
+    const item = sanitizeCraftedItemEntry(raw[slot]);
+    if (item) {
+      out[slot] = item;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function sanitizeValuableCraftedItemsArray(raw: unknown): CraftedItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: CraftedItem[] = [];
+  for (const entry of raw) {
+    const item = sanitizeCraftedItemEntry(entry);
+    if (!item || seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeStoredRelicsArray(raw: unknown): SpecialItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: SpecialItem[] = [];
+  for (const entry of raw) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.id !== 'string' ||
+      entry.id.startsWith('eff_') ||
+      typeof entry.name !== 'string' ||
+      seen.has(entry.id)
+    ) {
+      continue;
+    }
+    if (
+      entry.effect !== 'lifesteal' &&
+      entry.effect !== 'fire_damage' &&
+      entry.effect !== 'thorns' &&
+      entry.effect !== 'swift'
+    ) {
+      continue;
+    }
+    seen.add(entry.id);
+    out.push({
+      id: entry.id,
+      name: entry.name,
+      effect: entry.effect,
+      ...(entry.weaponKind === 'sword' ||
+      entry.weaponKind === 'dagger' ||
+      entry.weaponKind === 'mace'
+        ? { weaponKind: entry.weaponKind }
+        : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeSlimeFieldsRecord(
+  raw: unknown,
+  validVillageIds: ReadonlySet<string>,
+  shiftX = 0,
+  shiftY = 0
+): Record<string, SlimeFieldState> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Record<string, SlimeFieldState> = {};
+  let hasAny = false;
+  for (const [key, entry] of Object.entries(raw)) {
+    if (!isRecord(entry)) continue;
+    const villageId = typeof entry.villageId === 'string' ? entry.villageId : key;
+    if (!validVillageIds.has(villageId)) continue;
+    if (
+      !isFiniteNumber(entry.chunkCol) ||
+      !isFiniteNumber(entry.chunkRow) ||
+      !isFiniteNumber(entry.centerX) ||
+      !isFiniteNumber(entry.centerY)
+    ) {
+      continue;
+    }
+    out[villageId] = {
+      villageId,
+      chunkCol: Math.max(0, Math.floor(entry.chunkCol)),
+      chunkRow: Math.max(0, Math.floor(entry.chunkRow)),
+      centerX: Math.round(entry.centerX + shiftX),
+      centerY: Math.round(entry.centerY + shiftY),
+      kills: isFiniteNumber(entry.kills) ? Math.max(0, Math.floor(entry.kills)) : 0,
+      ...(isFiniteNumber(entry.lastRefillDay)
+        ? { lastRefillDay: Math.floor(entry.lastRefillDay) }
+        : {}),
+    };
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
 }
 
 export function buildWorldSaveEnvelope(
@@ -1539,17 +1693,40 @@ function normalizeAgent(
         : 'human'
       : undefined;
 
+  let normalizedProfessionMastery = sanitizeProfessionMasteryRecord(raw.professionMastery);
+  if (
+    !normalizedProfessionMastery &&
+    raw.professionMastery === undefined &&
+    profession !== 'Sobrevivente' &&
+    isFiniteNumber(raw.masteryXp) &&
+    raw.masteryXp > 0
+  ) {
+    // Migração legada (v0.40.7): preserva maestria acumulada na profissão atual em formato esparso
+    normalizedProfessionMastery = { [profession]: Math.floor(raw.masteryXp) };
+    migrated = true;
+  }
+  const normalizedEquippedValuables = sanitizeEquippedValuableItems(raw.equippedValuableItems);
+  const normalizedStoredValuables = sanitizeValuableCraftedItemsArray(raw.storedValuableItems);
+  const normalizedStoredRelics = sanitizeStoredRelicsArray(raw.storedRelics);
+
   const migratedAgent: Agent = {
       ...cleanBase,
       species,
       ...(race ? { race } : {}),
       lifeStage,
       ...(goblinRole ? { goblinRole } : {}),
+      ...(species === 'goblin' && raw.goblinRelicAscended === true
+        ? { goblinRelicAscended: true }
+        : {}),
       ...(goblinCampId ? { goblinCampId } : {}),
       ...(goblinRaidState ? { goblinRaidState } : {}),
       ...(banditCampId ? { banditCampId } : {}),
       ...(banditRole ? { banditRole } : {}),
       ...(banditState ? { banditState } : {}),
+      ...(normalizedProfessionMastery ? { professionMastery: normalizedProfessionMastery } : {}),
+      ...(normalizedEquippedValuables ? { equippedValuableItems: normalizedEquippedValuables } : {}),
+      ...(normalizedStoredValuables ? { storedValuableItems: normalizedStoredValuables } : {}),
+      ...(normalizedStoredRelics ? { storedRelics: normalizedStoredRelics } : {}),
       ...(normalizedDiplomaticMission ? { diplomaticMission: normalizedDiplomaticMission } : {}),
       ...(normalizedVendettaMission ? { vendettaMission: normalizedVendettaMission } : {}),
       gender,
@@ -3074,6 +3251,9 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           : {}),
         ...(rawM.isDivineSummon ? { isDivineSummon: true } : {}),
         ...(rawM.canEnterCentralChunk ? { canEnterCentralChunk: true } : {}),
+        ...(typeof rawM.slimeFieldVillageId === 'string' && rawM.slimeFieldVillageId.trim().length > 0
+          ? { slimeFieldVillageId: rawM.slimeFieldVillageId }
+          : {}),
       });
     }
   } else {
@@ -4307,6 +4487,24 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           }
           return kept.length > 0 ? { lostGodStatues: kept } : {};
         })()
+      : {}),
+    ...(sanitizeSlimeFieldsRecord(
+      rawWorld.slimeFields,
+      new Set(normalizedVillages.map((v) => v.id)),
+      shiftX,
+      shiftY
+    )
+      ? {
+          slimeFields: sanitizeSlimeFieldsRecord(
+            rawWorld.slimeFields,
+            new Set(normalizedVillages.map((v) => v.id)),
+            shiftX,
+            shiftY
+          ),
+        }
+      : {}),
+    ...(isFiniteNumber(rawWorld.kingSlimeCooldownUntilDay)
+      ? { kingSlimeCooldownUntilDay: Math.floor(rawWorld.kingSlimeCooldownUntilDay) }
       : {}),
     dangerZones: [],
     corpses: [],
