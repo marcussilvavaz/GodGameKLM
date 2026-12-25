@@ -1940,7 +1940,9 @@ export function resolveAgentVsAgentAttack(
     if (defender.species === 'goblin' && defender.goblinRole === 'hobgoblin' && defender.goblinCampId) {
       const fallenCamp = world.goblinCamps?.find((c) => c.id === defender.goblinCampId);
       if (fallenCamp) {
+        const clampedProgress = Math.max(0, Math.min(0.999999, world.time.dayProgress ?? 0));
         fallenCamp.lastHobgoblinDeathDay = world.time.totalDays;
+        fallenCamp.lastHobgoblinDeathTime = world.time.totalDays + clampedProgress;
       }
       for (const ally of world.agents) {
         if (
@@ -4301,9 +4303,16 @@ export function updateGoblinCampsDaily(
       // 1d. Promoção/sucessão determinística a Hobgoblin Chefe de Guerra (Dia >= 14, >= 3 vivos, máx 1, cooldown 3 dias pós-morte)
       if (world.time.totalDays >= 14 && alive.length >= 3) {
         const hasHobgoblin = alive.some((g) => g.goblinRole === 'hobgoblin');
+        const nowContinuousDays =
+          world.time.totalDays + Math.max(0, Math.min(0.999999, world.time.dayProgress ?? 0));
+        const lastDeathRef =
+          camp.lastHobgoblinDeathTime != null
+            ? camp.lastHobgoblinDeathTime
+            : camp.lastHobgoblinDeathDay != null
+              ? camp.lastHobgoblinDeathDay
+              : null;
         const deathCooldownOk =
-          camp.lastHobgoblinDeathDay == null ||
-          world.time.totalDays - camp.lastHobgoblinDeathDay >= 3;
+          lastDeathRef == null || nowContinuousDays - lastDeathRef >= 3 - 1e-9;
         if (!hasHobgoblin && deathCooldownOk) {
           const candidate = selectHobgoblinSuccessor(alive);
           if (candidate) {

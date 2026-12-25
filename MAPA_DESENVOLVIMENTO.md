@@ -8,8 +8,8 @@
 
 - **Projeto:** ProjetoGod — God Game / Sandbox de simulação emergente focado em indivíduos.
 - **Stack:** React 19 + TypeScript + Express (`server.ts`) + Tailwind CSS v4 + HTML5 Canvas 2D + Web Audio API + `@google/genai` server-side (sem pixel art; estilo 2.5D Top-Down 3/4 de livro ilustrado à mão com **292 entradas no `manifest.json`** incluindo **20 rigsheets canônicos de 10 peças** (`RIG_TEMPLATE_HUMANOID` com raças, armaduras, Manto Élfico, Cota de Malha, Peles de Orc, 4 Vestes Sacerdotais `robe_priest_*_rigsheet`, Goblin, Bandido e monstros humanoides), **7 rigsheets canônicos de 7 peças** (`RIG_TEMPLATE_QUADRUPED`), **1 rigsheet de aranha de 10 peças** (`RIG_TEMPLATE_SPIDER`), **4 estátuas do Deus Perdido (`statue_lost_god_*`)**, **Santuário da Fé (`shrine_sanctuary`)**, **4 escudos heráldicos raciais pintados** (`realm_crest_human`/`_elf`/`_dwarf`/`_orc`), `weapon_halberd`, `hat_elf_hood`, cabeças femininas carecas raciais, `tool_pickaxe`, quadros do Slime e **10 texturas seamless de bioma** em `terrain/`).
-- **Versão Atual:** **v0.40.5 — Balanceamento de Combate, Sucessão do Hobgoblin & Leitura Visual de Habilidades**.
-- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), todas as travas e correções da `v0.40.4` preservadas, **432/432 testes determinísticos** em 54 arquivos (`426` existentes + `6` novos em `v0405.test.ts`).
+- **Versão Atual:** **v0.40.5b — Fechamento das 3 Brechas da v0.40.5 & 9 Testes de Endurecimento**.
+- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), todas as travas e correções da `v0.40.4`/`v0.40.5` preservadas, **441/441 testes determinísticos** em 54 arquivos (`432` anteriores + `9` novos de endurecimento em `v0404.test.ts` e `v0405.test.ts`).
 
 ---
 
@@ -240,6 +240,16 @@ Separação estrita entre **Tipos**, **Simulação (IA, Personalidade, Profissõ
 ---
 
 ## 4. Changelog
+
+### 2026-12-24 — v0.40.5b (Fechamento das 3 Brechas da v0.40.5 & 9 Testes de Endurecimento)
+- **Resumo:** Fecha as 3 brechas residuais identificadas na auditoria da `v0.40.5` e adiciona os 9 testes de endurecimento da `v0.40.4` e `v0.40.5`, mantendo **zero sprites novos (`292/295`)**.
+- **Regras de negócio & correções:**
+  1. **Duelos de vingança & filtro da postura de adaga (`src/simulation/warfareEthics.ts`, `src/simulation/combat.ts`):** ataques de arqueiros físicos em `stepVendettaMissions` agora passam por `resolveArcherWeaponStance(attacker, world, { extraTarget: opponent })` (`<= 32 px` adaga implícita; histerese `32–52 px`; `>= 52 px` arco), impedindo disparo de arco à queima-roupa ou anulação da desvantagem via `Tiro Preciso` nesse caminho. `isAgentHostileToAttacker` passou a reconhecer rivais em duelo ativo (`phase === 'dueling'`). `findNearestActiveHostileDist`, `isPointBlankHostileNearby` e `resolveArcherWeaponStance` agora validam explicitamente `extraTarget` via `isEntityActiveHostileToAttacker` (ignorando mortos, inconscientes, cativos, agentes dentro de casa e presas pacíficas fugindo; distinção inequívoca `'alive'` / `'maxHealth'` / `Monster` para não confundir `Animal` com `Monster` por `armorClass`).
+  2. **3.0 dias contínuos completos na sucessão do Hobgoblin (`src/types/world.ts`, `src/storage/saveManager.ts`, `src/simulation/goblins.ts`):** adicionado `lastHobgoblinDeathTime?: number | null` em `GoblinCamp` (`totalDays + dayProgress`, preservando retrocompatibilidade com `lastHobgoblinDeathDay` em saves antigos). Sanitização defensiva no `saveManager.ts` preserva o valor float sem `Math.floor`. `updateGoblinCampsDaily` exige `>= 3 - 1e-9` dias contínuos (corrigindo imprecisão IEEE 754 em `18.9 - 15.9`).
+  3. **Prioridade estrita por faixa nos balões/etiquetas & `Tiro Preciso` distinto na masmorra (`src/render/canvasRenderer.ts`, `src/simulation/bandits.ts`, `src/simulation/social.ts`, `src/simulation/dungeonFeed.ts`, `src/simulation/dungeons.ts`, `src/render/dungeonChoreography.ts`):** `selectActiveTextSpeechIds` e `selectActiveSurfaceBubbles` passaram a ordenar estritamente por faixa (**Faixa 3:** falas urgentes/crise `priority >= 6` e cativos → **Faixa 2:** etiquetas de habilidade → **Faixa 1:** falas comuns incluindo selecionado perto da fogueira), ordenando por pontuação apenas dentro da mesma faixa e mantendo o teto global de 2 (sem suprimir VFX). Rebaixadas falas não críticas marcadas indevidamente com `priority >= 6` (pedágio pago em `bandits.ts`, discussão verbal e pós-duelo contido em `social.ts`). Adicionado `DungeonVfxKind` `'precise_shot'` com projétil dourado-âmbar, penas e estouro em cruz na masmorra (`dungeonChoreography.ts`, etiqueta `#FBBF24`).
+- **Arquivos & banco/save afetados:** `src/simulation/combat.ts`, `src/simulation/warfareEthics.ts`, `src/types/world.ts`, `src/storage/saveManager.ts` (novo campo opcional `lastHobgoblinDeathTime` em `goblinCamps`, retrocompatível sem quebra de `SAVE_VERSION`), `src/simulation/goblins.ts`, `src/simulation/bandits.ts`, `src/simulation/social.ts`, `src/simulation/dungeonFeed.ts`, `src/simulation/dungeons.ts`, `src/render/dungeonChoreography.ts`, `src/render/canvasRenderer.ts`, `src/simulation/v0300b.test.ts`, `src/simulation/v0404.test.ts` (+4 testes), `src/simulation/v0405.test.ts` (+5 testes), `MAPA_DESENVOLVIMENTO.md`.
+- **Observação técnica sobre ponte:** na investida curta do guerreiro, água sem ponte ativa e pontes desativadas (`enabled: false`) bloqueiam o avanço; pontes ativas (`enabled !== false`) permanecem transitáveis.
+- **Status de Build & Testes:** `npx tsc --noEmit` (`lint_applet`) PASS, `compile_applet` PASS, suíte completa **441/441 testes aprovados** em 54 arquivos, `manifest.json` mantido em **292/295**.
 
 ### 2026-12-24 — v0.40.5 (Balanceamento de Combate, Sucessão do Hobgoblin & Leitura Visual de Habilidades)
 - **Kite unificado, pausa pós-disparo, investida, adaga implícita & desvantagem à queima-roupa:**
@@ -2412,13 +2422,13 @@ O `manifest.json` conta atualmente com **279 entradas WebP** otimizadas e regist
 
 - **Integridade de Tipos (`npx tsc --noEmit` & `lint_applet`):** Aprovado sem erros.
 - **Empacotamento de Produção (`npm run build` / `compile_applet` & bundle `server.ts`):** Aprovado sem erros.
-- **Suíte Determinística (`src/simulation/*.test.ts`, 54 arquivos):** **432/432 testes aprovados** (0 falhas).
+- **Suíte Determinística (`src/simulation/*.test.ts`, 54 arquivos):** **441/441 testes aprovados** (0 falhas).
 
-## 7. Status Atual de Testes, Build & Sincronização (v0.40.5 — Concluído)
+## 7. Status Atual de Testes, Build & Sincronização (v0.40.5b — Concluído)
 
-- **Versão Validada:** `v0.40.5` — Balanceamento de Combate, Sucessão do Hobgoblin & Leitura Visual de Habilidades, com **432 testes determinísticos aprovados** em 54 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0405.test.ts`) e `292/295` sprites preservados.
+- **Versão Validada:** `v0.40.5b` — Fechamento das 3 Brechas da `v0.40.5` & 9 Testes de Endurecimento, com **441 testes determinísticos aprovados** em 54 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0405.test.ts`) e `292/295` sprites preservados.
 - **Typecheck (`npx tsc --noEmit`):** PASS (0 erros).
 - **Build Cliente (`vite build` / `compile_applet`):** PASS (0 erros).
 - **Lint (`lint_applet`):** PASS (0 erros).
-- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **432/432 testes passando** (`426/426` existentes + `6/6` novos testes `v0.40.5` em `v0405.test.ts`).
-- **Próximo passo sugerido:** Nenhuma pendência no pacote `v0.40.5`; pronto para testes manuais de ritmo de combate e leitura visual em campo.
+- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **441/441 testes passando** (`432/432` anteriores + `4` novos em `v0404.test.ts` + `5` novos em `v0405.test.ts`; `v0300b.test.ts` atualizado para `precise_shot`).
+- **Próximo passo sugerido:** Nenhuma pendência no pacote `v0.40.5`/`v0.40.5b`; pronto para validação manual em campo.

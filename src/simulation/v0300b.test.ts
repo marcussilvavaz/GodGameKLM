@@ -59,7 +59,7 @@ test('v0.30.0b (1/5): todas as 6 classes emitem vfxKind e skillLabel exatos no d
 
   const expectedByClass: Array<{ cls: GuildClass; vfx: string; label: string }> = [
     { cls: 'Cavaleiro', vfx: 'shield_bash', label: 'Golpe de Escudo' },
-    { cls: 'Arqueiro', vfx: 'arrow', label: 'Tiro Preciso' },
+    { cls: 'Arqueiro', vfx: 'precise_shot', label: 'Tiro Preciso' },
     { cls: 'Mago', vfx: 'arcane_bolt', label: 'Raio Arcano' },
     { cls: 'Clérigo', vfx: 'holy_heal', label: 'Prece de Cura' },
     { cls: 'Paladino', vfx: 'holy_smite', label: 'Golpe Sagrado' },

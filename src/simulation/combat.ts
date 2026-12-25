@@ -15,6 +15,7 @@ import type {
   GuildClass,
   InnateTrait,
   LifeStage,
+  Monster,
   ShieldKind,
   SurfaceCombatVfxCue,
   SurfaceCombatVfxKind,
@@ -1610,6 +1611,14 @@ function isAgentHostileToAttacker(attacker: Agent, other: Agent): boolean {
   ) {
     return false;
   }
+  const inActiveVendettaDuel =
+    (attacker.vendettaMission?.phase === 'dueling' &&
+      attacker.vendettaMission.targetAgentId === other.id) ||
+    (other.vendettaMission?.phase === 'dueling' &&
+      other.vendettaMission.targetAgentId === attacker.id);
+  if (inActiveVendettaDuel) {
+    return true;
+  }
   if (attacker.species === 'goblin') {
     return other.species === 'human' || other.species === 'bandit';
   }
@@ -1642,13 +1651,31 @@ function isAgentHostileToAttacker(attacker: Agent, other: Agent): boolean {
   return false;
 }
 
+function isEntityActiveHostileToAttacker(
+  attacker: Agent,
+  candidate: Agent | Monster | Animal
+): boolean {
+  if ('alive' in candidate) {
+    return isAgentHostileToAttacker(attacker, candidate as Agent);
+  }
+  if ('maxHealth' in candidate) {
+    const an = candidate as Animal;
+    if (attacker.inDungeonId || attacker.species !== 'human') return false;
+    return an.state === 'fighting' && an.health > 0;
+  }
+  const m = candidate as Monster;
+  if (Boolean(m.dungeonId) !== Boolean(attacker.inDungeonId)) return false;
+  if (m.state === 'dead' || m.hp <= 0) return false;
+  return attacker.species === 'human' || m.aggroTargetId === attacker.id || m.state === 'fighting';
+}
+
 export function findNearestActiveHostileDist(
   attacker: Agent,
   world: WorldState,
-  includeTarget?: { x: number; y: number } | null
+  includeTarget?: Agent | Monster | Animal | null
 ): number {
   let best = Infinity;
-  if (includeTarget) {
+  if (includeTarget && isEntityActiveHostileToAttacker(attacker, includeTarget)) {
     const d = Math.hypot(includeTarget.x - attacker.x, includeTarget.y - attacker.y);
     if (d < best) best = d;
   }
@@ -1683,7 +1710,7 @@ export function isPointBlankHostileNearby(
   attacker: Agent,
   world: WorldState,
   maxDist = POINT_BLANK_RANGED_DIST,
-  extraTarget?: { x: number; y: number } | null
+  extraTarget?: Agent | Monster | Animal | null
 ): boolean {
   return findNearestActiveHostileDist(attacker, world, extraTarget) <= maxDist;
 }
@@ -1703,7 +1730,7 @@ export function applyPointBlankDisadvantage(mode: RollAdvantageMode): RollAdvant
 export function resolveArcherWeaponStance(
   attacker: Agent,
   world: WorldState,
-  options?: { nearestHostileDist?: number; extraTarget?: { x: number; y: number } | null }
+  options?: { nearestHostileDist?: number; extraTarget?: Agent | Monster | Animal | null }
 ): 'bow' | 'dagger' {
   const dist =
     options?.nearestHostileDist !== undefined

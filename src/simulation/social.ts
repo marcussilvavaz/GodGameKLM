@@ -631,8 +631,8 @@ export function evaluateConflictEscalation(
     }
     addMoodMemory(loser, 'social_friction', today);
     addMoodMemory(winner, 'social_friction', today);
-    loser.speech = { text: `Isso ainda não acabou, ${winner.name}!`, timer: 4, priority: 8 };
-    winner.speech = { text: `Recue antes que a vila sofra mais.`, timer: 4, priority: 8 };
+    loser.speech = { text: `Isso ainda não acabou, ${winner.name}!`, timer: 4, priority: 5 };
+    winner.speech = { text: `Recue antes que a vila sofra mais.`, timer: 4, priority: 5 };
     addDiaryEntry(
       winner,
       world.time,
@@ -770,8 +770,8 @@ export function evaluateConflictEscalation(
   recordLastFriction(entryB, 'argument', today, true);
   addMoodMemory(a, 'social_friction', today);
   addMoodMemory(b, 'social_friction', today);
-  a.speech = { text: `Não concordo com você, ${b.name}!`, timer: 3.5, priority: 6 };
-  b.speech = { text: `Cuide da própria vida, ${a.name}!`, timer: 3.5, priority: 6 };
+  a.speech = { text: `Não concordo com você, ${b.name}!`, timer: 3.5, priority: 5 };
+  b.speech = { text: `Cuide da própria vida, ${a.name}!`, timer: 3.5, priority: 5 };
   addDiaryEntry(
     a,
     world.time,

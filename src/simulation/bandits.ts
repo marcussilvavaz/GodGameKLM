@@ -829,8 +829,8 @@ export function attemptBanditExtortion(
     bandit.action = 'retreating';
     bandit.actionLabel = 'Recuando com o pedágio';
     clearBanditTransientState(bandit);
-    victim.speech = { text: 'Levem as moedas e vão embora!', timer: 3.5, priority: 6 };
-    bandit.speech = { text: 'Pedágio pago! Estamos saindo.', timer: 3.5, priority: 6 };
+    victim.speech = { text: 'Levem as moedas e vão embora!', timer: 3.5, priority: 5 };
+    bandit.speech = { text: 'Pedágio pago! Estamos saindo.', timer: 3.5, priority: 4 };
     bandit.thought = `Conseguiu ${toll} moedas de pedágio de ${victim.name}.`;
     victim.thought = `Pagou ${toll} moedas de pedágio para evitar um massacre.`;
     world.pendingCombatTexts?.push({
@@ -952,7 +952,7 @@ export function tryBanditAmbushCaravan(
       b.banditState = 'retreating';
       b.action = 'retreating';
       b.actionLabel = 'Recuando com o pedágio';
-      b.speech = { text: 'Pedágio da estrada pago! Sigam viagem.', timer: 3.6, priority: 6 };
+      b.speech = { text: 'Pedágio da estrada pago! Sigam viagem.', timer: 3.6, priority: 4 };
       clearBanditTransientState(b);
     }
     return { bandits: chosen, demandedToll, paid: true };

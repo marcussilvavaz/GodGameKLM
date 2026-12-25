@@ -6,6 +6,9 @@ import { computeEffectiveTargetAc, syncAgentHpFromHealthPct } from './combat';
 import {
   foundGoblinCamp,
   getAliveCampGoblins,
+  GOBLIN_RAID_MIN_DAY,
+  GOBLIN_RAID_MIN_HOUSES,
+  GOBLIN_RAID_MIN_HUMAN_POP,
   resolveAgentVsAgentAttack,
   startGoblinRaid,
   stepGoblinWorld,
@@ -895,4 +898,279 @@ test('v0.40.4 (5): Raio Arcano exige acerto contra CA ajustada (0 dano no erro) 
     'Raio Arcano que erra na masmorra deve causar 0 dano (sem dano garantido no erro)'
   );
   assert.equal(mage.classSkillCooldown ?? 0, 0, 'Raio Arcano que erra na masmorra não deve consumir cooldown');
+});
+
+// ---------------------------------------------------------------------------
+// 6. Endurecimento v0.40.5b (4 testes)
+// ---------------------------------------------------------------------------
+test('v0.40.5b (1): startGoblinRaid sem force bloqueia isolando apenas falta de casas', () => {
+  const world = makeWorld(405101, 'single_village');
+  const village = world.villages[0];
+  const camp = foundGoblinCamp(world, createRng(405102))!;
+
+  // Satisfaz dia, descobertas e população mínima — mantém apenas casas abaixo do mínimo
+  world.time.totalDays = GOBLIN_RAID_MIN_DAY + 2;
+  world.discoveries.shelter = true;
+  world.discoveries.tools = true;
+  const currentPop = world.agents.filter(
+    (a) => a.alive && a.species === 'human' && a.villageId === village.id
+  ).length;
+  for (let i = currentPop; i < GOBLIN_RAID_MIN_HUMAN_POP + 2; i++) {
+    addHuman(world, village.id, `agt_iso_h_${i}`, `Aldeão ${i}`);
+  }
+  world.structures = world.structures.filter((s) => !(s.villageId === village.id && s.kind === 'house'));
+  // 1 casa completa (< GOBLIN_RAID_MIN_HOUSES = 2)
+  const dry = makeDryPoint(world, village.centerX, village.centerY);
+  buildHouse(world, village.id, 'str_only_one_house', dry.x - 40, dry.y);
+  assert.ok(GOBLIN_RAID_MIN_HOUSES >= 2);
+
+  const blocked = startGoblinRaid(world, camp, createRng(405103));
+  assert.equal(blocked, null, 'Sem casas suficientes, startGoblinRaid sem force deve bloquear mesmo com dia/pop/descobertas OK');
+  assert.equal(world.activeGoblinRaid ?? null, null);
+});
+
+test('v0.40.5b (2): startGoblinRaid elegível normal (sem force) inicia raid quando todos os requisitos são cumpridos', () => {
+  const world = makeWorld(405104, 'single_village');
+  const village = world.villages[0];
+  const camp = foundGoblinCamp(world, createRng(405105))!;
+
+  world.time.totalDays = GOBLIN_RAID_MIN_DAY + 2;
+  world.discoveries.shelter = true;
+  world.discoveries.tools = true;
+  const currentPop = world.agents.filter(
+    (a) => a.alive && a.species === 'human' && a.villageId === village.id
+  ).length;
+  for (let i = currentPop; i < GOBLIN_RAID_MIN_HUMAN_POP + 2; i++) {
+    addHuman(world, village.id, `agt_elig_h_${i}`, `Aldeão E${i}`);
+  }
+  world.structures = world.structures.filter((s) => !(s.villageId === village.id && s.kind === 'house'));
+  const dry = makeDryPoint(world, village.centerX, village.centerY);
+  for (let i = 0; i < GOBLIN_RAID_MIN_HOUSES; i++) {
+    buildHouse(world, village.id, `str_elig_house_${i}`, dry.x - 50 - i * 70, dry.y);
+  }
+  for (const g of getAliveCampGoblins(world, camp.id)) {
+    g.lifeStage = 'adult';
+    g.needs.health = 100;
+  }
+
+  const started = startGoblinRaid(world, camp, createRng(405106));
+  assert.ok(started, 'Com dia, descobertas, população e casas satisfeitas, chamada normal sem force deve iniciar a raid');
+  assert.equal(world.activeGoblinRaid?.id, started.id);
+  assert.equal(world.activeGoblinRaid?.targetVillageId, village.id);
+  assert.ok((world.activeGoblinRaid?.raiderIds.length ?? 0) >= 2);
+});
+
+test('v0.40.5b (3): Sequência completa natural de Golpe de Escudo na masmorra sem forçar disadvantageTimer manualmente', () => {
+  const world = makeWorld(405107);
+  const village = world.villages[0];
+  const knight = addHuman(world, village.id, 'agt_dgn_knight_nat', 'Sir Brenno', {
+    guildMember: true,
+    guildClass: 'Cavaleiro',
+    classSkillCooldown: 0,
+    combatCooldown: 0,
+    level: 4,
+    stats: { vig: 10, agi: 6, ast: 4, cor: 8 },
+    equipment: {
+      weaponKind: 'sword',
+      weaponTier: 'iron',
+      armorTier: 'iron',
+      armorCategory: 'heavy',
+      hasShield: true,
+      specialItem: null,
+      weaponDurability: 100,
+      weaponMaxDurability: 100,
+      armorDurability: 100,
+      armorMaxDurability: 100,
+      shieldDurability: 100,
+      shieldMaxDurability: 100,
+    },
+  });
+
+  const site: DungeonSite = {
+    id: 'dgn_405b_nat',
+    name: 'Cripta Natural',
+    kind: 'ruins',
+    biomeTheme: 'settled_valley',
+    chunkCol: 3,
+    chunkRow: 3,
+    isBossLair: false,
+    guardianSpecies: 'skeleton_knight',
+    guardianCount: 1,
+    clearedDay: null,
+    respawnAfterDays: 10,
+    chest: { x: village.centerX + 250, y: village.centerY, opened: false, coins: 0, specialItem: null },
+    theme: 'cursed_crypt',
+    x: village.centerX + 250,
+    y: village.centerY,
+    state: 'active',
+    dangerTier: 2,
+    isInfinitePortal: true,
+    activeRunId: 'run_405b_nat',
+  };
+  world.dungeons = [site];
+
+  const run: ActiveDungeonRun = {
+    id: 'run_405b_nat',
+    dungeonId: site.id,
+    theme: 'cursed_crypt',
+    villageId: village.id,
+    guildPartyId: null,
+    memberIds: [knight.id],
+    floor: 1,
+    startFloor: 1,
+    roomIndex: 0,
+    totalRooms: 3,
+    seed: 405107,
+    phase: 'combat',
+    phaseTimerSec: 0,
+    roomKind: 'combat',
+    blockLoot: { coins: 0, materials: {}, rarityBoost: 0 },
+    securedLoot: { coins: 0, materials: {}, items: [] },
+    roomMonsters: [
+      {
+        id: 'dmon_nat_1',
+        species: 'skeleton_knight',
+        hp: 140,
+        maxHp: 140,
+        ac: 12,
+        attackBonus: 5,
+        damageDie: 8,
+        damageBonus: 2,
+        isBoss: false,
+        attackCooldown: 1.0,
+      },
+    ],
+    startedDay: 1,
+  };
+  world.dungeonRuns = [run];
+  knight.inDungeonId = site.id;
+
+  // Passo 1: Cavaleiro acerta Golpe de Escudo naturalmente -> grava disadvantageTimer > 0 (3.0s)
+  stepDungeonRuns(world, 0.2, () => 0.9);
+  const mon = run.roomMonsters![0];
+  assert.ok((mon.disadvantageTimer ?? 0) >= 2.5, 'Golpe de Escudo deve gravar disadvantageTimer naturalmente (3.0s)');
+  const hpBeforeCounter = knight.hp;
+
+  // Passo 2: Sem alterar mon.disadvantageTimer manualmente, deixa o cooldown do monstro expirar naturalmente e contra-atacar!
+  knight.combatCooldown = 10;
+  // 0.85s drena mon.attackCooldown (de 0.8s -> 0) mantendo mon.disadvantageTimer ainda ativo (> 1.5s)
+  const counterSeq = [0.95, 0.04, 0.5, 0.5, 0.5]; // d20 #1 = 20 (acertaria), d20 #2 = 1 (erro crítico por desvantagem!)
+  let cIdx = 0;
+  stepDungeonRuns(world, 0.85, () => counterSeq[Math.min(cIdx++, counterSeq.length - 1)]);
+  assert.ok((mon.disadvantageTimer ?? 0) > 0, 'disadvantageTimer natural ainda deve estar ativo durante o contra-ataque');
+  assert.equal(
+    knight.hp,
+    hpBeforeCounter,
+    'Contra-ataque natural do monstro após Golpe de Escudo deve consumir desvantagem e errar quando o 2º d20 é baixo'
+  );
+});
+
+test('v0.40.5b (4): Resgate Opção B com chegada natural (marcha desde a vila até a jaula)', () => {
+  const world = makeWorld(405108);
+  const village = world.villages[0];
+  const camp = foundGoblinCamp(world, createRng(405109))!;
+  const cage = world.structures.find((s) => s.kind === 'goblin_cage' && s.villageId === camp.id)!;
+
+  // Posiciona vila e jaula em terreno plano seco com distância real de marcha (> 220px, fora do raio de retorno à vila)
+  const startPt = makeDryPoint(world, village.centerX, village.centerY);
+  const cagePt = makeDryPoint(world, startPt.x + 280, startPt.y);
+  cage.x = cagePt.x;
+  cage.y = cagePt.y;
+  // Garante que não há obstáculos nem goblins no trajeto curto para marcha limpa
+  for (const g of getAliveCampGoblins(world, camp.id)) {
+    g.x = cagePt.x + 400;
+    g.y = cagePt.y + 400;
+  }
+
+  const captiveA = addHuman(world, village.id, 'agt_cap_nat_A', 'Helena', {
+    x: cage.x,
+    y: cage.y,
+    action: 'captive',
+    captiveInStructureId: cage.id,
+  });
+  const captiveB = addHuman(world, village.id, 'agt_cap_nat_B', 'Lucas', {
+    x: cage.x,
+    y: cage.y,
+    action: 'captive',
+    captiveInStructureId: null,
+  });
+  const rescuer = addHuman(world, village.id, 'agt_rescuer_nat', 'Ronan', {
+    guildMember: true,
+    guildClass: 'Cavaleiro',
+    x: startPt.x,
+    y: startPt.y,
+  });
+
+  const gp: GuildParty = {
+    id: 'gp_optB_nat',
+    villageId: village.id,
+    name: 'Marcha do Resgate',
+    fame: 4,
+    history: [],
+    leaderId: rescuer.id,
+    viceLeaderId: null,
+    contractorIds: [],
+    activeQuestId: 'q_optB_nat',
+    status: 'marching',
+    questsCompleted: 1,
+    questsFailed: 0,
+    defeatMarks: 0,
+  };
+  const quest: GuildQuest = {
+    id: 'q_optB_nat',
+    villageId: village.id,
+    kind: 'rescue_captive',
+    title: 'Resgatar Helena',
+    dangerTier: 2,
+    targetX: cage.x,
+    targetY: cage.y,
+    targetId: cage.id,
+    captiveAgentId: captiveA.id,
+    rewardCoins: 35,
+    rewardXp: 45,
+    createdDay: 5,
+    expiresDay: 12,
+    status: 'active',
+    assignedPartyId: gp.id,
+  };
+  world.guildParties = [gp];
+  world.guildQuests = [quest];
+  world.adventurerParties = [
+    {
+      id: gp.id,
+      villageId: village.id,
+      questId: quest.id,
+      memberIds: [rescuer.id],
+      leaderId: rescuer.id,
+      state: 'departing',
+      targetX: cage.x,
+      targetY: cage.y,
+      startedDay: 5,
+      maxDays: 6,
+    },
+  ];
+  rescuer.partyId = gp.id;
+
+  // Cativo A já morreu e outro cativo (B) ocupou a jaula antes da chegada do grupo
+  captiveA.alive = false;
+  captiveA.captiveInStructureId = null;
+  cage.captiveAgentId = captiveB.id;
+  captiveB.captiveInStructureId = cage.id;
+
+  const events: Array<{ type: WorldEventType; msg: string }> = [];
+  let reachedReturning = false;
+  for (let i = 0; i < 40; i++) {
+    stepAdventurerParties(world, 0.25, () => 0.5, (type, msg) => events.push({ type, msg }));
+    if (world.adventurerParties[0]?.state === 'returning') {
+      reachedReturning = true;
+      break;
+    }
+  }
+
+  assert.equal(reachedReturning, true, 'Grupo deve marchar naturalmente até a jaula e passar para returning');
+  assert.equal(quest.status, 'expired', 'Contrato do cativo A deve encerrar como expired');
+  assert.equal(cage.captiveAgentId, captiveB.id, 'Cativo B não deve ser confundido nem libertado');
+  assert.equal(gp.fame, 4, 'Não deve conceder fama/recompensa');
+  assert.equal(gp.questsFailed, 0, 'Não deve contabilizar falha');
+  assert.ok(events.some((e) => e.msg.toLowerCase().includes('tarde demais')));
 });

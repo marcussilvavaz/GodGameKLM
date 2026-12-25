@@ -113,9 +113,11 @@ export const SPEECH_TEXT_MIN_ZOOM = 1.25;
 
 /**
  * Seleciona até 2 habitantes simultâneos para exibir balões de fala em texto:
- * - O habitante selecionado tem bônus de prioridade, mas NÃO sobrepõe falas urgentes/de crise.
+ * - Ordenação estrita por categoria (faixa), depois pontuação dentro da mesma faixa:
+ *   - Faixa 3 (máxima): falas urgentes/de crise (`priority >= 6`) e gritos de cativo.
+ *   - Faixa 1: falas comuns (incluindo o habitante selecionado, mesmo perto da fogueira).
  * - Com zoom >= 1.25 (ou >= 0.72 para selecionado, cativos e falas urgentes priority >= 6),
- *   preenche até 2 balões ordenados por pontuação unificada.
+ *   preenche até 2 balões respeitando o teto global.
  */
 export function selectActiveTextSpeechIds(
   world: WorldState,
@@ -156,8 +158,9 @@ export function selectActiveTextSpeechIds(
     }
     const isSelected = ag.id === selectedId;
     const isUrgent = ag.speech.priority >= 6;
+    const isCaptive = ag.action === 'captive';
     if (!isSelected && camera.zoom < 0.72) continue;
-    if (!isSelected && camera.zoom < SPEECH_TEXT_MIN_ZOOM && ag.action !== 'captive' && !isUrgent) {
+    if (!isSelected && camera.zoom < SPEECH_TEXT_MIN_ZOOM && !isCaptive && !isUrgent) {
       continue;
     }
     if (!isInBounds(ag)) continue;
@@ -168,22 +171,22 @@ export function selectActiveTextSpeechIds(
       const fdy = ag.y - campfire.y;
       if (fdx * fdx + fdy * fdy < 140 * 140) nearFire = 180;
     }
-    const isCaptiveCry = ag.action === 'captive' ? 260 : 0;
-    const urgentBonus = isUrgent ? 220 : 0;
+    const tier = isCaptive || isUrgent ? 3 : 1;
+    const isCaptiveCry = isCaptive ? 260 : 0;
     const selectedBonus = isSelected ? 120 : 0;
     const isSocializing = ag.action === 'socializing' ? 95 : 0;
     const cdx = ag.x - camera.x;
     const cdy = ag.y - camera.y;
-    const distCam = Math.sqrt(cdx * cdx + cdy * cdy);
-    const score =
+    const distPenalty = Math.min(200, Math.sqrt(cdx * cdx + cdy * cdy) * 0.08);
+    // Faixa estrita via deslocamento amplo para manter compatibilidade com candidatesScratch existente
+    const intraScore =
       isCaptiveCry +
-      urgentBonus +
       nearFire +
       selectedBonus +
       isSocializing +
       ag.speech.priority * 20 -
-      distCam * 0.08;
-    candidates.push({ id: ag.id, score });
+      distPenalty;
+    candidates.push({ id: ag.id, score: tier * 10000 + intraScore });
   }
 
   if (candidates.length > 1) {
@@ -197,11 +200,13 @@ export function selectActiveTextSpeechIds(
 }
 
 /**
- * Seletor unificado (v0.40.5) que faz falas (`agent.speech`) e etiquetas de habilidade da superfície
- * (`skillTags`) competirem dentro do MESMO teto global de 2 elementos simultâneos.
- * - Falas urgentes (`priority >= 6`) e gritos de cativo vencem etiquetas de habilidade e falas comuns.
- * - O agente selecionado não tem reserva garantida acima de falas urgentes.
- * - Se 2 falas urgentes ocuparem os 2 slots, a etiqueta excedente é omitida mantendo o VFX.
+ * Seletor unificado (v0.40.5 / v0.40.5b) que faz falas (`agent.speech`) e etiquetas de habilidade
+ * da superfície (`skillTags`) competirem dentro do MESMO teto global de 2 elementos simultâneos,
+ * com **ordenação estrita por categoria** antes da pontuação interna:
+ * - Faixa 3 (máxima): falas urgentes/de crise (`priority >= 6`) e gritos de cativo.
+ * - Faixa 2 (intermediária): etiquetas curtas de habilidade (`skillTags`).
+ * - Faixa 1 (base): falas comuns (incluindo agente selecionado, mesmo perto da fogueira).
+ * Se 2 falas urgentes ocuparem os 2 slots, a etiqueta excedente é omitida mantendo o VFX.
  */
 export function selectActiveSurfaceBubbles(
   world: WorldState,
@@ -229,7 +234,13 @@ export function selectActiveSurfaceBubbles(
     !bounds || (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom);
   const selectedId = selection?.type === 'agent' ? selection.id : null;
 
-  const combined: Array<{ kind: 'speech' | 'skill'; id: string; tagIdx: number; score: number }> = [];
+  const combined: Array<{
+    kind: 'speech' | 'skill';
+    id: string;
+    tagIdx: number;
+    tier: 1 | 2 | 3;
+    score: number;
+  }> = [];
 
   for (let i = 0; i < world.agents.length; i++) {
     const ag = world.agents[i];
@@ -245,8 +256,9 @@ export function selectActiveSurfaceBubbles(
     }
     const isSelected = ag.id === selectedId;
     const isUrgent = ag.speech.priority >= 6;
+    const isCaptive = ag.action === 'captive';
     if (!isSelected && camera.zoom < 0.72) continue;
-    if (!isSelected && camera.zoom < SPEECH_TEXT_MIN_ZOOM && ag.action !== 'captive' && !isUrgent) {
+    if (!isSelected && camera.zoom < SPEECH_TEXT_MIN_ZOOM && !isCaptive && !isUrgent) {
       continue;
     }
     if (!isInBounds(ag.x, ag.y)) continue;
@@ -257,22 +269,21 @@ export function selectActiveSurfaceBubbles(
       const fdy = ag.y - campfire.y;
       if (fdx * fdx + fdy * fdy < 140 * 140) nearFire = 180;
     }
-    const isCaptiveCry = ag.action === 'captive' ? 260 : 0;
-    const urgentBonus = isUrgent ? 220 : 0;
+    const tier: 1 | 3 = isCaptive || isUrgent ? 3 : 1;
+    const isCaptiveCry = isCaptive ? 260 : 0;
     const selectedBonus = isSelected ? 120 : 0;
     const isSocializing = ag.action === 'socializing' ? 95 : 0;
     const cdx = ag.x - camera.x;
     const cdy = ag.y - camera.y;
-    const distCam = Math.sqrt(cdx * cdx + cdy * cdy);
+    const distPenalty = Math.min(200, Math.sqrt(cdx * cdx + cdy * cdy) * 0.08);
     const score =
       isCaptiveCry +
-      urgentBonus +
       nearFire +
       selectedBonus +
       isSocializing +
       ag.speech.priority * 20 -
-      distCam * 0.08;
-    combined.push({ kind: 'speech', id: ag.id, tagIdx: -1, score });
+      distPenalty;
+    combined.push({ kind: 'speech', id: ag.id, tagIdx: -1, tier, score });
   }
 
   for (let i = 0; i < skillTags.length; i++) {
@@ -282,14 +293,13 @@ export function selectActiveSurfaceBubbles(
     if (!isInBounds(tag.x, tag.y)) continue;
     const cdx = tag.x - camera.x;
     const cdy = tag.y - camera.y;
-    const distCam = Math.sqrt(cdx * cdx + cdy * cdy);
-    // Pontuação 210: vence falas comuns (~40-160), perde para falas urgentes (>= 340) e gritos de cativo (>= 460)
-    const score = 210 - distCam * 0.08 - tag.age * 4;
-    combined.push({ kind: 'skill', id: '', tagIdx: i, score });
+    const distPenalty = Math.min(200, Math.sqrt(cdx * cdx + cdy * cdy) * 0.08);
+    const score = -distPenalty - tag.age * 4;
+    combined.push({ kind: 'skill', id: '', tagIdx: i, tier: 2, score });
   }
 
   if (combined.length > 1) {
-    combined.sort((a, b) => b.score - a.score);
+    combined.sort((a, b) => (b.tier !== a.tier ? b.tier - a.tier : b.score - a.score));
   }
   const maxTotal = 2;
   let count = 0;

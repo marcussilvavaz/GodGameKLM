@@ -453,7 +453,7 @@ const DUNGEON_SKILL_DISPLAY: Record<
   { label: string; vfx: DungeonVfxKind }
 > = {
   Cavaleiro: { label: 'Golpe de Escudo', vfx: 'shield_bash' },
-  Arqueiro: { label: 'Tiro Preciso', vfx: 'arrow' },
+  Arqueiro: { label: 'Tiro Preciso', vfx: 'precise_shot' },
   Mago: { label: 'Raio Arcano', vfx: 'arcane_bolt' },
   Paladino: { label: 'Golpe Sagrado', vfx: 'holy_smite' },
   Ladrão: { label: 'Ataque Furtivo', vfx: 'backstab' },

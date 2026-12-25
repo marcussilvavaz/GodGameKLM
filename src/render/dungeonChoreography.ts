@@ -687,6 +687,8 @@ function getVfxDuration(kind: DungeonVfxKind): number {
   switch (kind) {
     case 'arrow':
       return 0.28;
+    case 'precise_shot':
+      return 0.34;
     case 'arcane_bolt':
       return 0.42;
     case 'shield_bash':
@@ -783,6 +785,8 @@ function getSkillTagColor(kind: DungeonVfxKind): string {
       return '#93C5FD';
     case 'arrow':
       return '#86EFAC';
+    case 'precise_shot':
+      return '#FBBF24';
     case 'arcane_bolt':
       return '#C4B5FD';
     case 'holy_heal':
@@ -1017,6 +1021,79 @@ export function stepAndDrawDungeonVfx(
           ctx.moveTo(v.x2 - r * 0.5, v.y2 + r);
           ctx.lineTo(v.x2 + r * 0.5, v.y2 - r);
           ctx.stroke();
+        }
+        break;
+      }
+
+      case 'precise_shot': {
+        // Tiro Preciso (Arqueiro): flecha dourado-âmbar com brilho, rastro energético e mira no impacto
+        const travel = Math.min(1, p * 1.45);
+        const cx = v.x1 + (v.x2 - v.x1) * travel;
+        const cy = v.y1 + (v.y2 - v.y1) * travel - Math.sin(travel * Math.PI) * 5;
+        const tailT = Math.max(0, travel - 0.36);
+        const tx = v.x1 + (v.x2 - v.x1) * tailT;
+        const ty = v.y1 + (v.y2 - v.y1) * tailT - Math.sin(tailT * Math.PI) * 5;
+
+        if (travel < 1) {
+          // Halo externo dourado no rastro
+          ctx.strokeStyle = `rgba(251, 191, 36, ${(0.42 * fade).toFixed(3)})`;
+          ctx.lineWidth = 4.2;
+          ctx.beginPath();
+          ctx.moveTo(tx, ty);
+          ctx.lineTo(cx, cy);
+          ctx.stroke();
+
+          // Núcleo claro do rastro
+          ctx.strokeStyle = `rgba(254, 249, 195, ${(0.88 * fade).toFixed(3)})`;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(tx, ty);
+          ctx.lineTo(cx, cy);
+          ctx.stroke();
+
+          const angle = Math.atan2(cy - ty, cx - tx);
+          ctx.translate(cx, cy);
+          ctx.rotate(angle);
+          ctx.strokeStyle = '#F59E0B';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(-11, 0);
+          ctx.lineTo(6, 0);
+          ctx.stroke();
+          // Penas âmbar
+          ctx.strokeStyle = '#FDE68A';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(-11, 0);
+          ctx.lineTo(-14, -3);
+          ctx.moveTo(-11, 0);
+          ctx.lineTo(-14, 3);
+          ctx.stroke();
+          // Ponta brilhante
+          ctx.fillStyle = '#FEF08A';
+          ctx.beginPath();
+          ctx.moveTo(9, 0);
+          ctx.lineTo(2, -3.5);
+          ctx.lineTo(2, 3.5);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          // Estouro dourado em cruz (mira precisa no impacto)
+          const impFade = clamp(1 - (p - 0.68) / 0.32, 0, 1);
+          const r = 6 + (1 - impFade) * 14;
+          ctx.strokeStyle = `rgba(251, 191, 36, ${impFade.toFixed(3)})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(v.x2, v.y2, r * 0.65, 0, Math.PI * 2);
+          ctx.moveTo(v.x2 - r, v.y2);
+          ctx.lineTo(v.x2 + r, v.y2);
+          ctx.moveTo(v.x2, v.y2 - r);
+          ctx.lineTo(v.x2, v.y2 + r);
+          ctx.stroke();
+          ctx.fillStyle = `rgba(254, 249, 195, ${(impFade * 0.85).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(v.x2, v.y2, 3.2, 0, Math.PI * 2);
+          ctx.fill();
         }
         break;
       }

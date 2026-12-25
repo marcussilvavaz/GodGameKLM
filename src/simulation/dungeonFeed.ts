@@ -14,6 +14,7 @@ export type DungeonVfxKind =
   | 'slash'
   | 'shield_bash'
   | 'arrow'
+  | 'precise_shot'
   | 'arcane_bolt'
   | 'holy_heal'
   | 'holy_smite'

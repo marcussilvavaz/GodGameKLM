@@ -30,6 +30,7 @@ import {
   isAgentBusyInExclusiveMission,
   isWorldCooldownTickManaged,
   pushCombatTextCue,
+  resolveArcherWeaponStance,
 } from './combat';
 import { resolveAgentVsAgentAttack } from './goblins';
 import { notifyProtagonistEvent } from './protagonists';
@@ -780,7 +781,23 @@ export function stepVendettaMissions(
     const targetBlessBonus =
       mission.blessedByAspect && mission.blessedAgentId === target.id ? 2 : 0;
 
+    const isPhysicalDuelArcher = (agent: Agent): boolean => {
+      if (agent.guildClass === 'Mago' || agent.equipment?.weaponKind === 'staff') return false;
+      return (
+        agent.guildClass === 'Arqueiro' ||
+        agent.equipment?.weaponKind === 'bow' ||
+        agent.equipment?.weaponKind === 'crossbow' ||
+        agent.heldItem === 'bow' ||
+        agent.heldItem === 'crossbow'
+      );
+    };
+
     if ((challenger.combatCooldown ?? 0) <= 0 && !target.unconscious && target.alive) {
+      const challengerIsArcher = isPhysicalDuelArcher(challenger);
+      const challengerStance = challengerIsArcher
+        ? resolveArcherWeaponStance(challenger, world, { extraTarget: target })
+        : 'bow';
+      const challengerUsesDagger = challengerIsArcher && challengerStance === 'dagger';
       resolveAgentVsAgentAttack(
         challenger,
         target,
@@ -788,6 +805,8 @@ export function stepVendettaMissions(
         duelRng,
         {
           isDuel: true,
+          isRanged: challengerIsArcher && !challengerUsesDagger,
+          implicitDagger: challengerUsesDagger,
           extraAttackBonus: challengerBlessBonus,
           extraDamageBonus: challengerBlessBonus,
         },
@@ -797,6 +816,11 @@ export function stepVendettaMissions(
     }
 
     if ((target.combatCooldown ?? 0) <= 0 && target.alive && !target.unconscious && challenger.alive) {
+      const targetIsArcher = isPhysicalDuelArcher(target);
+      const targetStance = targetIsArcher
+        ? resolveArcherWeaponStance(target, world, { extraTarget: challenger })
+        : 'bow';
+      const targetUsesDagger = targetIsArcher && targetStance === 'dagger';
       resolveAgentVsAgentAttack(
         target,
         challenger,
@@ -804,6 +828,8 @@ export function stepVendettaMissions(
         duelRng,
         {
           isDuel: true,
+          isRanged: targetIsArcher && !targetUsesDagger,
+          implicitDagger: targetUsesDagger,
           extraAttackBonus: targetBlessBonus,
           extraDamageBonus: targetBlessBonus,
         },

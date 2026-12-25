@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   applyPointBlankDisadvantage,
+  findNearestActiveHostileDist,
   getArcherStanceMemory,
   getRangedShotMovePauseRemaining,
   getStatModifier,
@@ -26,12 +27,18 @@ import {
   selectHobgoblinSuccessor,
   updateGoblinCampsDaily,
 } from './goblins';
+import { stepVendettaMissions } from './warfareEthics';
+import { isPointInWater, isPointOnBridge } from './mapGenerator';
 import { buildWorldSaveEnvelope, parseWorldSaveJson } from '../storage/saveManager';
 import {
   createSurfaceVfxPool,
   spawnSurfaceVfx,
   SURFACE_SKILL_TAG_DURATION_SEC,
 } from '../render/surfaceCombatVfx';
+import {
+  consumeDungeonVisualEvent,
+  createDungeonRoomChoreographyState,
+} from '../render/dungeonChoreography';
 import { selectActiveSurfaceBubbles, selectActiveTextSpeechIds } from '../render/canvasRenderer';
 import { resolveAgentAttackMonster } from './monsters';
 
@@ -422,3 +429,443 @@ test('v0.40.5: 6 VFX distintos de classe, duração 1.5s de etiqueta, teto globa
     : Object.keys(manifest.sprites ?? manifest).length;
   assert.equal(count, 292);
 });
+
+// ---------------------------------------------------------------------------
+// Endurecimento v0.40.5b (5 testes)
+// ---------------------------------------------------------------------------
+test('v0.40.5b (5): Duelo de vingança com arqueiro à curta distância e Tiro Preciso disponível respeita postura de adaga', () => {
+  const world = createWorldState(40551);
+  world.monsters = [];
+  world.animals = [];
+
+  const [archer, rival] = world.agents.filter((a) => a.species === 'human' && a.alive);
+  for (const a of world.agents) {
+    if (a.id !== archer.id && a.id !== rival.id) {
+      a.x = 2200;
+      a.y = 2200;
+    }
+  }
+  resetCombatTransientState(archer);
+  resetCombatTransientState(rival);
+
+  archer.guildMember = true;
+  archer.guildClass = 'Arqueiro';
+  archer.classSkillCooldown = 0; // Tiro Preciso disponível!
+  archer.combatCooldown = 0;
+  archer.equipment = {
+    ...archer.equipment!,
+    weaponKind: 'bow',
+    weaponTier: 'iron',
+    weaponDurability: 50,
+    weaponMaxDurability: 50,
+  };
+  archer.x = 600;
+  archer.y = 600;
+  archer.hp = archer.maxHp;
+  archer.unconscious = false;
+
+  rival.guildMember = false;
+  rival.guildClass = undefined;
+  rival.combatCooldown = 10; // Rival segura golpe para isolar ação do arqueiro
+  rival.x = 626; // 26px <= 32px -> deve entrar em adaga implícita
+  rival.y = 600;
+  rival.hp = 200;
+  rival.maxHp = 200;
+  rival.unconscious = false;
+  rival.villageId = archer.villageId; // Mesmo vilarejo -> valida hostilidade de duelo
+
+  archer.vendettaMission = {
+    kind: 'duel_challenge',
+    targetAgentId: rival.id,
+    targetVillageId: rival.villageId,
+    phase: 'dueling',
+    expiresSec: 40,
+    blessedByAspect: undefined,
+  };
+  world.pendingSurfaceVfx = [];
+
+  stepVendettaMissions(world, 0.1, () => 0.9);
+
+  assert.equal(getArcherStanceMemory(archer), 'dagger', 'Arqueiro em duelo a <=32px deve assumir postura de adaga');
+  assert.equal(archer.equipment.weaponKind, 'bow', 'equipment.weaponKind deve permanecer bow');
+  assert.equal(archer.equipment.weaponDurability, 50, 'Arco não deve gastar durabilidade ao usar adaga implícita');
+  assert.equal(archer.classSkillCooldown, 0, 'Tiro Preciso NÃO deve disparar nem anular penalidade à queima-roupa no duelo');
+  assert.equal(
+    world.pendingSurfaceVfx.some((c) => c.kind === 'precise_shot'),
+    false,
+    'Não deve emitir VFX de Tiro Preciso à queima-roupa no duelo'
+  );
+});
+
+test('v0.40.5b (6): Adaga secundária ignora alvos inativos/não-hostis (inclusive extraTarget), seleciona hostil mais próximo e respeita fronteiras 32px/52px', () => {
+  const world = createWorldState(40552);
+  world.monsters = [];
+  world.animals = [];
+
+  const archer = world.agents.find((a) => a.species === 'human' && a.alive)!;
+  const goblins = world.agents.filter((a) => a.species === 'goblin');
+  const [gobNear, gobFar, gobDead, gobDown] = goblins;
+  for (const a of world.agents) {
+    if (a.id !== archer.id) {
+      a.x = 2400;
+      a.y = 2400;
+      if (a.species === 'goblin' && a.id !== gobNear.id && a.id !== gobFar.id) {
+        a.alive = false;
+      }
+    }
+  }
+  resetCombatTransientState(archer);
+  archer.x = 600;
+  archer.y = 600;
+  archer.equipment = { ...archer.equipment!, weaponKind: 'bow', weaponTier: 'iron' };
+
+  // Alvo morto colado (10px), inconsciente colado (12px) e presa pacífica fugindo (15px) devem ser ignorados mesmo como extraTarget
+  gobDead.alive = false;
+  gobDead.x = 610;
+  gobDead.y = 600;
+
+  gobDown.alive = true;
+  gobDown.unconscious = true;
+  gobDown.x = 612;
+  gobDown.y = 600;
+
+  // Isola os dois goblins ativos enquanto valida que inativos e presa fugindo retornam Infinity
+  gobNear.alive = false;
+  gobFar.alive = false;
+
+  const fleeingPrey = {
+    id: 'an_flee_405b',
+    species: 'deer' as const,
+    x: 615,
+    y: 600,
+    vx: 0,
+    vy: 0,
+    facing: 1 as 1 | -1,
+    walkPhase: 0,
+    health: 20,
+    maxHealth: 20,
+    armorClass: 11,
+    hasAntlers: false,
+    scale: 1,
+    coatColor: '#9C6B3C',
+    fadeTimer: 0,
+    state: 'fleeing' as const,
+    stateTimer: 5,
+    targetPos: null,
+  };
+  world.animals = [fleeingPrey];
+
+  assert.equal(findNearestActiveHostileDist(archer, world, gobDead), Infinity);
+  assert.equal(findNearestActiveHostileDist(archer, world, gobDown), Infinity);
+  assert.equal(findNearestActiveHostileDist(archer, world, fleeingPrey), Infinity);
+  assert.equal(resolveArcherWeaponStance(archer, world, { extraTarget: fleeingPrey }), 'bow');
+  assert.equal(resolveArcherWeaponStance(archer, world, { extraTarget: gobDead }), 'bow');
+  assert.equal(resolveArcherWeaponStance(archer, world, { extraTarget: gobDown }), 'bow');
+
+  // Múltiplos inimigos ativos: gobFar a 80px e gobNear exatamente a 32px -> entra em dagger
+  gobFar.alive = true;
+  gobFar.unconscious = false;
+  gobFar.x = 680;
+  gobFar.y = 600;
+  gobNear.alive = true;
+  gobNear.unconscious = false;
+  gobNear.x = 632; // exatamente 32px
+  gobNear.y = 600;
+  assert.equal(resolveArcherWeaponStance(archer, world, { extraTarget: gobFar }), 'dagger');
+
+  // Exatamente 51.9px -> mantém dagger (histerese < 52px)
+  gobNear.x = 651.9;
+  assert.equal(resolveArcherWeaponStance(archer, world, { extraTarget: gobFar }), 'dagger');
+
+  // Exatamente 52px -> retorna para bow
+  gobNear.x = 652;
+  assert.equal(resolveArcherWeaponStance(archer, world, { extraTarget: gobFar }), 'bow');
+});
+
+test('v0.40.5b (7): Investida do guerreiro bloqueia contra água sem ponte ativa, ponte incompleta e obstáculo no meio do trajeto', () => {
+  const world = createWorldState(40553);
+  const warrior = world.agents.find((a) => a.species === 'human' && a.alive)!;
+  const archer = world.agents.find((a) => a.species === 'goblin' && a.alive)!;
+  world.structures = [];
+  world.resources = [];
+  world.map.decor = [];
+  world.lostGodStatues = [];
+  archer.alive = true;
+  archer.unconscious = false;
+  archer.goblinRole = 'archer';
+  warrior.alive = true;
+  warrior.unconscious = false;
+
+  // Encontra um ponto seco imediatamente ao lado de água para testar água e ponte de forma determinística
+  const river = world.map.river!;
+  let bankX = 0;
+  let bankY = 0;
+  let waterDirX = 0;
+  let waterDirY = 0;
+  let foundBank = false;
+  for (let y = 160; y < world.map.height - 160 && !foundBank; y += 20) {
+    for (let x = 160; x < world.map.width - 160 && !foundBank; x += 20) {
+      if (isPointInWater(x, y, world.map, 4)) continue;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        if (isPointInWater(x + dx * 18, y + dy * 18, world.map, 4)) {
+          bankX = x;
+          bankY = y;
+          waterDirX = dx;
+          waterDirY = dy;
+          foundBank = true;
+          break;
+        }
+      }
+    }
+  }
+  assert.ok(river && foundBank, 'Mapa deve possuir margem de água para teste de bloqueio');
+
+  // 7a) Água sem ponte ativa bloqueia avanço além da margem
+  world.map.bridge = { ...world.map.bridge, enabled: false };
+  resetCombatTransientState(warrior);
+  warrior.x = bankX;
+  warrior.y = bankY;
+  archer.x = bankX + waterDirX * 110;
+  archer.y = bankY + waterDirY * 110;
+  const waterRes = tryWarriorGapCloserCharge(warrior, archer, world, 0.05);
+  assert.equal(isPointInWater(warrior.x, warrior.y, world.map, 4), false, 'Investida não pode terminar dentro da água');
+  if (waterRes.charged) {
+    assert.ok(waterRes.movedDist < 24, 'Investida deve parar antes da borda da água');
+  }
+
+  // 7b) Ponte desativada sobre a água NÃO libera passagem
+  const midBridgeX = bankX + waterDirX * 36;
+  const midBridgeY = bankY + waterDirY * 36;
+  world.map.bridge = {
+    x: midBridgeX,
+    y: midBridgeY,
+    width: 120,
+    height: 70,
+    angle: 0,
+    enabled: false,
+  };
+  assert.equal(isPointOnBridge(midBridgeX, midBridgeY, world.map.bridge), false);
+  resetCombatTransientState(warrior);
+  warrior.x = bankX;
+  warrior.y = bankY;
+  const incBridgeRes = tryWarriorGapCloserCharge(warrior, archer, world, 0.05);
+  assert.equal(isPointInWater(warrior.x, warrior.y, world.map, 4), false, 'Ponte desativada não deve permitir atravessar água');
+  if (incBridgeRes.charged) {
+    assert.ok(incBridgeRes.movedDist < 24);
+  }
+
+  // 7c) Obstáculo sólido no meio do trajeto (início livre, bloqueado no meio) interrompe sem atravessar
+  const spot = findDryFlatSpot(world, 600, 600);
+  resetCombatTransientState(warrior);
+  warrior.x = spot.x;
+  warrior.y = spot.y;
+  archer.x = spot.x + 120;
+  archer.y = spot.y;
+  // Veio de ferro colocado em spot.x + 42 (início em 6..18px livre, bloqueado antes de atravessar)
+  world.resources.push({
+    id: 'res_mid_obs',
+    kind: 'ore_vein_iron',
+    x: spot.x + 42,
+    y: spot.y,
+    amount: 100,
+    maxAmount: 100,
+    variant: 'iron',
+    scale: 1,
+    flipX: 1,
+    regenTimer: 0,
+    swayOffset: 0,
+    hitFlash: 0,
+    treeStage: 'adult',
+    fallProgress: 0,
+    fallDirection: 1,
+    growthProgress: 1,
+    shakeTimer: 0,
+  });
+  const obsRes = tryWarriorGapCloserCharge(warrior, archer, world, 0.05);
+  assert.equal(obsRes.charged, true, 'Deve avançar o trecho inicial seguro');
+  assert.ok(warrior.x < spot.x + 30, 'Deve interromper antes do obstáculo no meio do caminho sem atravessá-lo');
+});
+
+test('v0.40.5b (8): Sucessão do Hobgoblin exige 3.0 dias contínuos completos, suporta save legado e desempata por id', () => {
+  const world = createWorldState(40554);
+  const camp = world.goblinCamps![0];
+  const campGoblins = world.agents.filter((a) => a.species === 'goblin' && a.goblinCampId === camp.id);
+  const nonShamans = campGoblins.filter((g) => g.goblinRole !== 'shaman').slice(0, 3);
+  assert.equal(nonShamans.length, 3);
+
+  // Desempate determinístico por id asc quando level, xp e age são idênticos
+  for (const g of nonShamans) {
+    g.level = 3;
+    g.xp = 50;
+    g.age = 20;
+    g.alive = true;
+    g.lifeStage = 'adult';
+  }
+  const expectedById = [...nonShamans].sort((a, b) => a.id.localeCompare(b.id))[0];
+  assert.equal(selectHobgoblinSuccessor(nonShamans)?.id, expectedById.id);
+
+  // Promove o primeiro no Dia 14 (0.0)
+  for (const g of campGoblins) {
+    g.alive = nonShamans.some((o) => o.id === g.id);
+    if (g.alive) g.lifeStage = 'adult';
+  }
+  camp.lastHobgoblinDeathDay = null;
+  camp.lastHobgoblinDeathTime = null;
+  world.time.totalDays = 14;
+  world.time.dayProgress = 0.0;
+  updateGoblinCampsDaily(world, () => 0.5);
+  assert.equal(expectedById.goblinRole, 'hobgoblin');
+
+  // Morte no fim do Dia 15 (15.9) -> só pode promover em 18.9 (não em 18.0 nem 18.8!)
+  const killer = world.agents.find((a) => a.species === 'human' && a.alive)!;
+  killer.x = expectedById.x + 18;
+  killer.y = expectedById.y;
+  expectedById.hp = 1;
+  expectedById.needs.health = 1;
+  world.time.totalDays = 15;
+  world.time.dayProgress = 0.9;
+  resolveAgentVsAgentAttack(killer, expectedById, world, () => 0.99);
+  assert.equal(expectedById.alive, false);
+  assert.equal(camp.lastHobgoblinDeathDay, 15);
+  assert.ok(Math.abs((camp.lastHobgoblinDeathTime ?? 0) - 15.9) < 1e-6);
+
+  // Round-trip saveManager preserva fração exata de lastHobgoblinDeathTime
+  const env = buildWorldSaveEnvelope(world, null, '2026-01-01T00:00:00.000Z');
+  const parsed = parseWorldSaveJson(JSON.stringify(env));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    const savedCamp = parsed.envelope.world.goblinCamps?.[0];
+    assert.ok(Math.abs((savedCamp?.lastHobgoblinDeathTime ?? 0) - 15.9) < 1e-6);
+  }
+
+  // Repõe 3º vivo (xamã) e testa fronteiras exatas
+  const shaman = campGoblins.find((g) => g.goblinRole === 'shaman')!;
+  shaman.alive = true;
+  shaman.lifeStage = 'adult';
+  const survivors = nonShamans.filter((g) => g.id !== expectedById.id);
+
+  // Início do 3º dia (18.0 -> apenas 2.1 dias corridos) -> BLOQUEADO!
+  world.time.totalDays = 18;
+  world.time.dayProgress = 0.0;
+  updateGoblinCampsDaily(world, () => 0.5);
+  assert.equal(survivors.some((g) => g.goblinRole === 'hobgoblin'), false);
+
+  // 18.8 (2.9 dias corridos) -> AINDA BLOQUEADO!
+  world.time.totalDays = 18;
+  world.time.dayProgress = 0.8;
+  updateGoblinCampsDaily(world, () => 0.5);
+  assert.equal(survivors.some((g) => g.goblinRole === 'hobgoblin'), false);
+
+  // 18.9 (3.0 dias completos) -> DESBLOQUEADO!
+  world.time.totalDays = 18;
+  world.time.dayProgress = 0.9;
+  updateGoblinCampsDaily(world, () => 0.5);
+  assert.equal(survivors.some((g) => g.goblinRole === 'hobgoblin'), true);
+
+  // Save legado sem nenhuma data -> elegível imediatamente no próximo ciclo
+  for (const g of survivors) g.goblinRole = 'warrior';
+  camp.lastHobgoblinDeathDay = null;
+  camp.lastHobgoblinDeathTime = null;
+  world.time.totalDays = 19;
+  world.time.dayProgress = 0.1;
+  updateGoblinCampsDaily(world, () => 0.5);
+  assert.equal(survivors.some((g) => g.goblinRole === 'hobgoblin'), true);
+});
+
+test('v0.40.5b (9): Prioridade estrita de balões vence selecionado na fogueira e etiqueta (mantendo VFX); dungeon emite precise_shot', () => {
+  const world = createWorldState(40555);
+  const [selectedAg, urgentA, urgentB] = world.agents.filter((a) => a.species === 'human' && a.alive);
+  for (const a of world.agents) {
+    a.speech = null;
+    a.inDungeonId = null;
+    a.isInsideHouse = false;
+    a.activeCamp = null;
+  }
+
+  // Fogueira exatamente junto ao agente selecionado + socializing para maximizar bônus antigo (nearFire+selected+socializing)
+  world.structures.push({
+    id: 'str_fire_405b',
+    kind: 'campfire',
+    name: 'Fogueira Central',
+    villageId: world.villages[0]?.id,
+    x: 500,
+    y: 500,
+    complete: true,
+    buildProgress: 100,
+    level: 1,
+    targetLevel: 1,
+    upgrading: false,
+    capacity: 0,
+    roofColor: '#8B5A2B',
+    woodTone: '#8B5A2B',
+    variant: 0,
+  });
+
+  selectedAg.x = 505;
+  selectedAg.y = 500;
+  selectedAg.action = 'socializing';
+  selectedAg.speech = { text: 'Bela noite perto da fogueira.', timer: 4, priority: 5 };
+
+  urgentA.x = 640; // longe da fogueira
+  urgentA.y = 500;
+  urgentA.action = 'defending';
+  urgentA.speech = { text: 'Socorro! Às armas!', timer: 3, priority: 6 };
+
+  urgentB.x = 660; // longe da fogueira
+  urgentB.y = 500;
+  urgentB.action = 'defending';
+  urgentB.speech = { text: 'Vou curar você!', timer: 3, priority: 6 };
+
+  const pool = createSurfaceVfxPool();
+  spawnSurfaceVfx(pool, {
+    kind: 'precise_shot',
+    x: 510,
+    y: 510,
+    targetX: 600,
+    targetY: 510,
+    skillLabel: 'Tiro Preciso',
+    color: '#FBBF24',
+  });
+
+  const sel = { type: 'agent' as const, id: selectedAg.id };
+  const cam = { x: 520, y: 500, zoom: 1.5 };
+  const bounds = { left: 0, right: 1200, top: 0, bottom: 1200 };
+
+  // 2 falas urgentes (priority 6, longe da fogueira) DEVEM vencer o selecionado na fogueira E a etiqueta
+  const speechIds = selectActiveTextSpeechIds(world, cam, sel, bounds);
+  assert.equal(speechIds.has(urgentA.id), true);
+  assert.equal(speechIds.has(urgentB.id), true);
+  assert.equal(speechIds.has(selectedAg.id), false);
+
+  const combined = selectActiveSurfaceBubbles(world, cam, sel, pool.skillTags, bounds);
+  assert.equal(combined.speechIds.size, 2);
+  assert.equal(combined.speechIds.has(urgentA.id), true);
+  assert.equal(combined.speechIds.has(urgentB.id), true);
+  assert.equal(combined.speechIds.has(selectedAg.id), false);
+  assert.equal(combined.skillTagIndices.length, 0);
+  // Mesmo com a etiqueta omitida, o VFX do golpe continua ativo!
+  assert.equal(pool.slots.some((s) => s.active && s.kind === 'precise_shot'), true);
+
+  // Sem falas urgentes, a etiqueta (Faixa 2) vence o agente selecionado perto da fogueira (Faixa 1)!
+  urgentB.speech = null;
+  const oneUrgent = selectActiveSurfaceBubbles(world, cam, sel, pool.skillTags, bounds);
+  assert.equal(oneUrgent.speechIds.has(urgentA.id), true);
+  assert.equal(oneUrgent.skillTagIndices.length, 1);
+  assert.equal(oneUrgent.speechIds.has(selectedAg.id), false);
+
+  // Na masmorra, Tiro Preciso usa kind visual distinto 'precise_shot'
+  const dgnChoreo = createDungeonRoomChoreographyState();
+  consumeDungeonVisualEvent(dgnChoreo, {
+    seq: 1,
+    vfxKind: 'precise_shot',
+    sourceId: selectedAg.id,
+    targetId: urgentA.id,
+    skillLabel: 'Tiro Preciso',
+    floatText: '-12',
+    floatColor: '#FDE047',
+    atMs: 1000,
+  });
+  assert.equal(dgnChoreo.vfxPool.some((s) => s.active && s.kind === 'precise_shot'), true);
+  assert.equal(dgnChoreo.floatPool.some((s) => s.active && s.text === 'Tiro Preciso' && s.color === '#FBBF24'), true);
+});
+

@@ -3588,6 +3588,10 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             lastHobgoblinDeathDay: isFiniteNumber(c.lastHobgoblinDeathDay)
               ? Math.floor(c.lastHobgoblinDeathDay)
               : null,
+            lastHobgoblinDeathTime:
+              isFiniteNumber(c.lastHobgoblinDeathTime) && c.lastHobgoblinDeathTime >= 0
+                ? c.lastHobgoblinDeathTime
+                : null,
           }))
       : ((migrated = true), []),
     banditCamps: Array.isArray(rawWorld.banditCamps)

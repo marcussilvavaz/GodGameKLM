@@ -1570,8 +1570,10 @@ export interface GoblinCamp {
   respawnAfterDays: number;
   lastRaidDay: number;
   lastSpawnDay: number;
-  /** Dia total em que o último Hobgoblin deste acampamento morreu (espera de 3 dias para sucessão). */
+  /** Dia total em que o último Hobgoblin deste acampamento morreu (retrocompatibilidade de saves antigos). */
   lastHobgoblinDeathDay?: number | null;
+  /** Instante contínuo em dias (`totalDays + dayProgress`) da morte do último Hobgoblin (espera exata de 3.0 dias). */
+  lastHobgoblinDeathTime?: number | null;
 }
 
 export interface GoblinRaidState {
