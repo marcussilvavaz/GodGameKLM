@@ -1370,9 +1370,9 @@ export function getAnimalCombatProfile(species: AnimalSpecies): {
 } {
   switch (species) {
     case 'rabbit':
-      return { armorClass: 12, attackBonus: 0, damageDie: 1, damageBonus: 0, cooldown: 2.0 };
+      return { armorClass: 10, attackBonus: 0, damageDie: 1, damageBonus: 0, cooldown: 2.0 };
     case 'deer':
-      return { armorClass: 12, attackBonus: 2, damageDie: 4, damageBonus: 0, cooldown: 1.65 };
+      return { armorClass: 11, attackBonus: 2, damageDie: 4, damageBonus: 0, cooldown: 1.65 };
     case 'boar':
     default:
       return { armorClass: 11, attackBonus: 3, damageDie: 4, damageBonus: 1, cooldown: 1.55 };

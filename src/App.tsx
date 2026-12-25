@@ -3135,7 +3135,7 @@ export default function App() {
             </div>
 
             {/* Lateral direita no desktop e paisagem / folha inferior compacta no celular retrato */}
-            <div className="inspector-slot my-1.5 flex flex-1 items-end justify-center sm:my-2 sm:items-start sm:justify-end">
+            <div className="inspector-slot my-1.5 flex flex-1 items-end justify-center sm:my-2 sm:items-start sm:justify-end pointer-events-none">
               <InspectorPanel
                 agent={hud.selectedAgent}
                 relations={hud.selectedAgentRelations}
@@ -3202,7 +3202,7 @@ export default function App() {
                 onInteract={clearTargetingState}
               />
 
-              <div className="flex shrink-0 flex-col items-end gap-2">
+              <div className="flex shrink-0 flex-col items-end gap-2 relative z-30 pointer-events-auto">
                 <DivineToolbar
                   activePower={activeMapPower}
                   activeSummonCreature={activeSummonCreature}

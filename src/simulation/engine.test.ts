@@ -2494,7 +2494,8 @@ test('v0.16.0: saveManager hidrata saves legados da v0.15.0 sem stats/HP/CA e li
     assert.ok(ag.maxHp >= 10 && ag.hp > 0);
   }
   for (const an of migrated.envelope.world.animals) {
-    assert.ok(an.armorClass >= 11, 'animais legados devem receber armorClass da espécie');
+    const expectedAc = an.species === 'rabbit' ? 10 : 11;
+    assert.equal(an.armorClass, expectedAc, 'animais legados devem receber armorClass da espécie');
   }
 });
 

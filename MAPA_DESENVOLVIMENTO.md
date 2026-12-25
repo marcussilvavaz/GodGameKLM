@@ -8,8 +8,8 @@
 
 - **Projeto:** ProjetoGod — God Game / Sandbox de simulação emergente focado em indivíduos.
 - **Stack:** React 19 + TypeScript + Express (`server.ts`) + Tailwind CSS v4 + HTML5 Canvas 2D + Web Audio API + `@google/genai` server-side (sem pixel art; estilo 2.5D Top-Down 3/4 de livro ilustrado à mão com **292 entradas no `manifest.json`** incluindo **20 rigsheets canônicos de 10 peças** (`RIG_TEMPLATE_HUMANOID` com raças, armaduras, Manto Élfico, Cota de Malha, Peles de Orc, 4 Vestes Sacerdotais `robe_priest_*_rigsheet`, Goblin, Bandido e monstros humanoides), **7 rigsheets canônicos de 7 peças** (`RIG_TEMPLATE_QUADRUPED`), **1 rigsheet de aranha de 10 peças** (`RIG_TEMPLATE_SPIDER`), **4 estátuas do Deus Perdido (`statue_lost_god_*`)**, **Santuário da Fé (`shrine_sanctuary`)**, **4 escudos heráldicos raciais pintados** (`realm_crest_human`/`_elf`/`_dwarf`/`_orc`), `weapon_halberd`, `hat_elf_hood`, cabeças femininas carecas raciais, `tool_pickaxe`, quadros do Slime e **10 texturas seamless de bioma** em `terrain/`).
-- **Versão Atual:** **v0.40.5b — Fechamento das 3 Brechas da v0.40.5 & 9 Testes de Endurecimento**.
-- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), todas as travas e correções da `v0.40.4`/`v0.40.5` preservadas, **441/441 testes determinísticos** em 54 arquivos (`432` anteriores + `9` novos de endurecimento em `v0404.test.ts` e `v0405.test.ts`).
+- **Versão Atual:** **v0.40.6 — Saque no Percurso & Calibração da Fauna Atual**.
+- **Escopo Respeitado:** Zero sprites novos (`manifest.json` mantido em `292/295`, `MAX_LOADED_SPRITES = 295`), escopo estrito em saque no chão (`loot_pouch`) e calibração de Coelho/Cervo (preservando Javali, `ambientLife.ts`, matilhas e demais sistemas), **447/447 testes determinísticos** em 55 arquivos (`441` anteriores + `6` novos em `v0406.test.ts`).
 
 ---
 
@@ -240,6 +240,20 @@ Separação estrita entre **Tipos**, **Simulação (IA, Personalidade, Profissõ
 ---
 
 ## 4. Changelog
+
+### 2026-12-25 — v0.40.6 (Saque no Percurso & Calibração da Fauna Atual)
+- **Resumo:** Corrige duplicação de moedas em espólios de morte, adiciona coleta periódica leve de saques no percurso para moradores/aliados e bandidos com travas rígidas de prioridade e espaço na bolsa, protege integralmente equipamentos/materiais/relíquias/itens únicos/itens de missão contra catadores goblins e calibra Coelho e Cervo (mantendo Javali intacto), com **zero sprites novos (`292/295`)**.
+- **Regras de negócio & correções:**
+  1. **Zero duplicação de moedas no espólio de morte (`src/simulation/guild.ts`):** em `resolveEquipmentInheritance`, quando uma morte sem herdeiro/cofre gera múltiplas bolsinhas anti-limbo, as moedas saem em **uma única bolsinha** (demais bolsinhas da mesma morte saem com `0` moedas), nunca ultrapassam `deadAgent.coins` e debitam o saldo real do falecido.
+  2. **Checagem periódica leve em deslocamento para moradores/aliados (`src/simulation/engine.ts`):** `canAgentFitLootPouch`, `findNearbyCollectibleLootPouch` e `tryPeriodicEnRouteLootPickup` (cooldown leve `1.0 s` em `WeakMap<Agent, number>`, raio preservado em `145 px`, sem trava de dono/`killerId`, jovens e adultos elegíveis, crianças excluídas) permitem notar e recolher bolsinhas durante deslocamento rotineiro (`wandering`, `delivering` não urgente e caminhada até nós de coleta/comércio/social). Travas obrigatórias: **nunca interrompe** combate (`defending`), fuga (`fleeing`), resgate (`rescuing`), entrega urgente (`isUrgentAgentDelivery`: comida/madeira críticas, peles no Inverno, bolsa cheia ou saúde/energia/fome críticas) nem desvia agente cuja bolsa não comporta o saque (`canAgentFitLootPouch`). Aplicado também em `chooseNextAction` e `exploring`.
+  3. **Bandidos saqueando bolsinhas (`src/simulation/bandits.ts`):** `BANDIT_LOOT_RADIUS = 145` no Passo 2b de `stepBanditWorld` permite que bandidos ociosos/em patrulha recolham bolsinhas não-únicas (`!p.neverExpires`) em até `145 px`, somando ao saque do bandido e `camp.plunder` sem jamais interromper combate, extorsão ou fuga/retirada.
+  4. **Proteção integral de itens contra Goblins (`src/simulation/goblins.ts`):** helper exportado `isLootPouchEligibleForGoblin` aplicado tanto no acampamento quanto durante raids impede que catadores goblins peguem qualquer bolsinha contendo equipamento (`craftedItem`), material (`materials`), relíquia (`specialItem`), item único (`rarity === 'Único'` / `neverExpires`) ou item de missão/mapa rasgado (`tornMap` e campos defensivos `relic`/`uniqueItem`/`questItem`/`missionItem`/`equipment`), mantendo o saque de bolsinhas comuns elegíveis.
+  5. **Calibração da fauna atual (`src/simulation/engine.ts`, `src/simulation/combat.ts`, `src/simulation/mapGenerator.ts`, `src/simulation/monsters.ts`, `src/simulation/worldEvents.ts`):**
+     - **Coelho (`rabbit`):** `HP = 7`, `CA = 10`, `fleeSpeed = 58` (abaixo da velocidade base de caçadores adultos; carne `3` / Inverno `2` e XP `5` preservados).
+     - **Cervo (`deer`):** `HP = 20`, `CA = 11` (`fleeSpeed = 60`, coice defensivo condicional, carne `6` / Inverno `4` e XP `10` preservados).
+     - **Javali (`boar`):** preservado intacto (`HP = 30`, `CA = 11`, `fleeSpeed = 54`, retaliação, carne `8` / Inverno `6`, XP `16`).
+- **Arquivos & banco/save afetados:** `src/simulation/guild.ts`, `src/simulation/engine.ts`, `src/simulation/bandits.ts`, `src/simulation/goblins.ts`, `src/simulation/combat.ts`, `src/simulation/mapGenerator.ts`, `src/simulation/monsters.ts`, `src/simulation/worldEvents.ts`, `src/simulation/v0406.test.ts` (novo, 6 testes determinísticos), `src/simulation/engine.test.ts` (ajuste cirúrgico na asserção de `armorClass` legado de animais para validar CA `10` em coelho e `11` em cervo/javali), `MAPA_DESENVOLVIMENTO.md`. Nenhum schema de banco ou formato de save alterado (0 bytes extras no `localStorage`).
+- **Status de Build & Testes:** `npx tsc --noEmit` (`lint_applet`) PASS, `compile_applet` PASS, suíte completa **447/447 testes aprovados** em 55 arquivos, `manifest.json` mantido em **292/295**.
 
 ### 2026-12-24 — v0.40.5b (Fechamento das 3 Brechas da v0.40.5 & 9 Testes de Endurecimento)
 - **Resumo:** Fecha as 3 brechas residuais identificadas na auditoria da `v0.40.5` e adiciona os 9 testes de endurecimento da `v0.40.4` e `v0.40.5`, mantendo **zero sprites novos (`292/295`)**.
@@ -2422,13 +2436,16 @@ O `manifest.json` conta atualmente com **279 entradas WebP** otimizadas e regist
 
 - **Integridade de Tipos (`npx tsc --noEmit` & `lint_applet`):** Aprovado sem erros.
 - **Empacotamento de Produção (`npm run build` / `compile_applet` & bundle `server.ts`):** Aprovado sem erros.
-- **Suíte Determinística (`src/simulation/*.test.ts`, 54 arquivos):** **441/441 testes aprovados** (0 falhas).
+- **Suíte Determinística (`src/simulation/*.test.ts`, 55 arquivos):** **447/447 testes aprovados** (0 falhas).
 
-## 7. Status Atual de Testes, Build & Sincronização (v0.40.5b — Concluído)
+## 7. Status Atual de Testes, Build & Sincronização (v0.40.6 — Concluído)
 
-- **Versão Validada:** `v0.40.5b` — Fechamento das 3 Brechas da `v0.40.5` & 9 Testes de Endurecimento, com **441 testes determinísticos aprovados** em 54 arquivos (`src/simulation/engine.test.ts` + `v0281b`..`v0405.test.ts`) e `292/295` sprites preservados.
-- **Typecheck (`npx tsc --noEmit`):** PASS (0 erros).
-- **Build Cliente (`vite build` / `compile_applet`):** PASS (0 erros).
-- **Lint (`lint_applet`):** PASS (0 erros).
-- **Suíte Completa (`src/simulation/*.test.ts`):** PASS — **441/441 testes passando** (`432/432` anteriores + `4` novos em `v0404.test.ts` + `5` novos em `v0405.test.ts`; `v0300b.test.ts` atualizado para `precise_shot`).
-- **Próximo passo sugerido:** Nenhuma pendência no pacote `v0.40.5`/`v0.40.5b`; pronto para validação manual em campo.
+- **Versão Validada:** `v0.40.6` — Saque no Percurso & Calibração da Fauna Atual (sem novos sprites, preservando `292/295` e o patch de UI desktop do `InspectorPanel`).
+- **Principais Entregas:**
+  1. Moedas de espólio de morte em `resolveEquipmentInheritance` limitadas a uma única bolsinha e debitadas de `deadAgent.coins` (zero duplicação).
+  2. Coleta periódica leve de `loot_pouch` em deslocamento (`145 px`, cooldown `1.0 s` em `WeakMap`, respeito estrito a espaço na bolsa e bloqueio em combate, fuga, resgate e entrega urgente; crianças excluídas).
+  3. Bandidos coletando bolsinhas em até `145 px` quando ociosos/em patrulha sem interromper combate, extorsão ou fuga.
+  4. Goblins catadores (acampamento e raid) filtrados por `isLootPouchEligibleForGoblin`, protegendo equipamentos, materiais, relíquias, itens únicos e itens de missão.
+  5. Coelho calibrado (`HP 7`, `CA 10`, `fleeSpeed 58`), Cervo calibrado (`HP 20`, `CA 11`, `fleeSpeed 60`) e Javali mantido intacto (`HP 30`, `CA 11`, `fleeSpeed 54`) em todos os pontos de spawn/perfil.
+- **Arquivos Afetados:** `src/simulation/guild.ts`, `src/simulation/engine.ts`, `src/simulation/bandits.ts`, `src/simulation/goblins.ts`, `src/simulation/combat.ts`, `src/simulation/mapGenerator.ts`, `src/simulation/monsters.ts`, `src/simulation/worldEvents.ts`, `src/simulation/v0406.test.ts`, `src/simulation/engine.test.ts`, `MAPA_DESENVOLVIMENTO.md`.
+- **Typecheck & Build:** PASS (0 erros, **447/447 testes determinísticos aprovados** em 55 arquivos, `292/295` sprites mantidos).

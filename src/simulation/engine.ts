@@ -6,6 +6,7 @@ import type {
   DayPhase,
   GuildQuest,
   HeldItem,
+  LootPouch,
   MapArchetype,
   Monster,
   ResourceNode,
@@ -179,6 +180,7 @@ import {
   SPEAR_HUNTER_RANGE,
   applyAgentHpDelta,
   beginWorldCooldownTick,
+  canEquip,
   computeAgentMaxHp,
   endWorldCooldownTick,
   getAgentColdResist,
@@ -192,6 +194,8 @@ import {
   resolveAgentWeaponAttack,
   resolveAnimalRetaliationAttack,
   resolveArcherWeaponStance,
+  scoreCraftedItemForAgent,
+  scoreEquippedSlotForAgent,
   stepRangedKiting,
   stepUnconsciousAgent,
   syncAgentHealthPct,
@@ -231,10 +235,14 @@ import {
 } from './economy';
 import { STRUCTURE_ECONOMY_COSTS, getBiomeTier } from './economyTable';
 import {
+  ALL_BIOME_MATERIAL_IDS,
+  DUNGEON_LOOT_STACK_SIZE,
+  MATERIAL_STACK_SIZE,
   addMaterialToBag,
   consumeTravelRationCharge,
   consumeVillageMaterials,
   ensureAgentBag,
+  getAgentFreeBagSlots,
   getBagMaterialsTotal,
   hasDeliverableBagGoods,
   hasVillageMaterials,
@@ -2681,18 +2689,9 @@ export function chooseNextAction(world: WorldState, agent: Agent, rng: () => num
     return;
   }
 
-  // 4b. Saquinho físico de loot próximo no chão (<= 145px) — coleta rápida sem loop
+  // 4b. Saquinho físico de loot próximo no chão (<= 145px) — coleta rápida respeitando espaço na bolsa
   if (agent.lifeStage !== 'child' && (world.lootPouches?.length ?? 0) > 0) {
-    let nearestPouch = null as NonNullable<WorldState['lootPouches']>[number] | null;
-    let bestPouchDist = 145;
-    for (const p of world.lootPouches ?? []) {
-      if (p.claimed) continue;
-      const d = Math.hypot(p.x - agent.x, p.y - agent.y);
-      if (d < bestPouchDist) {
-        bestPouchDist = d;
-        nearestPouch = p;
-      }
-    }
+    const nearestPouch = findNearbyCollectibleLootPouch(world, agent, EN_ROUTE_LOOT_RADIUS);
     if (nearestPouch) {
       agent.action = 'looting';
       agent.actionLabel = nearestPouch.isHighRarity
@@ -3357,15 +3356,210 @@ export interface AnimalSpeciesStats {
   scarChance: number;
 }
 
+export const EN_ROUTE_LOOT_RADIUS = 145;
+export const EN_ROUTE_LOOT_CHECK_INTERVAL_SEC = 1.0;
+
+const enRouteLootCheckCooldownByAgent = new WeakMap<Agent, number>();
+
+/**
+ * Verifica se o agente consegue comportar o conteúdo de um saquinho de loot
+ * sem desperdiçar itens por bolsa cheia ou slot reserva já ocupado.
+ */
+export function canAgentFitLootPouch(
+  agent: Agent,
+  pouch: LootPouch,
+  world: WorldState
+): boolean {
+  if (pouch.claimed) return false;
+  const bag = ensureAgentBag(agent);
+  const eq = ensureAgentEquipment(agent);
+  const freeSlots = getAgentFreeBagSlots(agent);
+  let extraSlots = 0;
+
+  if ((pouch.dungeonLoot ?? 0) > 0) {
+    const curSlots = Math.ceil((bag.dungeonLoot ?? 0) / DUNGEON_LOOT_STACK_SIZE);
+    const nextSlots = Math.ceil(((bag.dungeonLoot ?? 0) + pouch.dungeonLoot) / DUNGEON_LOOT_STACK_SIZE);
+    extraSlots += Math.max(0, nextSlots - curSlots);
+  }
+
+  if (pouch.materials) {
+    for (const matId of ALL_BIOME_MATERIAL_IDS) {
+      const qty = pouch.materials[matId] ?? 0;
+      if (qty <= 0) continue;
+      const cur = bag.materials?.[matId] ?? 0;
+      const curSlots = Math.ceil(cur / MATERIAL_STACK_SIZE);
+      const nextSlots = Math.ceil((cur + qty) / MATERIAL_STACK_SIZE);
+      extraSlots += Math.max(0, nextSlots - curSlots);
+    }
+  }
+
+  if (pouch.craftedItem) {
+    const item = pouch.craftedItem;
+    const rules = getWorldRules(world);
+    const equipCheck = canEquip(agent, item, { strictClassProficiency: rules.strictClassProficiency });
+    const willEquipDirectly =
+      equipCheck.ok &&
+      scoreCraftedItemForAgent(agent, item) > scoreEquippedSlotForAgent(agent, item.slot);
+    if (!willEquipDirectly) {
+      if (bag.spareCraftedItem !== null) return false;
+      extraSlots += 1;
+    }
+  }
+
+  if (pouch.specialItem) {
+    if (eq.specialItem) {
+      if (bag.spareRelic !== null) return false;
+      extraSlots += 1;
+    }
+  }
+
+  return extraSlots <= freeSlots;
+}
+
+export function findNearbyCollectibleLootPouch(
+  world: WorldState,
+  agent: Agent,
+  maxDist = EN_ROUTE_LOOT_RADIUS
+): LootPouch | null {
+  if (agent.lifeStage === 'child') return null;
+  const pouches = world.lootPouches;
+  if (!pouches || pouches.length === 0) return null;
+  let nearest: LootPouch | null = null;
+  let bestDist = maxDist;
+  for (let i = 0; i < pouches.length; i++) {
+    const p = pouches[i];
+    if (p.claimed) continue;
+    const d = Math.hypot(p.x - agent.x, p.y - agent.y);
+    if (d <= bestDist && canAgentFitLootPouch(agent, p, world)) {
+      bestDist = d;
+      nearest = p;
+    }
+  }
+  return nearest;
+}
+
+function isUrgentAgentDelivery(world: WorldState, agent: Agent, village: Village): boolean {
+  if (isAgentBagFull(agent)) return true;
+  if (
+    agent.needs.hunger >= 65 ||
+    agent.needs.energy <= 28 ||
+    agent.needs.health <= 55 ||
+    Boolean(agent.condition)
+  ) {
+    return true;
+  }
+  if (agent.carryingFood > 0) {
+    let aliveVillageHumans = 0;
+    for (let i = 0; i < world.agents.length; i++) {
+      const a = world.agents[i];
+      if (a.alive && a.species === 'human' && (a.villageId || world.villages[0]?.id) === village.id) {
+        aliveVillageHumans++;
+      }
+    }
+    if (village.food < Math.max(10, aliveVillageHumans * 2)) return true;
+  }
+  if (agent.carryingWood > 0 && village.wood < 6) return true;
+  if ((agent.carryingPelts ?? 0) > 0 && world.time.season === 'Inverno') return true;
+  return false;
+}
+
+function tryPeriodicEnRouteLootPickup(
+  world: WorldState,
+  agent: Agent,
+  village: Village,
+  night: boolean,
+  simDt: number
+): boolean {
+  if (!world.lootPouches || world.lootPouches.length === 0) return false;
+  if (
+    agent.lifeStage === 'child' ||
+    night ||
+    agent.unconscious ||
+    agent.isInsideHouse ||
+    Boolean(agent.inDungeonId) ||
+    Boolean(agent.captiveInStructureId)
+  ) {
+    return false;
+  }
+  if (
+    agent.needs.hunger >= 70 ||
+    agent.needs.energy <= 28 ||
+    agent.needs.health <= 55 ||
+    Boolean(agent.condition)
+  ) {
+    return false;
+  }
+
+  // Apenas ações rotineiras de deslocamento; nunca interrompe combate, fuga, resgate nem entrega urgente
+  let eligibleRoutineTravel = false;
+  if (agent.action === 'wandering') {
+    eligibleRoutineTravel = true;
+  } else if (agent.action === 'delivering') {
+    eligibleRoutineTravel = !isUrgentAgentDelivery(world, agent, village);
+  } else if (
+    (agent.action === 'foraging' ||
+      agent.action === 'chopping' ||
+      agent.action === 'mining' ||
+      agent.action === 'fishing' ||
+      agent.action === 'farming' ||
+      agent.action === 'herbalism') &&
+    agent.targetPos !== null &&
+    agent.actionTimer <= 0.05
+  ) {
+    eligibleRoutineTravel = true;
+  } else if (
+    (agent.action === 'trading' || agent.action === 'socializing') &&
+    agent.targetPos !== null &&
+    Math.hypot(agent.targetPos.x - agent.x, agent.targetPos.y - agent.y) > 36
+  ) {
+    eligibleRoutineTravel = true;
+  }
+
+  if (!eligibleRoutineTravel) return false;
+
+  const prevCd = enRouteLootCheckCooldownByAgent.get(agent) ?? 0;
+  const nextCd = prevCd - simDt;
+  if (nextCd > 0) {
+    enRouteLootCheckCooldownByAgent.set(agent, nextCd);
+    return false;
+  }
+  enRouteLootCheckCooldownByAgent.set(agent, EN_ROUTE_LOOT_CHECK_INTERVAL_SEC);
+
+  // Não desviar sob ameaça imediata ou raid ativa contra a própria aldeia
+  if (
+    world.activeGoblinRaid &&
+    world.activeGoblinRaid.targetVillageId === village.id &&
+    Math.hypot(agent.x - village.centerX, agent.y - village.centerY) <= 650
+  ) {
+    return false;
+  }
+  if (findImmediateHostileThreatNear(world, agent, 220) !== null) {
+    return false;
+  }
+
+  const nearbyPouch = findNearbyCollectibleLootPouch(world, agent, EN_ROUTE_LOOT_RADIUS);
+  if (!nearbyPouch) return false;
+
+  agent.action = 'looting';
+  agent.actionLabel = nearbyPouch.isHighRarity
+    ? 'Recolhendo saque lendário'
+    : 'Recolhendo saque';
+  agent.heldItem = 'none';
+  agent.targetId = nearbyPouch.id;
+  agent.targetPos = { x: nearbyPouch.x, y: nearbyPouch.y };
+  agent.actionTimer = 10;
+  return true;
+}
+
 export function getAnimalSpeciesStats(species: Animal['species']): AnimalSpeciesStats {
   switch (species) {
     case 'rabbit':
       return {
         label: 'coelho',
         meatYield: 3,
-        maxHealth: 16,
+        maxHealth: 7,
         wanderSpeed: 38,
-        fleeSpeed: 74,
+        fleeSpeed: 58,
         threatDist: 168,
         scarChance: 0,
       };
@@ -3384,7 +3578,7 @@ export function getAnimalSpeciesStats(species: Animal['species']): AnimalSpecies
       return {
         label: 'cervo',
         meatYield: 6,
-        maxHealth: 32,
+        maxHealth: 20,
         wanderSpeed: 30,
         fleeSpeed: 60,
         threatDist: 148,
@@ -3953,6 +4147,9 @@ function updateAgent(
   }
 
   const moveSpeed = getAgentSpeed(agent, world);
+
+  // Checagem periódica leve de saque no percurso (<= 145px, somente deslocamento rotineiro)
+  tryPeriodicEnRouteLootPickup(world, agent, village, night, simDt);
 
   switch (agent.action) {
     case 'discovering': {
@@ -5191,10 +5388,11 @@ function updateAgent(
         simDt,
         world
       );
-      // Se passou perto de um saquinho de loot no chão, pivota para recolher
-      const nearbyPouch = (world.lootPouches ?? []).find(
-        (p) => !p.claimed && Math.hypot(p.x - agent.x, p.y - agent.y) < 150
-      );
+      // Se passou perto de um saquinho de loot no chão (<= 145px) e tem espaço, pivota para recolher
+      const nearbyPouch =
+        findImmediateHostileThreatNear(world, agent, 220) === null
+          ? findNearbyCollectibleLootPouch(world, agent, EN_ROUTE_LOOT_RADIUS)
+          : null;
       if (nearbyPouch) {
         agent.action = 'looting';
         agent.targetId = nearbyPouch.id;

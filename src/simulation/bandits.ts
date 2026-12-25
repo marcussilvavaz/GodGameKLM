@@ -4,6 +4,7 @@ import {
   type Agent,
   type BanditCamp,
   type BanditRole,
+  type LootPouch,
   type Structure,
   type WorldState,
 } from '../types/world';
@@ -25,6 +26,7 @@ import {
   computeAgentMaxHp,
   getStatModifier,
   GOBLIN_ARCHER_KITE_DISTANCE,
+  pushCombatTextCue,
   resolveArcherWeaponStance,
   stepRangedKiting,
   syncAgentHealthPct,
@@ -50,6 +52,7 @@ export const BANDIT_MAX_PER_CAMP = 5;
 export const BANDIT_INITIAL_MIN = 3;
 export const BANDIT_INITIAL_MAX = 4;
 export const BANDIT_EXTORT_RADIUS = 120;
+export const BANDIT_LOOT_RADIUS = 145;
 export const BANDIT_AGGRO_RADIUS = 210;
 export const BANDIT_ATTACK_RANGE = 40;
 export const BANDIT_ARCHER_RANGE = 165;
@@ -1422,6 +1425,68 @@ export function stepBanditWorld(
         }
       }
       continue;
+    }
+
+    // 2b. Saque oportunista de bolsinhas no chão (<= 145px) sem interromper combate, extorsão ou fuga
+    if (
+      (!bandit.banditState || bandit.banditState === 'patrolling' || bandit.banditState === 'idle') &&
+      bandit.action !== 'retreating' &&
+      bandit.action !== 'fleeing' &&
+      bandit.action !== 'defending' &&
+      Array.isArray(world.lootPouches) &&
+      world.lootPouches.length > 0
+    ) {
+      let nearestPouch: LootPouch | null = null;
+      let bestPouchDist = BANDIT_LOOT_RADIUS;
+      for (let i = 0; i < world.lootPouches.length; i++) {
+        const p = world.lootPouches[i];
+        if (p.claimed || p.neverExpires) continue;
+        const d = Math.hypot(p.x - bandit.x, p.y - bandit.y);
+        if (d <= bestPouchDist) {
+          bestPouchDist = d;
+          nearestPouch = p;
+        }
+      }
+      if (nearestPouch) {
+        bandit.action = 'looting';
+        bandit.actionLabel = 'Saqueando espólio';
+        bandit.targetId = nearestPouch.id;
+        bandit.targetPos = { x: nearestPouch.x, y: nearestPouch.y };
+        moveBanditToward(world, bandit, nearestPouch.x, nearestPouch.y, 46, dt);
+        const dPouch = Math.hypot(nearestPouch.x - bandit.x, nearestPouch.y - bandit.y);
+        if (dPouch <= 28) {
+          nearestPouch.claimed = true;
+          const idx = world.lootPouches.indexOf(nearestPouch);
+          if (idx >= 0) world.lootPouches.splice(idx, 1);
+          const coinsGain = Math.max(0, Math.floor(nearestPouch.coins ?? 0));
+          const materialUnits = nearestPouch.materials
+            ? Object.values(nearestPouch.materials).reduce(
+                (acc, v) => acc + Math.max(0, v ?? 0),
+                0
+              )
+            : 0;
+          const extraPlunder =
+            (nearestPouch.dungeonLoot ?? 0) * 3 +
+            materialUnits +
+            (nearestPouch.craftedItem
+              ? Math.max(4, Math.round(nearestPouch.craftedItem.baseValue * 0.4))
+              : 0) +
+            (nearestPouch.specialItem ? 8 : 0);
+          const totalGain = Math.max(1, coinsGain + extraPlunder);
+          bandit.coins += totalGain;
+          if (camp) camp.plunder += totalGain;
+          bandit.action = 'wandering';
+          bandit.targetId = null;
+          bandit.targetPos = null;
+          pushCombatTextCue(world, {
+            x: nearestPouch.x,
+            y: nearestPouch.y - 20,
+            text: `+${totalGain} saque`,
+            outcome: 'hit',
+          });
+        }
+        continue;
+      }
     }
 
     // 3. Sobrevivência nômade: forrageio/caça quando com fome e estoque baixo, ou descanso noturno junto à tenda

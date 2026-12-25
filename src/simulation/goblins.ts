@@ -9,6 +9,7 @@ import type {
   GoblinRole,
   GuildQuest,
   HeldItem,
+  LootPouch,
   Structure,
   WeaponKind,
   WorldEventTarget,
@@ -146,6 +147,34 @@ export type GoblinEventEmitter = (
   message: string,
   target?: WorldEventTarget
 ) => void;
+
+/**
+ * Goblins catadores jamais saqueiam bolsinhas que contenham equipamento,
+ * material de bioma/forja, relíquia, item único ou item de missão/mapa rasgado.
+ */
+export function isLootPouchEligibleForGoblin(pouch: LootPouch): boolean {
+  if (pouch.claimed || pouch.neverExpires) return false;
+  if (pouch.rarity === 'Único') return false;
+  if (pouch.craftedItem) return false;
+  if (pouch.specialItem) return false;
+  if (pouch.tornMap) return false;
+  if (pouch.materials) {
+    for (const qty of Object.values(pouch.materials)) {
+      if (typeof qty === 'number' && qty > 0) return false;
+    }
+  }
+  const extra = pouch as unknown as Record<string, unknown>;
+  if (
+    Boolean(extra.relic) ||
+    Boolean(extra.uniqueItem) ||
+    Boolean(extra.questItem) ||
+    Boolean(extra.missionItem) ||
+    Boolean(extra.equipment)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export const GOBLIN_DEVOUR_CHANNEL_SECONDS = 2.5;
 
@@ -2258,7 +2287,9 @@ function stepGoblinRaid(
 
       const lootPouchesList = world.lootPouches ?? [];
       const nearbyPouch = lootPouchesList.find(
-        (p) => !p.claimed && !p.neverExpires && Math.hypot(p.x - raider.x, p.y - raider.y) <= 280
+        (p) =>
+          isLootPouchEligibleForGoblin(p) &&
+          Math.hypot(p.x - raider.x, p.y - raider.y) <= 280
       );
       if (nearbyPouch) {
         raider.actionLabel = 'Saqueando espólio';
@@ -3726,12 +3757,11 @@ export function stepGoblinWorld(
         }
       }
 
-      // Catador goblin saqueia saquinhos de loot abandonados (economia de saque, sem forja/mineração)
+      // Catador goblin saqueia apenas bolsinhas comuns sem equipamento/material/relíquia/item único/item de missão
       if (goblin.goblinRole === 'scavenger' && Array.isArray(world.lootPouches)) {
         const nearbyPouch = world.lootPouches.find(
           (p) =>
-            !p.claimed &&
-            !p.neverExpires &&
+            isLootPouchEligibleForGoblin(p) &&
             Math.hypot(p.x - camp.centerX, p.y - camp.centerY) <= 680
         );
         if (nearbyPouch) {

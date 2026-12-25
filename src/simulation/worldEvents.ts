@@ -387,7 +387,7 @@ export function triggerBountifulSeasonEvent(
     );
     if (isPointInWater(x, y, world.map, 45)) continue;
     const species: 'deer' | 'rabbit' = i % 2 === 0 ? 'deer' : 'rabbit';
-    const maxHealth = species === 'deer' ? 35 : 16;
+    const maxHealth = species === 'deer' ? 20 : 7;
     world.animals.push({
       id: `ani_${world.nextId++}`,
       species,

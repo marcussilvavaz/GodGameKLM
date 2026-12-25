@@ -790,13 +790,14 @@ export function InspectorPanel({
 
   return (
     <aside
-      className="inspector-sheet pointer-events-auto max-h-[46dvh] w-full overflow-y-auto overflow-x-hidden rounded-xl border border-[#C9B390] bg-[#FAF5E8]/97 p-3 text-[#2D241E] shadow-[0_8px_24px_rgba(45,36,30,0.2)] sm:max-h-[calc(100dvh-110px)] sm:w-[294px] lg:w-[560px] sm:overflow-y-auto sm:p-3.5"
+      className="inspector-sheet pointer-events-auto flex flex-col max-h-[46dvh] w-full overflow-hidden rounded-xl border border-[#C9B390] bg-[#FAF5E8]/97 p-3 text-[#2D241E] shadow-[0_8px_24px_rgba(45,36,30,0.2)] sm:max-h-[calc(100dvh-128px)] sm:w-[294px] lg:w-[560px] sm:p-3.5"
       aria-label="Painel inspetor"
       data-testid="inspector-panel"
     >
       {agent ? (
-        <div className="space-y-2.5">
-          {/* Cabeçalho Compacto Fixo */}
+        <div className="flex flex-col h-full min-h-0 space-y-2.5">
+          <div className="shrink-0 space-y-2">
+            {/* Cabeçalho Compacto Fixo */}
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <AgentPortrait
@@ -979,8 +980,10 @@ export function InspectorPanel({
               <span>Diário</span>
             </button>
           </div>
+          </div>
 
           {/* Conteúdo da Aba Ativa */}
+          <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-2.5">
           {activeTab === 'ficha' && (
             <div
               className="space-y-2.5 lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] lg:gap-4 lg:space-y-0"
@@ -2042,8 +2045,10 @@ export function InspectorPanel({
               </ul>
             </div>
           )}
+          </div>
 
           {/* Rodapé do Inspetor: Seguir Câmera + Seguir Vida (humano vivo na superfície) ou Dispensar Memorial (falecido) */}
+          <div className="shrink-0 pt-2 border-t border-[#E4D7BE]/60">
           {agent.alive ? (
             agent.species === 'human' && !agent.inDungeonId && onEnterFollowLife ? (
               <div className="grid grid-cols-2 gap-1.5">
@@ -2120,6 +2125,7 @@ export function InspectorPanel({
               <span>Dispensar da Barra</span>
             </button>
           )}
+          </div>
         </div>
       ) : structure ? (
         <div className="space-y-3">

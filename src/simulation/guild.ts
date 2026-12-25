@@ -3208,6 +3208,9 @@ export function resolveEquipmentInheritance(
   }
   potentialHeirs.push(...sameVillageGuildHeirs, ...alliedGuildHeirs);
 
+  let remainingDeathPouchCoins = Math.max(0, Math.floor(deadAgent.coins ?? 0));
+  let droppedDeathCoinsPouch = false;
+
   for (const item of itemsToInherit) {
     // Limpa o slot do falecido para evitar qualquer duplicação e propaga origem afetiva
     item.heirloomFromName = item.heirloomFromName ?? deadAgent.name;
@@ -3285,11 +3288,21 @@ export function resolveEquipmentInheritance(
       continue;
     }
 
-    // Anti-limbo no chão
+    // Anti-limbo no chão: moedas do falecido saem em uma única bolsinha e nunca ultrapassam deadAgent.coins
+    const pouchCoins = !droppedDeathCoinsPouch
+      ? Math.min(remainingDeathPouchCoins, 8)
+      : 0;
+    if (!droppedDeathCoinsPouch) {
+      droppedDeathCoinsPouch = true;
+      if (pouchCoins > 0) {
+        remainingDeathPouchCoins = Math.max(0, remainingDeathPouchCoins - pouchCoins);
+        deadAgent.coins = Math.max(0, Math.floor(deadAgent.coins ?? 0) - pouchCoins);
+      }
+    }
     spawnLootPouch(world, {
       x: deadAgent.x,
       y: deadAgent.y,
-      coins: Math.min(deadAgent.coins, 8),
+      coins: pouchCoins,
       craftedItem: item,
       rarity: item.rarity,
       isHighRarity: true,
