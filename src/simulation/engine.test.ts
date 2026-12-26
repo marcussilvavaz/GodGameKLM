@@ -5956,16 +5956,24 @@ test('52. v0.19.7 Bloco 0: Monstros invocados (Gaveta Divina), travessia de chun
   updateBossThreatDaily(world, () => 0.05);
   const spawnedThreat = (world as typeof world).activeBossThreat;
   assert.ok(spawnedThreat, 'Lich natural deve surgir no dia 20');
+  const spawnedLich = world.monsters.find((m) => m.id === spawnedThreat?.bossId);
+  assert.ok(spawnedLich);
+  const lichHomeX = spawnedLich.homeX;
+  const lichHomeY = spawnedLich.homeY;
+  spawnedLich.lichSpawnedDay = world.time.totalDays - 5;
   spawnedThreat.spawnedDay = world.time.totalDays - 5;
   updateBossThreatDaily(world, () => 0.5);
   const marchedThreat = (world as typeof world).activeBossThreat;
   assert.equal(marchedThreat?.state, 'marching');
-  const marchingLich = world.monsters.find((m) => m.id === marchedThreat?.bossId);
-  assert.ok(marchingLich);
-  assert.equal(
-    canMonsterEnterCentralChunk(marchingLich, world),
-    true,
-    'Lich em marcha deve poder atravessar a borda do chunk rumo à vila'
+  const anchoredLich = world.monsters.find((m) => m.id === marchedThreat?.bossId);
+  assert.ok(anchoredLich);
+  assert.equal(anchoredLich.homeX, lichHomeX, 'v0.40.9: Lich permanece ancorado no spawn');
+  assert.equal(anchoredLich.homeY, lichHomeY, 'v0.40.9: Lich permanece ancorado no spawn');
+  const lichMinions = world.monsters.filter((m) => m.summonedById === anchoredLich.id);
+  assert.ok(lichMinions.length >= 2, 'Lich natural deve manter lacaios marchando');
+  assert.ok(
+    lichMinions.every((mn) => Boolean(mn.targetVillageId) && canMonsterEnterCentralChunk(mn, world)),
+    'Lacaios de Lich em marcha devem possuir targetVillageId e atravessar o chunk central'
   );
 });
 

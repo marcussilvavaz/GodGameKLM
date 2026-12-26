@@ -489,6 +489,11 @@ export function summonSingleDivineBandit(
   let bestDist = Infinity;
   for (const camp of activeCamps) {
     const d = Math.hypot(camp.centerX - x, camp.centerY - y);
+    if (d > 600) continue;
+    const hasAliveMember = world.agents.some(
+      (a) => a.alive && a.species === 'bandit' && a.banditCampId === camp.id
+    );
+    if (!hasAliveMember) continue;
     if (d < bestDist) {
       bestDist = d;
       targetCamp = camp;

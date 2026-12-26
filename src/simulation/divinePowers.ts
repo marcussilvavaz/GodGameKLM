@@ -35,7 +35,13 @@ import {
   reviveOrHealAgent,
   syncAgentHpFromHealthPct,
 } from './combat';
-import { createMonsterEntity, ensureSlimeFields } from './monsters';
+import {
+  createMonsterEntity,
+  EMERGENCY_MAX_ALIVE_MONSTERS,
+  ensureSlimeFields,
+  syncActiveBossThreatPointer,
+} from './monsters';
+export { EMERGENCY_MAX_ALIVE_MONSTERS };
 import { MONSTER_CATALOG } from './monsterCatalog';
 import { NATURAL_WEATHER_DURATIONS } from './weather';
 import { summonSingleDivineBandit } from './bandits';
@@ -71,7 +77,6 @@ export type SummonWeatherId =
 export const MAX_MIRACLE_MEMORIES = 3;
 export const DIVINE_VILLAGE_JOIN_RADIUS = 600;
 export const DIVINE_VILLAGE_FOUND_PAIR_RADIUS = 350;
-export const EMERGENCY_MAX_ALIVE_MONSTERS = 150;
 export const EMERGENCY_MAX_ALIVE_AGENTS = 120;
 export const EMERGENCY_MAX_ALIVE_ANIMALS = 120;
 
@@ -1498,6 +1503,12 @@ export function summonDivineCreature(
     lich.isDivineSummon = true;
     lich.canEnterCentralChunk = true;
     lich.leashRadius = Math.max(lich.leashRadius, 1400);
+    lich.homeX = pos.x;
+    lich.homeY = pos.y;
+    lich.lichSpawnedDay = currentDay;
+    lich.lichLastWaveDay = currentDay;
+    lich.lichNextSpecies = 'skeleton';
+    lich.lichVillageCursor = 0;
     lich.state = 'patrolling';
     lich.stateTimer = 0;
     world.monsters = world.monsters ?? [];
@@ -1529,20 +1540,7 @@ export function summonDivineCreature(
       spawnedMinionIds.push(z.id, s.id);
     }
 
-    if (!hasActiveLivingBossThreat()) {
-      world.activeBossThreat = {
-        bossId: lich.id,
-        species: 'lich',
-        chunkX: Math.floor(pos.x / CHUNK_WIDTH),
-        chunkY: Math.floor(pos.y / CHUNK_HEIGHT),
-        riftX: pos.x,
-        riftY: pos.y,
-        spawnedDay: currentDay,
-        minionIds: spawnedMinionIds,
-        state: 'rift',
-        lastWaveDay: currentDay,
-      };
-    }
+    syncActiveBossThreatPointer(world);
     if (!options?.ignoreCooldown) {
       world.lastLichDay = currentDay;
     }

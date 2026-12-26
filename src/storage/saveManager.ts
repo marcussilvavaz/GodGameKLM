@@ -1007,6 +1007,11 @@ export function sanitizeWorldForSave(
     world.startingMode === 'genesis'
       ? { startingMode: world.startingMode }
       : { startingMode: undefined }),
+    ...(world.firstVillageFoundedDay === null
+      ? { firstVillageFoundedDay: null }
+      : isFiniteNumber(world.firstVillageFoundedDay)
+        ? { firstVillageFoundedDay: Math.floor(world.firstVillageFoundedDay) }
+        : { firstVillageFoundedDay: undefined }),
     ...(sanitizeLastSummonedGenderByRace(world.lastSummonedGenderByRace)
       ? { lastSummonedGenderByRace: sanitizeLastSummonedGenderByRace(world.lastSummonedGenderByRace) }
       : { lastSummonedGenderByRace: undefined }),
@@ -3295,6 +3300,50 @@ function validateAndMigrateWorld(rawWorld: unknown): {
         ...(typeof rawM.slimeFieldVillageId === 'string' && rawM.slimeFieldVillageId.trim().length > 0
           ? { slimeFieldVillageId: rawM.slimeFieldVillageId }
           : {}),
+        // v0.40.9: Persistência de marcha de Lich, ciclo independente por Lich e escolta/moral/uivo de lobos
+        ...(typeof rawM.targetVillageId === 'string' && rawM.targetVillageId.trim().length > 0
+          ? { targetVillageId: rawM.targetVillageId }
+          : rawM.targetVillageId === null
+            ? { targetVillageId: null }
+            : {}),
+        ...(rawM.species === 'lich'
+          ? {
+              lichSpawnedDay: isFiniteNumber(rawM.lichSpawnedDay)
+                ? Math.floor(rawM.lichSpawnedDay)
+                : normalizedTotalDays,
+              // Migração segura de save legado: Lich vivo sem lichLastWaveDay inicia no dia atual (sem onda imediata no load)
+              lichLastWaveDay: isFiniteNumber(rawM.lichLastWaveDay)
+                ? Math.floor(rawM.lichLastWaveDay)
+                : normalizedTotalDays,
+              lichNextSpecies:
+                rawM.lichNextSpecies === 'zombie' || rawM.lichNextSpecies === 'skeleton'
+                  ? rawM.lichNextSpecies
+                  : 'skeleton',
+              lichVillageCursor: isFiniteNumber(rawM.lichVillageCursor)
+                ? Math.max(0, Math.floor(rawM.lichVillageCursor))
+                : 0,
+            }
+          : {}),
+        ...(typeof rawM.escortLeaderId === 'string' && rawM.escortLeaderId.trim().length > 0
+          ? { escortLeaderId: rawM.escortLeaderId }
+          : rawM.escortLeaderId === null
+            ? { escortLeaderId: null }
+            : {}),
+        ...(typeof rawM.moraleCheckedLeaderId === 'string' &&
+        rawM.moraleCheckedLeaderId.trim().length > 0
+          ? { moraleCheckedLeaderId: rawM.moraleCheckedLeaderId }
+          : rawM.moraleCheckedLeaderId === null
+            ? { moraleCheckedLeaderId: null }
+            : {}),
+        ...(isFiniteNumber(rawM.moraleFleeTimer) && rawM.moraleFleeTimer > 0
+          ? { moraleFleeTimer: Number(rawM.moraleFleeTimer) }
+          : {}),
+        ...(isFiniteNumber(rawM.howlCooldown) && rawM.howlCooldown > 0
+          ? { howlCooldown: Number(rawM.howlCooldown) }
+          : {}),
+        ...(isFiniteNumber(rawM.howlActiveTimer) && rawM.howlActiveTimer > 0
+          ? { howlActiveTimer: Number(rawM.howlActiveTimer) }
+          : {}),
       });
     }
   } else {
@@ -3531,6 +3580,14 @@ function validateAndMigrateWorld(rawWorld: unknown): {
     lastLichDay: isFiniteNumber(rawWorld.lastLichDay)
       ? rawWorld.lastLichDay
       : ((migrated = true), -999),
+    firstVillageFoundedDay:
+      rawWorld.firstVillageFoundedDay === null
+        ? null
+        : isFiniteNumber(rawWorld.firstVillageFoundedDay)
+          ? Math.floor(rawWorld.firstVillageFoundedDay)
+          : rawWorld.startingMode === 'genesis' && normalizedVillages.length === 0
+            ? null
+            : 1,
     lastNaturalWeatherDay: isFiniteNumber(rawWorld.lastNaturalWeatherDay)
       ? rawWorld.lastNaturalWeatherDay
       : ((migrated = true), -999),
@@ -3881,6 +3938,19 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             ...q,
             targetX: q.targetX + shiftX,
             targetY: q.targetY + shiftY,
+            ...(q.questRank === 'C' || q.questRank === 'B' || q.questRank === 'A' || q.questRank === 'S'
+              ? { questRank: q.questRank }
+              : {}),
+            ...(q.targetEntityKind === 'monster' ||
+            q.targetEntityKind === 'agent' ||
+            q.targetEntityKind === 'camp' ||
+            q.targetEntityKind === 'dungeon' ||
+            q.targetEntityKind === 'resource' ||
+            q.targetEntityKind === 'caravan'
+              ? { targetEntityKind: q.targetEntityKind }
+              : {}),
+            ...(q.hasDealtDamageToTarget ? { hasDealtDamageToTarget: true } : {}),
+            ...(q.isGlobalCrisis ? { isGlobalCrisis: true } : {}),
           }))
       : [],
     adventurerParties: Array.isArray(rawWorld.adventurerParties)

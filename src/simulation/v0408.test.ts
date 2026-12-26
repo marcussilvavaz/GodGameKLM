@@ -382,7 +382,7 @@ test('v0.40.8 — 5. Bloco E: espaçamento >=42px nos Campos de Slimes, proteç�
     for (let j = i + 1; j < fieldSlimes.length; j++) {
       const dist = Math.hypot(fieldSlimes[i].x - fieldSlimes[j].x, fieldSlimes[i].y - fieldSlimes[j].y);
       assert.ok(
-        dist >= 40,
+        dist >= 42,
         `Slimes do mesmo campo não devem empilhar no centro (dist=${dist.toFixed(1)}px)`
       );
     }

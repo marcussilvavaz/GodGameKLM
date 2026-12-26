@@ -896,12 +896,14 @@ export interface GuildQuest {
   captiveAgentId?: string | null;
   /** Fase 5A: vila emissora do contrato */
   villageId?: string;
-  /** v0.40.9: Classificação Rank do contrato (C, B, A, S) */
+  /** v0.40.9: Rank visual/funcional da missão (S para chefes locais; sem criar escala paralela de patentes) */
   questRank?: 'C' | 'B' | 'A' | 'S';
-  /** v0.40.9: Tipo da entidade alvo para checagem robusta de existência */
-  targetEntityKind?: 'monster' | 'agent' | 'camp' | 'dungeon' | 'structure';
-  /** v0.40.9: Rastreamento persistente de dano real causado ao alvo pela party */
-  partyDealtDamage?: Record<string, boolean>;
+  /** v0.40.9: Tipo de entidade alvo para resolução canônica (prepara Nêmesis v0.41.0) */
+  targetEntityKind?: 'monster' | 'agent' | 'camp' | 'dungeon' | 'resource' | 'caravan';
+  /** v0.40.9: Persistência real de dano causado ao alvo (elimina WeakMap em RAM) */
+  hasDealtDamageToTarget?: boolean;
+  /** v0.40.9: Contrato de mobilização global contra ameaça de Lich (fora da trava Rank S) */
+  isGlobalCrisis?: boolean;
 }
 
 export type GuildPartyStatus =
@@ -1123,16 +1125,22 @@ export interface Monster {
   isPortalGuard?: boolean;
   /** v0.40.7: Identificador da vila dona do Campo de Slimes dedicado (orçamento separado de roaming) */
   slimeFieldVillageId?: string;
-  /** v0.40.9: Contagem e identificadores de lacaios do Lich */
-  lichMinionCount?: number;
-  lichRechargeDays?: number;
-  lichLastSpawnDay?: number;
-  lichMinionIds?: string[];
-  /** v0.40.9: Matilha do Lobo Alfa */
-  escortLeaderId?: string;
-  morale?: number;
+  /** v0.40.9: Vila alvo para marcha de lacaios de Lich */
+  targetVillageId?: string | null;
+  /** v0.40.9: Ciclo de vida independente por Lich (independente de activeBossThreat) */
+  lichSpawnedDay?: number;
+  lichLastWaveDay?: number;
+  lichNextSpecies?: 'skeleton' | 'zombie';
+  lichVillageCursor?: number;
+  /** v0.40.9: Vínculo estrutural de escolta para lobos do Lobo Alfa (separado de summonedById) */
+  escortLeaderId?: string | null;
+  /** v0.40.9: Trava da rolagem única de moral após morte do Lobo Alfa */
+  moraleCheckedLeaderId?: string | null;
+  /** v0.40.9: Temporizador de fuga por quebra de moral (~9s) sem corromper homeX/Y */
+  moraleFleeTimer?: number;
+  /** v0.40.9: Cooldown e duração do Uivo Feroz do Lobo Alfa / buff de escolta */
   howlCooldown?: number;
-  lastHowlDay?: number;
+  howlActiveTimer?: number;
 }
 
 export interface SlimeFieldState {
@@ -2309,7 +2317,7 @@ export interface WorldState {
   macroDirector?: MacroDirectorState | null;
   activeBossThreat?: ActiveBossThreat | null;
   lastLichDay?: number;
-  /** v0.40.9: Dia em que a primeira vila foi fundada (relógio de 16 dias para o Lich) */
+  /** v0.40.9: Dia em que a 1ª vila do mundo foi fundada (null em Gênesis até fundação) */
   firstVillageFoundedDay?: number | null;
   lastNaturalWeatherDay?: number;
   discoveries: DiscoveryState;

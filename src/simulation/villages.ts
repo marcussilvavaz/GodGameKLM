@@ -989,8 +989,13 @@ export function foundVillageFromCouple(
   };
 
   world.villages.push(village);
-  if (!world.firstVillageFoundedDay) {
+  if (world.firstVillageFoundedDay == null) {
     world.firstVillageFoundedDay = world.time.totalDays;
+    for (const m of world.monsters ?? []) {
+      if (m.species === 'lich' && m.state !== 'dead' && m.hp > 0) {
+        m.lichVillageCursor = 0;
+      }
+    }
   }
 
   // Acende a fogueira inaugural e garante descoberta do fogo no mundo

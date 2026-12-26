@@ -135,7 +135,7 @@ import {
   tryTriggerRelentlessEndurance,
 } from './races';
 import { syncClanBanners } from './clans';
-import { tryRollUniqueSunblade } from './guild';
+import { settleHuntQuestsOnMonsterDeath, tryRollUniqueSunblade } from './guild';
 import {
   canStartMajorCrisis,
   getCrisisProbabilityMultiplier,
@@ -239,6 +239,16 @@ export const KING_SLIME_FIELD_KILLS_THRESHOLD = 15;
 export const KING_SLIME_MIN_DAY = 12;
 export const KING_SLIME_COOLDOWN_DAYS = 10;
 
+// v0.40.9: Constantes canônicas de Lich Global, Lobo Alfa e teto de emergência compartilhado
+export const EMERGENCY_MAX_ALIVE_MONSTERS = 150;
+export const MAX_GLOBAL_LICH_MINIONS = 20;
+export const LICH_MIN_DAYS_AFTER_FIRST_VILLAGE = 16;
+export const ALPHA_WOLF_PACK_RADIUS = 140;
+export const ALPHA_WOLF_HOWL_COOLDOWN_SEC = 15;
+export const ALPHA_WOLF_HOWL_DURATION_SEC = 4;
+export const WOLF_ASSIST_RADIUS = 140;
+export const WOLF_MORALE_FLEE_DURATION_SEC = 9;
+
 function countActiveVillagesForSlimeFields(world?: Partial<WorldState> | null): number {
   const villages = world?.villages;
   if (!Array.isArray(villages) || villages.length === 0) return 0;
@@ -247,10 +257,10 @@ function countActiveVillagesForSlimeFields(world?: Partial<WorldState> | null): 
   const activeIds = new Set<string>();
   for (let i = 0; i < agents.length; i++) {
     const ag = agents[i];
-    if (!ag.alive || ag.species !== 'human') continue;
+    if (!ag.alive || ag.species !== 'human' || ag.isUnsettled || ag.villageId === '') continue;
     activeIds.add(ag.villageId || villages[0].id);
   }
-  return Math.max(1, activeIds.size);
+  return activeIds.size;
 }
 
 export function getMaxRoamingMonsters(world?: Pick<WorldState, 'map'> | null): number {
@@ -761,6 +771,216 @@ function buildChestForDungeon(
   };
 }
 
+/**
+ * v0.40.9: Busca 3 pontos secos espaçados (>= 36px) fora da água e fora de vilas para o trio Lobo Alfa + 2 escoltas.
+ */
+export function findAlphaWolfPackSpots(
+  world: WorldState,
+  centerX: number,
+  centerY: number,
+  rng: () => number
+): [Vec2, Vec2, Vec2] | null {
+  const chosen: Vec2[] = [];
+  const isSpotValid = (x: number, y: number): boolean => {
+    if (
+      x < 96 ||
+      x > world.map.width - 96 ||
+      y < MOUNTAIN_BAND_Y + 48 ||
+      y > world.map.height - 96
+    ) {
+      return false;
+    }
+    if (isPointInWater(x, y, world.map, 32)) return false;
+    if (isPointInAnyVillageChunk(world, x, y, 40)) return false;
+    for (let i = 0; i < chosen.length; i++) {
+      if (Math.hypot(chosen[i].x - x, chosen[i].y - y) < 36) return false;
+    }
+    return true;
+  };
+
+  if (isSpotValid(Math.round(centerX), Math.round(centerY))) {
+    chosen.push({ x: Math.round(centerX), y: Math.round(centerY) });
+  }
+  const radii = [48, 84, 128, 176];
+  for (let ri = 0; ri < radii.length && chosen.length < 3; ri++) {
+    const r = radii[ri];
+    const baseAngle = rng() * Math.PI * 2;
+    const steps = 12;
+    for (let ai = 0; ai < steps && chosen.length < 3; ai++) {
+      const ang = baseAngle + (ai / steps) * Math.PI * 2;
+      const px = Math.round(centerX + Math.cos(ang) * r);
+      const py = Math.round(centerY + Math.sin(ang) * r * 0.85);
+      if (isSpotValid(px, py)) {
+        chosen.push({ x: px, y: py });
+      }
+    }
+  }
+  if (chosen.length < 3) return null;
+  return [chosen[0], chosen[1], chosen[2]];
+}
+
+/**
+ * v0.40.9: Invoca o trio completo (1 Lobo Alfa + 2 lobos escoltas com escortLeaderId) exigindo
+ * 3 slots livres e 3 posições secas válidas antes de criar qualquer entidade.
+ */
+export function spawnAlphaWolfPack(
+  world: WorldState,
+  centerX: number,
+  centerY: number,
+  dungeonId: string | null,
+  rng: () => number
+): Monster[] | null {
+  const aliveMonsters = (world.monsters ?? []).filter((m) => m.state !== 'dead' && m.hp > 0).length;
+  const maxAllowed = Math.min(getMaxGlobalMonsters(world), EMERGENCY_MAX_ALIVE_MONSTERS);
+  if (aliveMonsters + 3 > maxAllowed) return null;
+  const spots = findAlphaWolfPackSpots(world, centerX, centerY, rng);
+  if (!spots) return null;
+
+  const statMult = getWorldRules(world).monsterStatMultiplier;
+  const alpha = createMonsterEntity(
+    `mon_${world.nextId++}`,
+    'alpha_wolf',
+    spots[0].x,
+    spots[0].y,
+    dungeonId,
+    rng,
+    statMult
+  );
+  alpha.homeX = Math.round(centerX);
+  alpha.homeY = Math.round(centerY);
+  alpha.howlCooldown = 0;
+  alpha.howlActiveTimer = 0;
+
+  const escorts: Monster[] = [];
+  for (let i = 1; i <= 2; i++) {
+    const wolf = createMonsterEntity(
+      `mon_${world.nextId++}`,
+      'wolf',
+      spots[i].x,
+      spots[i].y,
+      dungeonId,
+      rng,
+      statMult
+    );
+    wolf.homeX = Math.round(centerX);
+    wolf.homeY = Math.round(centerY);
+    wolf.escortLeaderId = alpha.id;
+    wolf.howlActiveTimer = 0;
+    escorts.push(wolf);
+  }
+  return [alpha, ...escorts];
+}
+
+function isLichMinionMonster(m: Monster, lichIds: Set<string>): boolean {
+  if (!m.summonedById) return false;
+  if (lichIds.has(m.summonedById)) return true;
+  if (m.targetVillageId && (m.species === 'skeleton' || m.species === 'zombie')) return true;
+  return m.summonedById.startsWith('boss_lich_');
+}
+
+function getLivingLichIds(world: WorldState): Set<string> {
+  const ids = new Set<string>();
+  for (const m of world.monsters ?? []) {
+    if (m.species === 'lich') {
+      ids.add(m.id);
+    }
+  }
+  return ids;
+}
+
+function countAliveLichMinionsWorldwide(world: WorldState): number {
+  const lichIds = getLivingLichIds(world);
+  let count = 0;
+  for (const m of world.monsters ?? []) {
+    if (m.state === 'dead' || m.hp <= 0) continue;
+    if (isLichMinionMonster(m, lichIds)) count++;
+  }
+  return count;
+}
+
+function getAvailableGlobalLichMinionSlots(world: WorldState): number {
+  const aliveAll = (world.monsters ?? []).filter((m) => m.state !== 'dead' && m.hp > 0).length;
+  const emergencyLeft = Math.max(0, EMERGENCY_MAX_ALIVE_MONSTERS - aliveAll);
+  const lichCapLeft = Math.max(0, MAX_GLOBAL_LICH_MINIONS - countAliveLichMinionsWorldwide(world));
+  return Math.min(emergencyLeft, lichCapLeft);
+}
+
+/**
+ * v0.40.9: Ponteiro somente leitura de resumo para UI/orações/crônicas.
+ * NUNCA governa ondas, marcha ou bloqueio de novos Liches.
+ */
+export function syncActiveBossThreatPointer(world: WorldState): void {
+  const monsters = world.monsters ?? [];
+  const livingLiches = monsters
+    .filter((m) => m.species === 'lich' && m.state !== 'dead' && m.hp > 0)
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  if (livingLiches.length > 0) {
+    const existingId = world.activeBossThreat?.bossId;
+    const primary =
+      livingLiches.find((l) => l.id === existingId) ?? livingLiches[0];
+    const spawnedDay = primary.lichSpawnedDay ?? primary.lichLastWaveDay ?? world.time.totalDays;
+    const lastWaveDay = primary.lichLastWaveDay ?? spawnedDay;
+    const daysActive = world.time.totalDays - spawnedDay;
+    const minionIds = monsters
+      .filter((m) => m.summonedById === primary.id && m.state !== 'dead' && m.hp > 0)
+      .map((m) => m.id);
+    const { cols, rows } = getMapGridDims(world.map);
+    const chunkX = Math.max(0, Math.min(cols - 1, Math.floor(primary.homeX / CHUNK_WIDTH)));
+    const chunkY = Math.max(0, Math.min(rows - 1, Math.floor(primary.homeY / CHUNK_HEIGHT)));
+    world.activeBossThreat = {
+      bossId: primary.id,
+      species: 'lich',
+      chunkX,
+      chunkY,
+      riftX: Math.round(primary.homeX),
+      riftY: Math.round(primary.homeY),
+      spawnedDay,
+      minionIds,
+      state: daysActive >= LICH_MARCH_DAYS ? 'marching' : 'rift',
+      lastWaveDay,
+    };
+    return;
+  }
+
+  if (world.activeBossThreat && world.activeBossThreat.species === 'lich') {
+    world.activeBossThreat.state = 'defeated';
+    world.activeBossThreat.minionIds = [];
+  }
+}
+
+function getLivingAlphaLeaderInRange(
+  world: WorldState,
+  wolf: Monster,
+  radius: number
+): Monster | null {
+  if (!wolf.escortLeaderId) return null;
+  const leader = (world.monsters ?? []).find(
+    (other) =>
+      other.id === wolf.escortLeaderId &&
+      other.species === 'alpha_wolf' &&
+      other.state !== 'dead' &&
+      other.hp > 0
+  );
+  if (!leader) return null;
+  return Math.hypot(leader.x - wolf.x, leader.y - wolf.y) <= radius ? leader : null;
+}
+
+function hasLivingBoundEscortInRange(
+  world: WorldState,
+  alpha: Monster,
+  radius: number
+): boolean {
+  return (world.monsters ?? []).some(
+    (other) =>
+      other.id !== alpha.id &&
+      other.escortLeaderId === alpha.id &&
+      other.state !== 'dead' &&
+      other.hp > 0 &&
+      Math.hypot(other.x - alpha.x, other.y - alpha.y) <= radius
+  );
+}
+
 function spawnGuardiansForDungeon(
   world: WorldState,
   dungeon: DungeonSite,
@@ -768,6 +988,10 @@ function spawnGuardiansForDungeon(
 ): Monster[] {
   if (dungeon.isInfinitePortal || dungeon.guardianCount <= 0) {
     return [];
+  }
+  if (dungeon.guardianSpecies === 'alpha_wolf') {
+    const pack = spawnAlphaWolfPack(world, dungeon.x, dungeon.y + 24, dungeon.id, rng);
+    return pack ?? [];
   }
   const spawned: Monster[] = [];
   for (let i = 0; i < dungeon.guardianCount; i++) {
@@ -2613,19 +2837,44 @@ export function resolveAgentAttackMonster(
     }
 
     monster.hp = Math.max(0, monster.hp - totalDamage);
-    if (attacker.partyId && Array.isArray(world.guildQuests)) {
+    recordMonsterCombatDamage(world, monster, attacker, totalDamage);
+    // v0.40.9: Persiste crédito real de dano diretamente no GuildQuest (zero WeakMap em RAM)
+    if (world.guildQuests && attacker.partyId) {
+      const activeAdvPartyIds = new Set<string>();
+      for (const ap of world.adventurerParties ?? []) {
+        if (ap.memberIds.includes(attacker.id)) activeAdvPartyIds.add(ap.id);
+      }
       for (const q of world.guildQuests) {
-        if (q.status === 'active' && q.targetId === monster.id && q.assignedPartyId === attacker.partyId) {
-          if (!q.partyDealtDamage) q.partyDealtDamage = {};
-          q.partyDealtDamage[attacker.partyId] = true;
+        if (q.status !== 'active' || q.targetId !== monster.id) continue;
+        if (
+          q.assignedPartyId === attacker.partyId ||
+          (q.assignedPartyId && activeAdvPartyIds.has(q.assignedPartyId))
+        ) {
+          q.hasDealtDamageToTarget = true;
         }
       }
     }
-    recordMonsterCombatDamage(world, monster, attacker, totalDamage);
     monster.hitAnimTimer = 0.3;
     monster.aggroTargetId = attacker.id;
     if (monster.state !== 'dead') {
       monster.state = 'fighting';
+    }
+    // v0.40.9: Assistência direta de lobos em <= 140px quando atingidos (sem efeito dominó)
+    if (
+      monster.hp > 0 &&
+      (monster.species === 'wolf' || monster.species === 'alpha_wolf') &&
+      world.monsters
+    ) {
+      for (const ally of world.monsters) {
+        if (ally.id === monster.id || ally.state === 'dead' || ally.hp <= 0) continue;
+        if (ally.species !== 'wolf' && ally.species !== 'alpha_wolf') continue;
+        if (ally.aggroTargetId || ally.state === 'fleeing' || ally.state === 'fighting') continue;
+        if ((ally.moraleFleeTimer ?? 0) > 0) continue;
+        if (Math.hypot(ally.x - monster.x, ally.y - monster.y) <= WOLF_ASSIST_RADIUS) {
+          ally.aggroTargetId = attacker.id;
+          ally.state = 'chasing';
+        }
+      }
     }
 
     pushCombatTextCue(world, {
@@ -2778,7 +3027,7 @@ export function handleMonsterDefeated(
   monster.fadeTimer = 3.5;
   monster.aggroTargetId = null;
 
-  // Se o Lich foi abatido, desfaz imediatamente todos os mortos-vivos invocados por ele
+  // Se o Lich foi abatido, desfaz imediatamente todos os mortos-vivos invocados por ele (nunca escoltas escortLeaderId)
   if (monster.species === 'lich') {
     const minions = (world.monsters ?? []).filter(
       (m) => m.summonedById === monster.id && m.state !== 'dead'
@@ -2800,11 +3049,59 @@ export function handleMonsterDefeated(
         color: '#6B7280',
       });
     }
+    syncActiveBossThreatPointer(world);
+  }
 
-    if (world.activeBossThreat && world.activeBossThreat.bossId === monster.id) {
-      world.activeBossThreat.state = 'defeated';
+  // v0.40.9: Quebra de moral única dos lobos escoltas ao morrer o Lobo Alfa (travada por moraleCheckedLeaderId; não corrompe homeX/Y)
+  if (monster.species === 'alpha_wolf') {
+    for (const escort of world.monsters ?? []) {
+      if (
+        escort.id === monster.id ||
+        escort.escortLeaderId !== monster.id ||
+        escort.state === 'dead' ||
+        escort.hp <= 0
+      ) {
+        continue;
+      }
+      if (escort.moraleCheckedLeaderId === monster.id) continue;
+      escort.moraleCheckedLeaderId = monster.id;
+      escort.howlActiveTimer = 0;
+      const hpRatio = escort.maxHp > 0 ? escort.hp / escort.maxHp : 0;
+      const cor = escort.stats?.cor ?? 5;
+      const fleeChance = Math.max(
+        0.15,
+        Math.min(0.95, 0.78 - cor * 0.04 + (1 - hpRatio) * 0.25)
+      );
+      if (rng() < fleeChance) {
+        escort.moraleFleeTimer = WOLF_MORALE_FLEE_DURATION_SEC;
+        escort.state = 'fleeing';
+        escort.aggroTargetId = null;
+        const fromX = killer ? killer.x : monster.x;
+        const fromY = killer ? killer.y : monster.y;
+        const dx = escort.x - fromX;
+        const dy = escort.y - fromY;
+        const len = Math.max(1, Math.hypot(dx, dy));
+        escort.targetPos = {
+          x: Math.round(Math.max(80, Math.min(world.map.width - 80, escort.x + (dx / len) * 420))),
+          y: Math.round(
+            Math.max(
+              MOUNTAIN_BAND_Y + 40,
+              Math.min(world.map.height - 80, escort.y + (dy / len) * 420)
+            )
+          ),
+        };
+        pushCombatTextCue(world, {
+          x: escort.x,
+          y: escort.y - 26,
+          text: 'Fugindo!',
+          outcome: 'dodge',
+        });
+      }
     }
   }
+
+  // v0.40.9: Liquida contratos hunt/Rank S/crise imediatamente (sem WeakMap; exige dano real)
+  settleHuntQuestsOnMonsterDeath(world, monster, emitEvent);
 
   // Passo 6B.1 + v0.40.7: Mecânica assinatura do Rei Slime — divide-se em 2 Slimes comuns ao morrer + registra cooldown natural
   if (monster.species === 'king_slime') {
@@ -3101,23 +3398,32 @@ export function resolveMonsterAttackAgent(
   monster.attackAnimTimer = 0.36;
   monster.attackCount += 1;
 
-  // Matilha (data-driven: wolf, alpha_wolf, kobold, bullywug, hell_hound, etc.): +1 ataque se aliado pack vivo < 90px
+  // v0.40.9: Matilha isolada por espécie e vínculo estrutural escortLeaderId (elimina vazamento cross-species)
   let packBonus = 0;
-  if (
-    (monster.species === 'wolf' || spec.archetypes.includes('pack')) &&
-    world.monsters
-  ) {
-    const hasPackAlly = world.monsters.some(
-      (other) =>
-        other.id !== monster.id &&
-        (other.species === monster.species ||
-          (spec.archetypes.includes('pack') &&
-            MONSTER_CATALOG[other.species].archetypes.includes('pack'))) &&
-        other.state !== 'dead' &&
-        other.hp > 0 &&
-        Math.hypot(other.x - monster.x, other.y - monster.y) < 90
-    );
-    if (hasPackAlly) packBonus = 1;
+  let hasActiveHowlBuff = false;
+  if (world.monsters) {
+    if (monster.species === 'wolf') {
+      const livingAlpha = getLivingAlphaLeaderInRange(world, monster, ALPHA_WOLF_PACK_RADIUS);
+      if (livingAlpha) {
+        packBonus = 1;
+        hasActiveHowlBuff = (monster.howlActiveTimer ?? 0) > 0;
+      }
+    } else if (monster.species === 'alpha_wolf') {
+      if (hasLivingBoundEscortInRange(world, monster, ALPHA_WOLF_PACK_RADIUS)) {
+        packBonus = 1;
+      }
+      hasActiveHowlBuff = (monster.howlActiveTimer ?? 0) > 0;
+    } else if (spec.archetypes.includes('pack')) {
+      const hasPackAlly = world.monsters.some(
+        (other) =>
+          other.id !== monster.id &&
+          other.species === monster.species &&
+          other.state !== 'dead' &&
+          other.hp > 0 &&
+          Math.hypot(other.x - monster.x, other.y - monster.y) < 90
+      );
+      if (hasPackAlly) packBonus = 1;
+    }
   }
 
   const isCleaveStrike =
@@ -3185,6 +3491,9 @@ export function resolveMonsterAttackAgent(
       damage += rollDie(4, rng);
     }
     if (isCleaveStrike) {
+      damage += 1;
+    }
+    if (hasActiveHowlBuff) {
       damage += 1;
     }
     // Aranha Gigante: 30% de chance de aplicar lentidão leve (3s) + 1 dano venenoso (reduzido pela Resiliência Anã)
@@ -3532,6 +3841,8 @@ export function isMonsterDistantPassive(
   if (world.divineEyeActive) return false;
   const spec = MONSTER_CATALOG[m.species];
   if (spec.isBoss || m.isDivineSummon || m.aggroTargetId) return false;
+  if (m.summonedById && m.targetVillageId) return false;
+  if ((m.moraleFleeTimer ?? 0) > 0) return false;
   if (m.state === 'fighting' || m.state === 'chasing' || m.state === 'fleeing') return false;
   const radiusSq = 900 * 900;
   for (let vi = 0; vi < world.villages.length; vi++) {
@@ -3593,6 +3904,12 @@ export function stepMonsters(
     if (m.fireSuppressedTimer > 0) {
       m.fireSuppressedTimer = Math.max(0, m.fireSuppressedTimer - dt);
     }
+    if ((m.howlCooldown ?? 0) > 0) {
+      m.howlCooldown = Math.max(0, (m.howlCooldown ?? 0) - dt);
+    }
+    if ((m.howlActiveTimer ?? 0) > 0) {
+      m.howlActiveTimer = Math.max(0, (m.howlActiveTimer ?? 0) - dt);
+    }
 
     if (m.state === 'dead' || m.hp <= 0) {
       m.state = 'dead';
@@ -3646,6 +3963,8 @@ export function stepMonsters(
       !world.divineEyeActive &&
       !spec.isBoss &&
       !m.isDivineSummon &&
+      !(m.summonedById && m.targetVillageId) &&
+      (m.moraleFleeTimer ?? 0) <= 0 &&
       !m.aggroTargetId &&
       m.state !== 'fighting' &&
       m.state !== 'chasing' &&
@@ -3711,6 +4030,10 @@ export function stepMonsters(
       }
     }
 
+    const isMarchingLichMinion = Boolean(m.summonedById && m.targetVillageId);
+    const marchVillage = isMarchingLichMinion
+      ? world.villages.find((v) => v.id === m.targetVillageId) ?? null
+      : null;
     const baseAllowCentral = canMonsterEnterCentralChunk(m, world);
     const hasLocalFaunaOrCorpse =
       !isPredator ||
@@ -3728,9 +4051,13 @@ export function stepMonsters(
       (m.hunger ?? 0) >= 90 &&
       world.time.totalDays > 7 &&
       !hasLocalFaunaOrCorpse;
-    const allowCentral = baseAllowCentral || starvingBorderHunt;
-    const effectiveLeashRadius = starvingBorderHunt ? m.leashRadius + 420 : m.leashRadius;
-    const minVillageCenterDist = !baseAllowCentral && starvingBorderHunt ? 200 : 0;
+    const allowCentral = baseAllowCentral || starvingBorderHunt || isMarchingLichMinion;
+    const effectiveLeashRadius = isMarchingLichMinion
+      ? Math.max(m.leashRadius, world.map.width + world.map.height)
+      : starvingBorderHunt
+        ? m.leashRadius + 420
+        : m.leashRadius;
+    const minVillageCenterDist = !baseAllowCentral && starvingBorderHunt && !isMarchingLichMinion ? 200 : 0;
     const waterStepMargin = allowCentral ? 14 : 26;
     const distHome = Math.hypot(m.x - m.homeX, m.y - m.homeY);
 
@@ -3738,11 +4065,56 @@ export function stepMonsters(
     const retreatCooldownUntil = monsterLeashRetreatUntilSec.get(m) ?? 0;
     const inLeashRetreatCooldown = nowSec < retreatCooldownUntil;
 
+    // v0.40.9: Fuga por quebra de moral após morte do Lobo Alfa (não altera homeX/Y até o fim; só atualiza em solo seco fora de vila)
+    if ((m.moraleFleeTimer ?? 0) > 0) {
+      m.moraleFleeTimer = Math.max(0, (m.moraleFleeTimer ?? 0) - stepDt);
+      m.state = 'fleeing';
+      m.aggroTargetId = null;
+      const destX = m.targetPos?.x ?? m.homeX;
+      const destY = m.targetPos?.y ?? m.homeY;
+      const dx = destX - m.x;
+      const dy = destY - m.y;
+      const len = Math.hypot(dx, dy);
+      if (len > 8) {
+        const fleeSpeed = spec.moveSpeed * 1.25;
+        const moveDt = Math.min(0.25, stepDt);
+        const nx = m.x + (dx / len) * fleeSpeed * moveDt;
+        const ny = m.y + (dy / len) * fleeSpeed * moveDt;
+        if (
+          !isPointInWater(nx, ny, world.map, 26) &&
+          !isPointInAnyVillageChunk(world, nx, ny, 30) &&
+          nx >= 64 &&
+          nx <= world.map.width - 64 &&
+          ny >= MOUNTAIN_BAND_Y + 32 &&
+          ny <= world.map.height - 64
+        ) {
+          m.x = nx;
+          m.y = ny;
+          m.facing = dx >= 0 ? 1 : -1;
+          m.walkPhase += fleeSpeed * moveDt * 0.16;
+        }
+      }
+      if ((m.moraleFleeTimer ?? 0) <= 0) {
+        m.moraleFleeTimer = 0;
+        m.state = 'patrolling';
+        m.targetPos = null;
+        if (
+          !isPointInWater(m.x, m.y, world.map, 26) &&
+          !isPointInAnyVillageChunk(world, m.x, m.y, 30)
+        ) {
+          m.homeX = Math.round(m.x);
+          m.homeY = Math.round(m.y);
+        }
+      }
+      continue;
+    }
+
     // Coleira territorial rígida: monstros naturais não ultrapassam leashRadius nem invadem o Chunk Central (1,1),
-    // salvo quando predador faminto (>= 90) expande ronda após o Dia 7 por escassez no território.
+    // salvo quando predador faminto (>= 90) expande ronda após o Dia 7 ou lacaio de Lich em marcha cross-map.
     if (
-      distHome > effectiveLeashRadius ||
-      (!allowCentral && isPointInAnyVillageChunk(world, m.x, m.y, 20))
+      !isMarchingLichMinion &&
+      (distHome > effectiveLeashRadius ||
+        (!allowCentral && isPointInAnyVillageChunk(world, m.x, m.y, 20)))
     ) {
       m.aggroTargetId = null;
       m.state = 'patrolling';
@@ -3751,8 +4123,14 @@ export function stepMonsters(
       monsterChaseStallByRef.delete(m);
     }
 
+    // Imunidade a fuga (<25% HP) sob Uivo Feroz ativo (com Lobo Alfa vivo em <= 140px para escoltas)
+    const howlFleeImmune =
+      (m.howlActiveTimer ?? 0) > 0 &&
+      (m.species === 'alpha_wolf' ||
+        Boolean(getLivingAlphaLeaderInRange(world, m, ALPHA_WOLF_PACK_RADIUS)));
+
     // Recuo natural em HP crítico (< 25%) para monstros não-destemidos (Slime, Lobo, Aranha)
-    if (spec.canFlee && m.hp / m.maxHp < 0.25 && m.aggroTargetId) {
+    if (spec.canFlee && !howlFleeImmune && m.hp / m.maxHp < 0.25 && m.aggroTargetId) {
       m.state = 'fleeing';
     }
 
@@ -4132,6 +4510,31 @@ export function stepMonsters(
     }
 
     if (targetAgent && (m.state === 'chasing' || m.state === 'fighting')) {
+      // v0.40.9: Uivo Feroz do Lobo Alfa (15s CD, 4s duração, alcance 140px; +1 dano e imunidade a fuga)
+      if (m.species === 'alpha_wolf' && (m.howlCooldown ?? 0) <= 0) {
+        m.howlCooldown = ALPHA_WOLF_HOWL_COOLDOWN_SEC;
+        m.howlActiveTimer = ALPHA_WOLF_HOWL_DURATION_SEC;
+        for (const escort of world.monsters ?? []) {
+          if (
+            escort.id === m.id ||
+            escort.escortLeaderId !== m.id ||
+            escort.state === 'dead' ||
+            escort.hp <= 0
+          ) {
+            continue;
+          }
+          if (Math.hypot(escort.x - m.x, escort.y - m.y) <= ALPHA_WOLF_PACK_RADIUS) {
+            escort.howlActiveTimer = ALPHA_WOLF_HOWL_DURATION_SEC;
+          }
+        }
+        pushCombatTextCue(world, {
+          x: m.x,
+          y: m.y - 44,
+          text: 'Uivo Feroz!',
+          outcome: 'crit',
+        });
+      }
+
       const dx = targetAgent.x - m.x;
       const dy = targetAgent.y - m.y;
       const dist = Math.hypot(dx, dy);
@@ -4154,13 +4557,15 @@ export function stepMonsters(
         m.vy = 0;
         if (m.combatCooldown <= 0) {
           m.combatCooldown = m.attackCooldownMax;
-          // Invocação tática do Lich durante o combate
+          // Invocação tática do Lich durante o combate (unificada ao teto global MAX_GLOBAL_LICH_MINIONS = 20)
           if (m.species === 'lich' && rng() < 0.35) {
             const aliveSummons = (world.monsters ?? []).filter(
               (o) => o.summonedById === m.id && o.state !== 'dead' && o.hp > 0
             );
-            if (aliveSummons.length < 3 && (world.monsters?.length ?? 0) < getMaxGlobalMonsters(world)) {
-              const summonSpecies = rng() < 0.5 ? 'zombie' : 'skeleton';
+            const perLichCap = Math.max(4, world.villages.length * 4);
+            if (aliveSummons.length < perLichCap && getAvailableGlobalLichMinionSlots(world) > 0) {
+              const summonSpecies = m.lichNextSpecies ?? (rng() < 0.5 ? 'zombie' : 'skeleton');
+              m.lichNextSpecies = summonSpecies === 'skeleton' ? 'zombie' : 'skeleton';
               let sx = m.x + (rng() - 0.5) * 60;
               let sy = m.y + (rng() - 0.5) * 50;
               if (isPointInWater(sx, sy, world.map, 16)) {
@@ -4265,6 +4670,28 @@ export function stepMonsters(
       continue;
     }
 
+    // Marcha contínua de lacaios de Lich rumo à vila alvo (sem coleira / atravessando 7x7)
+    if (isMarchingLichMinion && marchVillage) {
+      const distToVillage = Math.hypot(marchVillage.centerX - m.x, marchVillage.centerY - m.y);
+      if (distToVillage > 48) {
+        m.state = 'patrolling';
+        m.targetPos = { x: marchVillage.centerX, y: marchVillage.centerY };
+        const step = spec.moveSpeed * 0.85 * Math.min(0.25, stepDt);
+        stepMonsterMoveTowardWithBridge(
+          m,
+          marchVillage.centerX,
+          marchVillage.centerY,
+          step,
+          true,
+          effectiveLeashRadius,
+          waterStepMargin,
+          world,
+          0
+        );
+        continue;
+      }
+    }
+
     // Patrulha orgânica ao redor do covil / território (ou rumo à borda da vila quando em fome extrema >= 90)
     m.stateTimer -= stepDt;
     if (m.state === 'patrolling' && m.targetPos) {
@@ -4352,6 +4779,7 @@ export function stepMonsters(
 
 export function canMonsterEnterCentralChunk(m: Monster, world: WorldState): boolean {
   if (m.canEnterCentralChunk || m.isDivineSummon) return true;
+  if (m.summonedById && m.targetVillageId) return true;
   const threat = world.activeBossThreat;
   if (threat && threat.state === 'marching') {
     if (m.id === threat.bossId || m.summonedById === threat.bossId) return true;
@@ -4499,9 +4927,11 @@ export function updateDungeonsDaily(
         const alreadyAlive = (world.monsters ?? []).some(
           (m) => m.state !== 'dead' && m.species === 'alpha_wolf'
         );
-        if (!alreadyAlive) {
+        const aliveNow = (world.monsters ?? []).filter((m) => m.state !== 'dead' && m.hp > 0).length;
+        const maxNow = Math.min(getMaxGlobalMonsters(world), EMERGENCY_MAX_ALIVE_MONSTERS);
+        if (!alreadyAlive && aliveNow + 3 <= maxNow && findAlphaWolfPackSpots(world, dungeon.x, dungeon.y + 24, rng)) {
           dungeon.guardianSpecies = 'alpha_wolf';
-          dungeon.guardianCount = 1;
+          dungeon.guardianCount = 3;
           dungeon.dangerTier = 3;
         }
       } else {
@@ -4525,14 +4955,21 @@ export function updateDungeonsDaily(
         const alreadyAlive = (world.monsters ?? []).some(
           (m) => m.state !== 'dead' && m.species === 'alpha_wolf'
         );
-        if (!alreadyAlive) {
+        const aliveNow = (world.monsters ?? []).filter((m) => m.state !== 'dead' && m.hp > 0).length;
+        const maxNow = Math.min(getMaxGlobalMonsters(world), EMERGENCY_MAX_ALIVE_MONSTERS);
+        if (!alreadyAlive && aliveNow + 3 <= maxNow && findAlphaWolfPackSpots(world, dungeon.x, dungeon.y + 24, rng)) {
           dungeon.guardianSpecies = 'alpha_wolf';
-          dungeon.guardianCount = 1;
+          dungeon.guardianCount = 3;
           dungeon.dangerTier = 3;
         }
       }
     }
 
+    const spawned = spawnGuardiansForDungeon(world, dungeon, rng);
+    if (dungeon.guardianSpecies === 'alpha_wolf' && !dungeon.isInfinitePortal && spawned.length < 3) {
+      // Adia o trio inteiro se não houver 3 slots + 3 posições secas disponíveis
+      continue;
+    }
     dungeon.state = 'active';
     dungeon.clearedDay = null;
     dungeon.chest = buildChestForDungeon(
@@ -4543,7 +4980,6 @@ export function updateDungeonsDaily(
       dungeon.isBossLair,
       rng
     );
-    const spawned = spawnGuardiansForDungeon(world, dungeon, rng);
     world.monsters.push(...spawned);
     respawnedCount++;
 
@@ -4583,103 +5019,160 @@ export function updateBossThreatDaily(
   emitEvent?: EventEmitterFn,
   options?: { respectGlobalCrisisGate?: boolean }
 ): void {
-  // 1. Se já houver ameaça ativa, monitora escalada ou limpeza
-  if (world.activeBossThreat) {
-    const threat = world.activeBossThreat;
-    if (threat.state === 'defeated') return;
+  const currentDay = world.time.totalDays;
+  const monsters = world.monsters ?? [];
+  const livingVillages = world.villages ?? [];
 
-    const boss = (world.monsters ?? []).find(
-      (m) => m.id === threat.bossId && m.state !== 'dead' && m.hp > 0
-    );
-    if (!boss) {
-      threat.state = 'defeated';
-      return;
+  // 1. Ciclo independente de ondas e marcha de TODOS os Liches vivos (independente de activeBossThreat)
+  const livingLiches = monsters
+    .filter((m) => m.species === 'lich' && m.state !== 'dead' && m.hp > 0)
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  for (const lich of livingLiches) {
+    if (lich.lichLastWaveDay === undefined) {
+      // Migração segura de save legado: não dispara onda imediata no load
+      lich.lichLastWaveDay = currentDay;
+    }
+    if (lich.lichSpawnedDay === undefined) {
+      lich.lichSpawnedDay = lich.lichLastWaveDay;
+    }
+    if (!lich.lichNextSpecies) {
+      lich.lichNextSpecies = 'skeleton';
+    }
+    if (lich.lichVillageCursor === undefined) {
+      lich.lichVillageCursor = 0;
     }
 
-    const daysActive = world.time.totalDays - threat.spawnedDay;
-    if (threat.state === 'rift' && daysActive >= LICH_MARCH_DAYS) {
-      threat.state = 'marching';
-      const village =
-        world.villages.length > 0
-          ? world.villages.reduce((best, v) =>
-              Math.hypot(boss.x - v.centerX, boss.y - v.centerY) <
-              Math.hypot(boss.x - best.centerX, boss.y - best.centerY)
-                ? v
-                : best
-            )
-          : undefined;
-      if (village) {
-        // Direciona o Lich e sua hoste para a fronteira da aldeia liberando travessia para o Chunk Central
-        const angle = Math.atan2(village.centerY - boss.y, village.centerX - boss.x);
-        boss.homeX = village.centerX - Math.cos(angle) * 440;
-        boss.homeY = village.centerY - Math.sin(angle) * 440;
-        boss.leashRadius = Math.max(boss.leashRadius, 950);
-        boss.canEnterCentralChunk = true;
-        boss.state = 'patrolling';
-        boss.targetPos = { x: boss.homeX, y: boss.homeY };
+    // Se vilas passaram a existir após modo Gênesis, redireciona a guarda local do Lich para marcha
+    if (livingVillages.length > 0) {
+      for (const m of monsters) {
+        if (
+          m.summonedById === lich.id &&
+          m.state !== 'dead' &&
+          m.hp > 0 &&
+          !m.targetVillageId
+        ) {
+          const targetV = livingVillages[lich.lichVillageCursor % livingVillages.length];
+          lich.lichVillageCursor = (lich.lichVillageCursor + 1) % livingVillages.length;
+          m.targetVillageId = targetV.id;
+          m.canEnterCentralChunk = true;
+          m.leashRadius = Math.max(m.leashRadius, world.map.width + world.map.height);
+          m.state = 'patrolling';
+          m.targetPos = { x: targetV.centerX, y: targetV.centerY };
+        }
+      }
+    }
+  }
 
-        for (const m of world.monsters ?? []) {
-          if (m.summonedById === boss.id && m.state !== 'dead' && m.hp > 0) {
-            m.canEnterCentralChunk = true;
-            m.homeX = boss.homeX;
-            m.homeY = boss.homeY;
-            m.leashRadius = Math.max(m.leashRadius, 750);
-            m.state = 'patrolling';
-            m.targetPos = { x: boss.homeX, y: boss.homeY };
+  // Round-robin determinístico compartilhando MAX_GLOBAL_LICH_MINIONS = 20 entre todos os Liches vivos
+  let globalSlots = getAvailableGlobalLichMinionSlots(world);
+  if (livingLiches.length > 0 && globalSlots > 0) {
+    const startIdx = Math.abs(Math.floor(currentDay)) % livingLiches.length;
+    for (let li = 0; li < livingLiches.length && globalSlots > 0; li++) {
+      const lich = livingLiches[(startIdx + li) % livingLiches.length];
+      if (currentDay - (lich.lichLastWaveDay ?? currentDay) < 2) continue;
+
+      const myAliveMinions = (world.monsters ?? []).filter(
+        (m) => m.summonedById === lich.id && m.state !== 'dead' && m.hp > 0
+      );
+
+      let chosenVillageId: string | null = null;
+      let speciesToSpawn: 'skeleton' | 'zombie' | null = null;
+
+      if (livingVillages.length === 0) {
+        // Gênesis (0 vilas): guarda local 2 Esqueletos + 2 Zumbis
+        const skelCount = myAliveMinions.filter((m) => m.species === 'skeleton').length;
+        const zombCount = myAliveMinions.filter((m) => m.species === 'zombie').length;
+        const pref = lich.lichNextSpecies ?? 'skeleton';
+        if (pref === 'skeleton' && skelCount < 2) speciesToSpawn = 'skeleton';
+        else if (pref === 'zombie' && zombCount < 2) speciesToSpawn = 'zombie';
+        else if (skelCount < 2) speciesToSpawn = 'skeleton';
+        else if (zombCount < 2) speciesToSpawn = 'zombie';
+      } else {
+        // Até 2 Esqueletos + 2 Zumbis por vila viva, alternando espécie e vila em rotação
+        for (let vi = 0; vi < livingVillages.length; vi++) {
+          const v = livingVillages[((lich.lichVillageCursor ?? 0) + vi) % livingVillages.length];
+          const vMinions = myAliveMinions.filter((m) => m.targetVillageId === v.id);
+          const skelCount = vMinions.filter((m) => m.species === 'skeleton').length;
+          const zombCount = vMinions.filter((m) => m.species === 'zombie').length;
+          const pref = lich.lichNextSpecies ?? 'skeleton';
+          if (pref === 'skeleton' && skelCount < 2) {
+            speciesToSpawn = 'skeleton';
+            chosenVillageId = v.id;
+            lich.lichVillageCursor = ((lich.lichVillageCursor ?? 0) + vi + 1) % livingVillages.length;
+            break;
+          }
+          if (pref === 'zombie' && zombCount < 2) {
+            speciesToSpawn = 'zombie';
+            chosenVillageId = v.id;
+            lich.lichVillageCursor = ((lich.lichVillageCursor ?? 0) + vi + 1) % livingVillages.length;
+            break;
+          }
+          if (skelCount < 2) {
+            speciesToSpawn = 'skeleton';
+            chosenVillageId = v.id;
+            lich.lichVillageCursor = ((lich.lichVillageCursor ?? 0) + vi + 1) % livingVillages.length;
+            break;
+          }
+          if (zombCount < 2) {
+            speciesToSpawn = 'zombie';
+            chosenVillageId = v.id;
+            lich.lichVillageCursor = ((lich.lichVillageCursor ?? 0) + vi + 1) % livingVillages.length;
+            break;
           }
         }
       }
-      emitEvent?.(
-        'monster',
-        'O Lich dos Sepulcros marchou para as fronteiras da aldeia! Defensores às armas!',
-        { x: boss.x, y: boss.y }
-      );
-    } else if (threat.state === 'rift') {
-      // Invocação periódica na fenda se tiver menos de 3 lacaios
-      const aliveMinions = (world.monsters ?? []).filter(
-        (m) => m.summonedById === boss.id && m.state !== 'dead' && m.hp > 0
-      );
-      if (
-        aliveMinions.length < LICH_MAX_SUMMONS &&
-        (world.monsters?.length ?? 0) < getMaxGlobalMonsters(world) &&
-        world.time.totalDays - threat.lastWaveDay >= 1
-      ) {
-        const species = rng() < 0.5 ? 'zombie' : 'skeleton';
-        let sx = boss.x + (rng() - 0.5) * 80;
-        let sy = boss.y + (rng() - 0.5) * 60;
-        if (isPointInWater(sx, sy, world.map, 24)) {
-          sx = boss.x;
-          sy = boss.y;
-        }
-        const minion = createMonsterEntity(
-          `min_${world.nextId++}`,
-          species,
-          sx,
-          sy,
-          null,
-          rng,
-          getWorldRules(world).monsterStatMultiplier
-        );
-        minion.summonedById = boss.id;
-        minion.isDivineSummon = boss.isDivineSummon;
-        minion.canEnterCentralChunk = boss.canEnterCentralChunk;
-        minion.leashRadius = Math.max(minion.leashRadius, boss.isDivineSummon ? 1100 : 600);
-        if (boss.isDivineSummon) {
-          minion.state = 'patrolling';
-          minion.stateTimer = 0;
-        }
-        world.monsters?.push(minion);
-        threat.minionIds.push(minion.id);
-        threat.lastWaveDay = world.time.totalDays;
+
+      if (!speciesToSpawn) continue;
+
+      let sx = lich.x + (rng() - 0.5) * 80;
+      let sy = lich.y + (rng() - 0.5) * 60;
+      if (isPointInWater(sx, sy, world.map, 24)) {
+        sx = lich.x;
+        sy = lich.y;
       }
+      if (isPointInWater(sx, sy, world.map, 16)) continue;
+
+      const minion = createMonsterEntity(
+        `min_${world.nextId++}`,
+        speciesToSpawn,
+        Math.round(sx),
+        Math.round(sy),
+        null,
+        rng,
+        getWorldRules(world).monsterStatMultiplier
+      );
+      minion.summonedById = lich.id;
+      minion.isDivineSummon = lich.isDivineSummon;
+      if (chosenVillageId) {
+        const targetV = livingVillages.find((v) => v.id === chosenVillageId);
+        minion.targetVillageId = chosenVillageId;
+        minion.canEnterCentralChunk = true;
+        minion.leashRadius = Math.max(minion.leashRadius, world.map.width + world.map.height);
+        minion.state = 'patrolling';
+        if (targetV) minion.targetPos = { x: targetV.centerX, y: targetV.centerY };
+      } else {
+        minion.canEnterCentralChunk = lich.canEnterCentralChunk;
+        minion.leashRadius = Math.max(minion.leashRadius, lich.isDivineSummon ? 1100 : 600);
+        minion.state = 'patrolling';
+      }
+      world.monsters = world.monsters ?? [];
+      world.monsters.push(minion);
+      lich.lichNextSpecies = speciesToSpawn === 'skeleton' ? 'zombie' : 'skeleton';
+      lich.lichLastWaveDay = currentDay;
+      globalSlots--;
     }
-    return;
   }
 
-  // 2. Elegibilidade para surgimento do Lich
+  // Atualiza o ponteiro de resumo somente leitura antes de avaliar novo surgimento
+  syncActiveBossThreatPointer(world);
+
+  // 2. Elegibilidade para surgimento natural do Lich (relógio ancorado em firstVillageFoundedDay + 16)
   if (!getWorldRules(world).worldBossEventsEnabled) return;
-  const currentDay = world.time.totalDays;
-  if (currentDay < LICH_SPAWN_MIN_DAY) return;
+  const firstFounded = world.firstVillageFoundedDay;
+  if (firstFounded === null) return;
+  const effectiveFirstFounded = firstFounded ?? 1;
+  if (currentDay < effectiveFirstFounded + LICH_MIN_DAYS_AFTER_FIRST_VILLAGE) return;
 
   const aliveHumans = world.agents.filter((a) => a.alive && a.species === 'human');
   if (aliveHumans.length < LICH_SPAWN_MIN_HUMANS) return;
@@ -4697,12 +5190,12 @@ export function updateBossThreatDaily(
   if (rng() > lichChance) return;
 
   const village =
-    world.villages.length > 0
-      ? world.villages[Math.floor(rng() * world.villages.length)]
+    livingVillages.length > 0
+      ? livingVillages[Math.floor(rng() * livingVillages.length)]
       : undefined;
   if (!village) return;
 
-  // Escolhe um chunk adjacente garantindo solo seco (!isPointInWater(..., 24) com fallback radial/chunk em green_island)
+  // Escolhe um chunk adjacente garantindo solo seco (!isPointInWater(..., 24))
   const { cols: riftCols, rows: riftRows } = getMapGridDims(world.map);
   const vCol = Math.max(0, Math.min(riftCols - 1, Math.floor(village.centerX / CHUNK_WIDTH)));
   const vRow = Math.max(0, Math.min(riftRows - 1, Math.floor(village.centerY / CHUNK_HEIGHT)));
@@ -4718,12 +5211,11 @@ export function updateBossThreatDaily(
     y >= MOUNTAIN_BAND_Y + 90 &&
     y <= world.map.height - 160 &&
     !isPointInAnyVillageChunk(world, x, y, 50) &&
-    !world.villages.some((v) => Math.hypot(x - v.centerX, y - v.centerY) < VILLAGE_MONSTER_SAFE_RADIUS) &&
+    !livingVillages.some((v) => Math.hypot(x - v.centerX, y - v.centerY) < VILLAGE_MONSTER_SAFE_RADIUS) &&
     !isPointInWater(x, y, world.map, 24) &&
     !isPointNearTradeRoad(x, y, world.map.tradeRoad, 200);
 
   const startChunkIdx = Math.floor(rng() * candidateChunks.length);
-  let chosen = candidateChunks[startChunkIdx];
   let riftX = -1;
   let riftY = -1;
 
@@ -4733,7 +5225,6 @@ export function updateBossThreatDaily(
     const baseY = Math.max(MOUNTAIN_BAND_Y + 140, Math.min(world.map.height - 200, village.centerY + cand.dy + (rng() - 0.5) * 120));
 
     if (isDryRiftSpot(baseX, baseY)) {
-      chosen = cand;
       riftX = Math.round(baseX);
       riftY = Math.round(baseY);
       break;
@@ -4745,7 +5236,6 @@ export function updateBossThreatDaily(
         const px = baseX + Math.cos(ang) * rad;
         const py = baseY + Math.sin(ang) * rad * 0.82;
         if (isDryRiftSpot(px, py)) {
-          chosen = cand;
           riftX = Math.round(px);
           riftY = Math.round(py);
           break;
@@ -4767,7 +5257,6 @@ export function updateBossThreatDaily(
         { avoidTradeRoadHalfWidth: 200 }
       );
       if (drySpot && isDryRiftSpot(drySpot.x, drySpot.y)) {
-        chosen = cand;
         riftX = drySpot.x;
         riftY = drySpot.y;
         break;
@@ -4781,51 +5270,47 @@ export function updateBossThreatDaily(
   const lich = createMonsterEntity(`boss_lich_${world.nextId++}`, 'lich', riftX, riftY, null, rng, statMult);
   lich.isBoss = true;
   lich.dangerTier = 4;
+  lich.homeX = riftX;
+  lich.homeY = riftY;
+  lich.lichSpawnedDay = currentDay;
+  lich.lichLastWaveDay = currentDay;
+  lich.lichNextSpecies = 'skeleton';
+  lich.lichVillageCursor = 0;
   world.monsters = world.monsters ?? [];
   world.monsters.push(lich);
 
-  // Lacaios iniciais (1 zumbi e 1 esqueleto) também validados em solo seco
-  const zRawX = riftX - 35;
-  const zRawY = riftY + 20;
-  const zDry = !isPointInWater(zRawX, zRawY, world.map, 24);
-  const z = createMonsterEntity(
-    `min_z_${world.nextId++}`,
-    'zombie',
-    zDry ? zRawX : riftX,
-    zDry ? zRawY : riftY,
-    null,
-    rng,
-    statMult
-  );
-  z.summonedById = lich.id;
-  const sRawX = riftX + 35;
-  const sRawY = riftY + 20;
-  const sDry = !isPointInWater(sRawX, sRawY, world.map, 24);
-  const s = createMonsterEntity(
-    `min_s_${world.nextId++}`,
-    'skeleton',
-    sDry ? sRawX : riftX,
-    sDry ? sRawY : riftY,
-    null,
-    rng,
-    statMult
-  );
-  s.summonedById = lich.id;
-  world.monsters.push(z, s);
+  // Preserva 2 lacaios iniciais no Lich natural (respeitando MAX_GLOBAL_LICH_MINIONS = 20 e emergência = 150)
+  let spawnSlots = getAvailableGlobalLichMinionSlots(world);
+  const initialSpecs: Array<{ species: 'zombie' | 'skeleton'; dx: number; dy: number; prefix: string }> = [
+    { species: 'zombie', dx: -35, dy: 20, prefix: 'min_z' },
+    { species: 'skeleton', dx: 35, dy: 20, prefix: 'min_s' },
+  ];
+  for (const init of initialSpecs) {
+    if (spawnSlots <= 0) break;
+    const rawX = riftX + init.dx;
+    const rawY = riftY + init.dy;
+    const dry = !isPointInWater(rawX, rawY, world.map, 24);
+    const minion = createMonsterEntity(
+      `${init.prefix}_${world.nextId++}`,
+      init.species,
+      dry ? rawX : riftX,
+      dry ? rawY : riftY,
+      null,
+      rng,
+      statMult
+    );
+    minion.summonedById = lich.id;
+    minion.targetVillageId = village.id;
+    minion.canEnterCentralChunk = true;
+    minion.leashRadius = Math.max(minion.leashRadius, world.map.width + world.map.height);
+    minion.state = 'patrolling';
+    minion.targetPos = { x: village.centerX, y: village.centerY };
+    world.monsters.push(minion);
+    spawnSlots--;
+  }
 
-  world.activeBossThreat = {
-    bossId: lich.id,
-    species: 'lich',
-    chunkX: chosen.col,
-    chunkY: chosen.row,
-    riftX,
-    riftY,
-    spawnedDay: currentDay,
-    minionIds: [z.id, s.id],
-    state: 'rift',
-    lastWaveDay: currentDay,
-  };
   world.lastLichDay = currentDay;
+  syncActiveBossThreatPointer(world);
   if (options?.respectGlobalCrisisGate) {
     markMajorCrisisTriggered(world, rng);
   }
@@ -5049,12 +5534,7 @@ function findSlimeFieldSpotNear(
       }
     }
   }
-  // Fallback com espaçamento mínimo seguro de 42px
-  const rx = Math.round(centerX);
-  const ry = Math.round(centerY);
-  if (isSlimeFieldSpawnSpotSafe(world, rx, ry, 42)) {
-    return { x: rx, y: ry };
-  }
+  // v0.40.9: Sem fallback r = 0 (pula excesso de spawn se não houver ponto seco com >= 42px de folga)
   return null;
 }
 
@@ -5129,10 +5609,17 @@ export function ensureSlimeFields(
   const populate = options?.initialPopulate ?? true;
 
   const activeVillages = world.villages
-    .filter(
-      (v) =>
-        world.villages.length === 1 ||
-        world.agents.some((a) => a.alive && a.species === 'human' && a.villageId === v.id)
+    .filter((v) =>
+      world.agents.length === 0
+        ? world.villages.length === 1
+        : world.agents.some(
+            (a) =>
+              a.alive &&
+              a.species === 'human' &&
+              !a.isUnsettled &&
+              a.villageId !== '' &&
+              a.villageId === v.id
+          )
     )
     .sort((a, b) => a.id.localeCompare(b.id));
 

@@ -448,6 +448,7 @@ export function createWorldState(
     },
     activeBossThreat: null,
     lastLichDay: -999,
+    firstVillageFoundedDay: isGenesis ? null : 1,
     lastNaturalWeatherDay: -999,
     guildQuests: [],
     adventurerParties: [],

@@ -9,6 +9,7 @@ import type {
   GuildQuest,
   GuildQuestKind,
   GuildRank,
+  Monster,
   ResourceNode,
   Structure,
   Village,
@@ -48,6 +49,7 @@ import {
   createMonsterEntity,
   getMaxGlobalMonsters,
   resolveAgentAttackMonster,
+  spawnAlphaWolfPack,
   spawnLootPouch,
 } from './monsters';
 import { resolveAgentVsAgentAttack } from './goblins';
@@ -220,6 +222,202 @@ export function getGuildPartyRank(
   if (fame >= 12 || (fame >= 8 && completed >= 4)) return 'Ouro';
   if (fame >= 4 || completed >= 2) return 'Prata';
   return 'Bronze';
+}
+
+export interface ResolvedGuildQuestTarget {
+  status: 'alive' | 'dead' | 'missing';
+  x: number;
+  y: number;
+}
+
+/**
+ * v0.40.9: Resolvedor canônico de alvos de contrato (prepara o sistema Nêmesis da v0.41.0).
+ */
+export function resolveGuildQuestTarget(
+  world: WorldState,
+  quest: GuildQuest
+): ResolvedGuildQuestTarget {
+  const kind =
+    quest.targetEntityKind ??
+    (quest.kind === 'hunt'
+      ? 'monster'
+      : quest.kind === 'clear_camp'
+        ? 'camp'
+        : quest.kind === 'clear_dungeon'
+          ? 'dungeon'
+          : quest.kind === 'mining'
+            ? 'resource'
+            : quest.kind === 'escort'
+              ? 'caravan'
+              : 'monster');
+
+  if (kind === 'monster' && quest.targetId) {
+    const m = (world.monsters ?? []).find((mo) => mo.id === quest.targetId);
+    if (!m) return { status: 'missing', x: quest.targetX, y: quest.targetY };
+    return {
+      status: m.hp > 0 && m.state !== 'dead' ? 'alive' : 'dead',
+      x: m.x,
+      y: m.y,
+    };
+  }
+  if (kind === 'camp' && quest.targetId) {
+    const c = (world.goblinCamps ?? []).find((cp) => cp.id === quest.targetId);
+    if (!c) return { status: 'missing', x: quest.targetX, y: quest.targetY };
+    return {
+      status: c.state === 'active' ? 'alive' : 'dead',
+      x: c.centerX,
+      y: c.centerY,
+    };
+  }
+  if (kind === 'dungeon' && quest.targetId) {
+    const d = (world.dungeons ?? []).find((dg) => dg.id === quest.targetId);
+    if (!d) return { status: 'missing', x: quest.targetX, y: quest.targetY };
+    return {
+      status: d.state === 'active' ? 'alive' : 'dead',
+      x: d.x,
+      y: d.y,
+    };
+  }
+  if (kind === 'resource' && quest.targetId) {
+    const r = world.resources.find((res) => res.id === quest.targetId);
+    if (!r) return { status: 'missing', x: quest.targetX, y: quest.targetY };
+    return { status: r.amount > 0 ? 'alive' : 'dead', x: r.x, y: r.y };
+  }
+  if (kind === 'caravan') {
+    const car = world.merchantCaravan;
+    if (!car) return { status: 'missing', x: quest.targetX, y: quest.targetY };
+    return {
+      status: car.travelerAlive !== false ? 'alive' : 'dead',
+      x: car.x,
+      y: car.y,
+    };
+  }
+  if (kind === 'agent' && quest.targetId) {
+    const ag = world.agents.find((a) => a.id === quest.targetId);
+    if (!ag) return { status: 'missing', x: quest.targetX, y: quest.targetY };
+    return { status: ag.alive ? 'alive' : 'dead', x: ag.x, y: ag.y };
+  }
+  return { status: 'missing', x: quest.targetX, y: quest.targetY };
+}
+
+/**
+ * v0.40.9: Elegibilidade fechada para contratos Rank S (não exige nova escala de patentes):
+ * >= 3 membros + (patente do grupo Ouro+ OU nível médio >= 6 dos membros selecionados que vão sair).
+ */
+export function isPartyEligibleForRankS(
+  members: Agent[],
+  guildParty?: Pick<GuildParty, 'fame' | 'questsCompleted'> | null
+): boolean {
+  if (members.length < 3) return false;
+  if (guildParty) {
+    const rank = getGuildPartyRank(guildParty);
+    if (rank === 'Ouro' || rank === 'Lendário') return true;
+  }
+  const avgLevel =
+    members.reduce((sum, m) => sum + (m.level ?? 1), 0) / Math.max(1, members.length);
+  return avgLevel >= 6;
+}
+
+function isQuestLockedByLivingReturnParty(world: WorldState, questId: string): boolean {
+  return (world.adventurerParties ?? []).some(
+    (p) =>
+      p.questId === questId &&
+      (p.state === 'returning' || p.state === 'retreating') &&
+      p.memberIds.some((id) => world.agents.some((a) => a.id === id && a.alive))
+  );
+}
+
+/**
+ * v0.40.9: Liquida contratos hunt/Rank S/crise quando o alvo morre (idempotente, sem WeakMap).
+ * Exige dano real (`hasDealtDamageToTarget === true`) para pagar recompensa; sem dano fecha como
+ * `expired` sem recompensa e sem penalizar defeatMarks/questsFailed.
+ */
+export function settleHuntQuestsOnMonsterDeath(
+  world: WorldState,
+  monster: Monster,
+  emitEvent?: GuildEventEmitter
+): void {
+  const quests = world.guildQuests;
+  if (!quests || quests.length === 0) return;
+
+  for (const quest of quests) {
+    if (quest.kind !== 'hunt' || quest.targetId !== monster.id) continue;
+    if (quest.status === 'completed' || quest.status === 'expired') continue;
+
+    if (quest.status === 'open') {
+      quest.status = 'expired';
+      quest.assignedPartyId = null;
+      continue;
+    }
+
+    const party = (world.adventurerParties ?? []).find(
+      (p) => p.questId === quest.id || (quest.assignedPartyId && p.id === quest.assignedPartyId)
+    );
+    const guildParty = (world.guildParties ?? []).find(
+      (gp) => gp.activeQuestId === quest.id || (party && gp.id === party.id)
+    );
+
+    if (quest.hasDealtDamageToTarget) {
+      quest.status = 'completed';
+      if (party) {
+        party.state = 'returning';
+      }
+      if (guildParty) {
+        guildParty.status = 'retreating';
+        const fameGain = quest.questRank === 'S' || quest.isGlobalCrisis ? 4 : quest.dangerTier >= 3 ? 2 : 1;
+        guildParty.fame += fameGain;
+        guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
+        appendGuildPartyHistory(
+          guildParty,
+          `Dia ${world.time.totalDays}: Concluiu "${quest.title}" (+${fameGain} Fama).`
+        );
+      }
+      const rewardRecipients = party
+        ? party.memberIds
+            .map((id) => world.agents.find((a) => a.id === id))
+            .filter((a): a is Agent => Boolean(a && a.alive && !a.unconscious))
+        : [];
+      const recipients =
+        rewardRecipients.length > 0
+          ? rewardRecipients
+          : party
+            ? party.memberIds
+                .map((id) => world.agents.find((a) => a.id === id))
+                .filter((a): a is Agent => Boolean(a && a.alive))
+            : [];
+      for (const m of recipients) {
+        m.coins += Math.round(quest.rewardCoins / Math.max(1, recipients.length));
+        m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
+        m.guildRank = computeGuildRankForAgent(m);
+        grantCharacterXp(m, quest.rewardXp, world, emitEvent);
+      }
+      emitEvent?.(
+        'guild',
+        `Contrato "${quest.title}" concluído pelo ${guildParty ? guildParty.name : 'grupo da Guilda'}!`,
+        {
+          agentId: recipients[0]?.id,
+          monsterId: monster.id,
+          x: monster.x,
+          y: monster.y,
+        }
+      );
+    } else {
+      // Zero dano real causado por esta vila: encerra como 'expired' sem recompensa e sem penalidade
+      quest.status = 'expired';
+      quest.assignedPartyId = null;
+      if (party && party.state !== 'returning' && party.state !== 'retreating') {
+        party.state = 'returning';
+        party.retreatReason = 'alvo abatido antes do engajamento';
+      }
+      if (guildParty && guildParty.activeQuestId === quest.id) {
+        guildParty.status = 'retreating';
+        appendGuildPartyHistory(
+          guildParty,
+          `Dia ${world.time.totalDays}: "${quest.title}" encerrado (alvo abatido por terceiros).`
+        );
+      }
+    }
+  }
 }
 
 const GUILD_GATHER_TIMEOUT_SEC = 25;
@@ -875,12 +1073,76 @@ export function refreshGuildQuestBoard(
     const existingTargets = new Set(
       villageQuests.map((q) => q.targetId).filter((id): id is string => Boolean(id))
     );
+    // v0.40.9: Evita reabrir contrato enquanto grupo vivo anterior ainda está em returning/retreating
+    for (const ap of world.adventurerParties ?? []) {
+      if (ap.villageId && ap.villageId !== guildVillageId) continue;
+      if (ap.state !== 'returning' && ap.state !== 'retreating') continue;
+      if (!ap.memberIds.some((id) => world.agents.some((a) => a.id === id && a.alive))) continue;
+      if (ap.targetId) existingTargets.add(ap.targetId);
+    }
 
     const maxBoardQuests = guild.level >= 2 ? 4 : 3;
     const nonPlayerCount = () =>
       (world.guildQuests ?? []).filter(
         (q) => q.source !== 'player' && (!q.villageId || q.villageId === guildVillageId)
       ).length;
+
+    // v0.40.9 (Bloco A): Mobilização Global contra Liches vivos (fora da trava Rank S; aceita grupos >= 2)
+    for (const lich of world.monsters ?? []) {
+      if (lich.species !== 'lich' || lich.hp <= 0 || lich.state === 'dead') continue;
+      if (existingTargets.has(lich.id)) continue;
+      const q: GuildQuest = {
+        id: `quest_${world.nextId++}`,
+        villageId: guildVillageId,
+        kind: 'hunt',
+        title: `Mobilização: ${lich.name}`,
+        dangerTier: 4,
+        questRank: 'S',
+        targetEntityKind: 'monster',
+        isGlobalCrisis: true,
+        targetX: lich.x,
+        targetY: lich.y,
+        targetId: lich.id,
+        rewardCoins: 60,
+        rewardXp: 140,
+        createdDay: world.time.totalDays,
+        expiresDay: world.time.totalDays + 14,
+        status: 'open',
+        source: 'board',
+      };
+      world.guildQuests.unshift(q);
+      existingKinds.add('hunt');
+      existingTargets.add(lich.id);
+    }
+
+    // v0.40.9 (Bloco A): Contratos Rank S para chefes locais vivos (Dragão, Golem, Rei Slime)
+    const localBossSpecies = new Set<string>(['dragon', 'golem', 'king_slime']);
+    for (const boss of world.monsters ?? []) {
+      if (!localBossSpecies.has(boss.species) || boss.hp <= 0 || boss.state === 'dead') continue;
+      if (existingTargets.has(boss.id)) continue;
+      if (nonPlayerCount() >= maxBoardQuests + 1) break;
+      const q: GuildQuest = {
+        id: `quest_${world.nextId++}`,
+        villageId: guildVillageId,
+        kind: 'hunt',
+        title: `Contrato Rank S: ${boss.name}`,
+        dangerTier: 4,
+        questRank: 'S',
+        targetEntityKind: 'monster',
+        targetX: boss.x,
+        targetY: boss.y,
+        targetId: boss.id,
+        rewardCoins: 55,
+        rewardXp: 120,
+        createdDay: world.time.totalDays,
+        expiresDay: world.time.totalDays + 10,
+        status: 'open',
+        source: 'board',
+      };
+      world.guildQuests.push(q);
+      existingKinds.add('hunt');
+      existingTargets.add(boss.id);
+    }
 
     // 1. Contrato prioritário de resgate se houver cativa em cativeiro goblin
     const occupiedCage = world.structures.find(
@@ -1090,24 +1352,43 @@ export function refreshGuildQuestBoard(
           (m) => m.state !== 'dead' && m.species === eliteSp
         );
         if (eliteSp && !alreadyAlive) {
-          const spawnedElite = createMonsterEntity(
-            `mon_elite_${world.nextId++}`,
-            eliteSp,
-            Math.round(candidateDungeon.x + 28),
-            Math.round(candidateDungeon.y + 30),
-            candidateDungeon.id,
-            rng
-          );
-          spawnedElite.homeX = candidateDungeon.x;
-          spawnedElite.homeY = candidateDungeon.y + 18;
           if (!world.monsters) world.monsters = [];
-          world.monsters.push(spawnedElite);
-          targetMonster = spawnedElite;
-          emitEvent?.(
-            'monster',
-            `Batedores avistaram o Elite ${spawnedElite.name} rondando ${candidateDungeon.name}!`,
-            { monsterId: spawnedElite.id, x: spawnedElite.x, y: spawnedElite.y }
-          );
+          if (eliteSp === 'alpha_wolf') {
+            const pack = spawnAlphaWolfPack(
+              world,
+              candidateDungeon.x,
+              candidateDungeon.y + 24,
+              candidateDungeon.id,
+              rng
+            );
+            if (pack && pack.length === 3) {
+              world.monsters.push(...pack);
+              targetMonster = pack[0];
+              emitEvent?.(
+                'monster',
+                `Batedores avistaram a matilha de ${targetMonster.name} rondando ${candidateDungeon.name}!`,
+                { monsterId: targetMonster.id, x: targetMonster.x, y: targetMonster.y }
+              );
+            }
+          } else {
+            const spawnedElite = createMonsterEntity(
+              `mon_elite_${world.nextId++}`,
+              eliteSp,
+              Math.round(candidateDungeon.x + 28),
+              Math.round(candidateDungeon.y + 30),
+              candidateDungeon.id,
+              rng
+            );
+            spawnedElite.homeX = candidateDungeon.x;
+            spawnedElite.homeY = candidateDungeon.y + 18;
+            world.monsters.push(spawnedElite);
+            targetMonster = spawnedElite;
+            emitEvent?.(
+              'monster',
+              `Batedores avistaram o Elite ${spawnedElite.name} rondando ${candidateDungeon.name}!`,
+              { monsterId: spawnedElite.id, x: spawnedElite.x, y: spawnedElite.y }
+            );
+          }
         }
       }
     }
@@ -1126,6 +1407,8 @@ export function refreshGuildQuestBoard(
         kind: 'hunt',
         title: isElite ? `Caçada de Elite: ${targetMonster.name}` : `Caçar ${targetMonster.name}`,
         dangerTier: targetMonster.dangerTier,
+        questRank: targetMonster.dangerTier >= 4 ? 'S' : isElite ? 'A' : targetMonster.dangerTier >= 2 ? 'B' : 'C',
+        targetEntityKind: 'monster',
         targetX: targetMonster.x,
         targetY: targetMonster.y,
         targetId: targetMonster.id,
@@ -1374,18 +1657,27 @@ export function formAdventurerParty(
     ).length;
     if (villageActiveParties >= maxPartiesForVillage) continue;
 
-    const quests = allQuests.filter((q) => !q.villageId || q.villageId === villageId);
-    const openQuest =
-      quests.find((q) => q.status === 'open' && q.source === 'player') ??
-      quests.find((q) => q.status === 'open' && q.kind === 'rescue_captive') ??
-      quests.find((q) => q.status === 'open' && q.kind === 'clear_dungeon') ??
-      quests.find((q) => q.status === 'open' && q.source === 'macro') ??
-      quests.find((q) => q.status === 'open' && q.source === 'auto') ??
-      quests.find((q) => q.status === 'open');
-    if (!openQuest) continue;
+    const quests = allQuests.filter(
+      (q) =>
+        q.status === 'open' &&
+        (!q.villageId || q.villageId === villageId) &&
+        !isQuestLockedByLivingReturnParty(world, q.id)
+    );
+    const questPriority = (q: GuildQuest): number => {
+      if (q.source === 'player') return 0;
+      if (q.isGlobalCrisis) return 1;
+      if (q.kind === 'rescue_captive') return 2;
+      if (q.kind === 'clear_dungeon') return 3;
+      if (q.source === 'macro') return 4;
+      if (q.source === 'auto') return 5;
+      return 6;
+    };
+    const orderedOpenQuests = [...quests].sort((a, b) => questPriority(a) - questPriority(b));
 
-    const formed = formAdventurerPartyForGuild(world, guild, village, villageId, openQuest, emitEvent);
-    if (formed) return formed;
+    for (const openQuest of orderedOpenQuests) {
+      const formed = formAdventurerPartyForGuild(world, guild, village, villageId, openQuest, emitEvent);
+      if (formed) return formed;
+    }
   }
 
   return null;
@@ -1623,6 +1915,13 @@ function formAdventurerPartyForGuild(
   }
 
   if (members.length < 2) return null;
+
+  // v0.40.9: Trava Rank S (não aplicada a mobilização global isGlobalCrisis contra Lich)
+  if (openQuest.questRank === 'S' && !openQuest.isGlobalCrisis) {
+    if (!isPartyEligibleForRankS(members, guildParty)) {
+      return null;
+    }
+  }
 
   if (!guildParty && villagePersistentGroups.length < maxPersistentGroups) {
     const usedNames = new Set(persistentParties.map((gp) => gp.name));
@@ -1862,6 +2161,14 @@ export function stepAdventurerParties(
     const homeY = guild?.y ?? village?.centerY ?? world.map.height * 0.5;
 
     if (members.length === 0) {
+      // v0.40.9: Em TPK real (0 membros vivos), destrava o contrato para outro grupo assumir
+      if (party.questId) {
+        const failedQuest = (world.guildQuests ?? []).find((q) => q.id === party.questId);
+        if (failedQuest && failedQuest.status === 'active') {
+          failedQuest.status = 'open';
+          failedQuest.assignedPartyId = null;
+        }
+      }
       if (guildParty) {
         guildParty.status = 'idle';
         guildParty.activeQuestId = null;
@@ -2322,8 +2629,33 @@ export function stepAdventurerParties(
         if (!c || c.state !== 'active') missionDone = true;
       } else if (quest.kind === 'hunt') {
         if (quest.targetId) {
-          const m = (world.monsters ?? []).find((mo) => mo.id === quest.targetId);
-          if (!m || m.hp <= 0 || m.state === 'dead') missionDone = true;
+          const resolved = resolveGuildQuestTarget(world, quest);
+          if (resolved.status === 'alive') {
+            // Atualiza coordenadas em tempo real para chefes móveis (Dragão, Golem, Rei Slime, Lich)
+            quest.targetX = Math.round(resolved.x);
+            quest.targetY = Math.round(resolved.y);
+            party.targetX = quest.targetX;
+            party.targetY = quest.targetY;
+          } else if (resolved.status === 'dead') {
+            if (quest.hasDealtDamageToTarget) {
+              missionDone = true;
+            } else {
+              quest.status = 'expired';
+              quest.assignedPartyId = null;
+              party.state = 'returning';
+              party.retreatReason = 'alvo abatido antes do engajamento';
+              clearPartyTravelProgress(world, party.id);
+              if (guildParty) guildParty.status = 'retreating';
+            }
+          } else {
+            // 'missing': fecha como expired sem recompensa e sem penalizar defeatMarks/questsFailed
+            quest.status = 'expired';
+            quest.assignedPartyId = null;
+            party.state = 'returning';
+            party.retreatReason = 'alvo desapareceu';
+            clearPartyTravelProgress(world, party.id);
+            if (guildParty) guildParty.status = 'retreating';
+          }
         } else {
           const leader = consciousMembers[0];
           if (leader && Math.hypot(leader.x - quest.targetX, leader.y - quest.targetY) <= 105) {

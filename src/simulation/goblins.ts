@@ -286,7 +286,9 @@ export function collectLootPouchByGoblin(
     goblin.speech = { text: `${artifactName}! Poder supremo!`, timer: 4.5, priority: 3 };
 
     const campName = camp?.name ?? 'as terras selvagens';
-    const aliveHumans = world.agents.filter((a) => a.alive && a.species === 'human').length;
+    const aliveHumans = world.agents.filter(
+      (a) => a.alive && a.species === 'human' && !a.isUnsettled && a.villageId !== ''
+    ).length;
     const completedHouses = world.structures.filter(
       (s) => s.kind === 'house' && s.complete
     ).length;
@@ -1036,6 +1038,11 @@ export function summonSingleDivineGoblin(
   let bestDist = Infinity;
   for (const camp of activeCamps) {
     const d = Math.hypot(camp.centerX - x, camp.centerY - y);
+    if (d > 600) continue;
+    const hasAliveMember = world.agents.some(
+      (a) => a.alive && a.species === 'goblin' && a.goblinCampId === camp.id
+    );
+    if (!hasAliveMember) continue;
     if (d < bestDist) {
       bestDist = d;
       targetCamp = camp;
@@ -1336,7 +1343,12 @@ export function selectEligibleGoblinRaidVillage(
     }
 
     const aliveHumans = world.agents.filter(
-      (a) => a.alive && a.species === 'human' && a.villageId === village.id
+      (a) =>
+        a.alive &&
+        a.species === 'human' &&
+        !a.isUnsettled &&
+        a.villageId !== '' &&
+        a.villageId === village.id
     );
     const minPop = isInitialVillage
       ? GOBLIN_RAID_MIN_HUMAN_POP
@@ -1395,6 +1407,8 @@ function findGoblinRaidTargetPoint(
     if (
       !h.alive ||
       h.species !== 'human' ||
+      h.isUnsettled ||
+      h.villageId === '' ||
       (h.villageId || defaultVid) !== village.id ||
       h.isInsideHouse ||
       h.captiveInStructureId ||
@@ -1484,7 +1498,12 @@ export function startGoblinRaid(
       ? GOBLIN_RAID_MIN_HUMAN_POP
       : Math.max(GOBLIN_RAID_MIN_HUMAN_POP, 8);
     const aliveInVillage = world.agents.filter(
-      (a) => a.alive && a.species === 'human' && a.villageId === village.id
+      (a) =>
+        a.alive &&
+        a.species === 'human' &&
+        !a.isUnsettled &&
+        a.villageId !== '' &&
+        a.villageId === village.id
     ).length;
     if (aliveInVillage < minPop) return null;
     const completedHouses = world.structures.filter(
@@ -1497,6 +1516,8 @@ export function startGoblinRaid(
     (a) =>
       a.alive &&
       a.species === 'human' &&
+      !a.isUnsettled &&
+      a.villageId !== '' &&
       a.villageId === village.id &&
       a.lifeStage !== 'child' &&
       a.lifeStage !== 'youth'
@@ -1951,15 +1972,29 @@ export function resolveAgentVsAgentAttack(
     totalDamage = Math.max(1, totalDamage + extraDamageBonus);
   }
 
-  const defenderVillageId = defender.villageId || world.villages[0]?.id;
-  const aliveHumansInVillage = world.agents.filter(
-    (a) => a.alive && a.species === 'human' && (a.villageId || world.villages[0]?.id) === defenderVillageId
-  ).length;
+  const isDefenderSettled = Boolean(!defender.isUnsettled && defender.villageId !== '');
+  const defenderVillageId = isDefenderSettled ? defender.villageId || world.villages[0]?.id : '';
+  const aliveHumansInVillage = isDefenderSettled
+    ? world.agents.filter(
+        (a) =>
+          a.alive &&
+          a.species === 'human' &&
+          !a.isUnsettled &&
+          a.villageId !== '' &&
+          (a.villageId || world.villages[0]?.id) === defenderVillageId
+      ).length
+    : 0;
   const aliveAdultHumans = world.agents.filter(
-    (a) => a.alive && a.species === 'human' && (a.lifeStage === 'adult' || a.lifeStage === 'elder')
+    (a) =>
+      a.alive &&
+      a.species === 'human' &&
+      !a.isUnsettled &&
+      a.villageId !== '' &&
+      (a.lifeStage === 'adult' || a.lifeStage === 'elder')
   ).length;
   const rules = getWorldRules(world);
   const lowPopProtected =
+    isDefenderSettled &&
     rules.earlyDeathProtection &&
     defender.species === 'human' &&
     aliveHumansInVillage <= LOW_POP_PROTECTION_MAX_ALIVE;
@@ -2359,7 +2394,12 @@ function findNearestCombatableHuman(
 ): Agent | null {
   const isRaidAttack = goblin.action === 'raiding' || goblin.goblinRaidState === 'raiding';
   const aliveAdults = world.agents.filter(
-    (a) => a.alive && a.species === 'human' && (a.lifeStage === 'adult' || a.lifeStage === 'elder')
+    (a) =>
+      a.alive &&
+      a.species === 'human' &&
+      !a.isUnsettled &&
+      a.villageId !== '' &&
+      (a.lifeStage === 'adult' || a.lifeStage === 'elder')
   ).length;
   const canTargetExposedYouth =
     isRaidAttack && world.time.totalDays > 7 && aliveAdults > 5;
