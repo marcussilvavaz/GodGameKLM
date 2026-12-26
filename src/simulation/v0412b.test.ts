@@ -569,3 +569,138 @@ test('v0.41.2b-7: handleSelectWorldEvent bloqueia Nêmesis oculto ANTES de clear
     'isWorldEventHiddenNemesis deve rodar ANTES de clearTargetingState para preservar poder divino/seleção/seguir/câmera'
   );
 });
+
+test('v0.41.2b-8: rio sem ponte em dz_* aciona recuo seguro do watchdog e reabre contrato sem pagar nem avançar dias', () => {
+  const rng = createRng(41259);
+  for (const kind of ['monster', 'goblin'] as const) {
+    const world = createWorldState(41259, 'winding_river');
+    clearMapWater(world);
+    const zx = 1600;
+    const zy = 1200;
+    // Rio vertical largo sem travessia cortando exatamente o centro da zona
+    world.map.riverOrientation = 'vertical';
+    world.map.river = [
+      { x: zx, y: zy - 600, width: 110 },
+      { x: zx, y: zy, width: 110 },
+      { x: zx, y: zy + 600, width: 110 },
+    ];
+    world.map.bridge = { x: zx, y: zy, width: 130, height: 70, angle: 0, enabled: false };
+    world.dangerZones = [];
+    world.monsters = [];
+    world.agents = world.agents.filter((a) => a.species === 'human');
+
+    const quest = makeZoneQuest(world, zx, zy);
+    const { heroes, party, guildParty } = setupPartyWithQuest(world, quest, zx - 105, zy, 'executing');
+    heroes[1].x = zx - 125;
+    heroes[1].y = zy;
+    const startCoins = heroes[0].coins;
+    const startXp = heroes[0].xp ?? 0;
+    const startDay = world.time.totalDays;
+
+    if (kind === 'monster') {
+      const wolf = createMonsterEntity('mon_across', 'wolf', zx + 140, zy, null, rng);
+      wolf.hp = 250;
+      wolf.maxHp = 250;
+      world.monsters = [wolf];
+    } else {
+      const gCamp = makeFakeGoblinCamp(world, zx + 140, zy);
+      const gob = createGoblinAgent(world, gCamp, 'warrior', zx + 140, zy, null, rng);
+      gob.hp = 250;
+      gob.maxHp = 250;
+      world.agents.push(gob);
+    }
+
+    // Simula até 90s (muito abaixo de 1 dia = 150s) sem avançar dias
+    let retreatSec = -1;
+    const dt = 0.25;
+    for (let s = dt; s <= 90; s += dt) {
+      stepAdventurerParties(world, dt, rng);
+      if (party.state === 'returning') {
+        retreatSec = s;
+        break;
+      }
+    }
+
+    assert.ok(retreatSec > 0 && retreatSec <= 90, `${kind}: watchdog deve recuar em <=90s (foi ${retreatSec}s)`);
+    assert.equal(world.time.totalDays, startDay, `${kind}: não pode esperar virada de dia`);
+    assert.equal(quest.status, 'open', `${kind}: contrato deve voltar a 'open'`);
+    assert.equal(quest.assignedPartyId, null, `${kind}: assignedPartyId deve ser limpo`);
+    assert.equal(party.retreatReason, 'rota obstruída — retorno seguro');
+    assert.equal(guildParty.fame, 0, `${kind}: recuo não paga Fama`);
+    assert.equal(guildParty.defeatMarks ?? 0, 0, `${kind}: rota obstruída não conta derrota de combate`);
+    assert.equal(heroes[0].coins, startCoins, `${kind}: recuo não paga moedas`);
+    assert.equal(heroes[0].xp ?? 0, startXp, `${kind}: recuo não paga XP`);
+  }
+});
+
+test('v0.41.2b-9: ponte ativa e combate real em alcance não disparam falso positivo no watchdog de dz_*', () => {
+  const rng = createRng(41260);
+
+  // Parte A: Rio vertical COM ponte ativa a 220px ao norte -> grupo cruza, abate o hostil e conclui o contrato
+  const worldBridge = createWorldState(41260, 'winding_river');
+  clearMapWater(worldBridge);
+  const zx = 1600;
+  const zy = 1200;
+  worldBridge.map.riverOrientation = 'vertical';
+  worldBridge.map.river = [
+    { x: zx, y: zy - 600, width: 96 },
+    { x: zx, y: zy, width: 96 },
+    { x: zx, y: zy + 600, width: 96 },
+  ];
+  worldBridge.map.bridge = { x: zx, y: zy - 220, width: 120, height: 84, angle: 0, enabled: true };
+  worldBridge.dangerZones = [];
+  worldBridge.monsters = [];
+  worldBridge.agents = worldBridge.agents.filter((a) => a.species === 'human');
+
+  const questA = makeZoneQuest(worldBridge, zx, zy);
+  const setupA = setupPartyWithQuest(worldBridge, questA, zx - 105, zy, 'executing');
+  setupA.heroes[1].x = zx - 125;
+  setupA.heroes[1].y = zy;
+  setupA.heroes[0].stats.vig = 10;
+  setupA.heroes[0].stats.agi = 10;
+  setupA.heroes[1].stats.vig = 10;
+  setupA.heroes[1].stats.agi = 10;
+
+  const acrossWolf = createMonsterEntity('mon_bridge', 'wolf', zx + 115, zy, null, rng);
+  acrossWolf.hp = 1;
+  acrossWolf.maxHp = 1;
+  worldBridge.monsters = [acrossWolf];
+
+  let crossedAndCompleted = false;
+  for (let i = 0; i < 240; i++) {
+    stepAdventurerParties(worldBridge, 0.25, rng);
+    if (questA.status === 'completed') {
+      crossedAndCompleted = true;
+      break;
+    }
+    if (setupA.party.state === 'returning' && questA.status === 'open') {
+      break;
+    }
+  }
+  assert.equal(acrossWolf.hp <= 0 || acrossWolf.state === 'dead', true, 'grupo deve cruzar a ponte e abater o lobo');
+  assert.equal(crossedAndCompleted, true, 'ponte ativa deve concluir o contrato sem falso positivo de watchdog');
+  assert.equal(setupA.guildParty.fame, 1);
+
+  // Parte B: Combate corpo a corpo prolongado (80s > janela de 71s) em alcance NÃO dispara watchdog
+  const worldCombat = createWorldState(41261, 'winding_river');
+  clearMapWater(worldCombat);
+  worldCombat.monsters = [];
+  worldCombat.agents = worldCombat.agents.filter((a) => a.species === 'human');
+
+  const questB = makeZoneQuest(worldCombat, zx, zy);
+  const setupB = setupPartyWithQuest(worldCombat, questB, zx, zy, 'executing');
+  setupB.heroes[1].x = zx;
+  setupB.heroes[1].y = zy;
+
+  const tankWolf = createMonsterEntity('mon_tank', 'wolf', zx + 28, zy, null, rng);
+  tankWolf.hp = 50000;
+  tankWolf.maxHp = 50000;
+  worldCombat.monsters = [tankWolf];
+
+  for (let i = 0; i < 320; i++) {
+    stepAdventurerParties(worldCombat, 0.25, rng);
+  }
+  assert.equal(questB.status, 'active', 'combate prolongado em alcance não pode reabrir contrato');
+  assert.equal(setupB.party.state, 'executing', 'combate prolongado em alcance não pode disparar recuo');
+});
+

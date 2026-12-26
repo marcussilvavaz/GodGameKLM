@@ -703,14 +703,16 @@ function stepPartyTravelWatchdog(
   targetX: number,
   targetY: number,
   leader: Agent,
-  simDt: number
+  simDt: number,
+  targetKeyOverride?: string
 ): { status: 'ok' | 'detouring' | 'stuck'; detourX?: number; detourY?: number } {
   let map = partyTravelProgressByWorld.get(world);
   if (!map) {
     map = new Map();
     partyTravelProgressByWorld.set(world, map);
   }
-  const targetKey = `${Math.round(targetX / 16)}:${Math.round(targetY / 16)}`;
+  const targetKey =
+    targetKeyOverride ?? `${Math.round(targetX / 16)}:${Math.round(targetY / 16)}`;
   const curDist = Math.hypot(targetX - leader.x, targetY - leader.y);
   let state = map.get(partyId);
   if (!state || state.phase !== phase || state.targetKey !== targetKey) {
@@ -784,6 +786,37 @@ function clearPartyRuntimeState(world: WorldState, partyId: string): void {
   partyMarchLagByWorld.get(world)?.delete(partyId);
   partyPortalWaitByWorld.get(world)?.delete(partyId);
   partyTravelProgressByWorld.get(world)?.delete(partyId);
+}
+
+/**
+ * Aciona retorno seguro padrão por rota obstruída, reabrindo o contrato sem recompensa nem derrota de combate.
+ */
+function triggerPartyObstructedRetreat(
+  world: WorldState,
+  party: AdventurerParty,
+  quest: GuildQuest,
+  guildParty: GuildParty | undefined,
+  leader: Agent,
+  emitEvent?: GuildEventEmitter
+): void {
+  party.state = 'returning';
+  party.retreatReason = 'rota obstruída — retorno seguro';
+  if (quest.status === 'active') {
+    quest.status = 'open';
+    quest.assignedPartyId = null;
+  }
+  if (guildParty) {
+    guildParty.status = 'retreating';
+    appendGuildPartyHistory(
+      guildParty,
+      `Dia ${world.time.totalDays}: Retornou com segurança de "${quest.title}" (rota obstruída).`
+    );
+  }
+  emitEvent?.(
+    'guild',
+    `${guildParty ? guildParty.name : 'Grupo da Guilda'} não conseguiu avançar até "${quest.title}" por rota obstruída e iniciou retorno seguro.`,
+    { agentId: leader.id, x: leader.x, y: leader.y }
+  );
 }
 
 /**
@@ -3383,9 +3416,12 @@ export function stepAdventurerParties(
 
         if (nearbyMonster) {
           engagedInCombat = true;
+          const isLeaderDzChase = isDangerZoneHunt && m === consciousMembers[0];
+          const dzTargetKey = `dz_chase:${nearbyMonster.id}`;
           if ((m.combatCooldown ?? 0) <= 0) {
             const pot = tryConsumeHealingPotion(m);
             if (pot.used) {
+              if (isLeaderDzChase) clearPartyTravelProgress(world, party.id);
               pushCombatTextCue(world, {
                 x: m.x,
                 y: m.y - 26,
@@ -3412,8 +3448,35 @@ export function stepAdventurerParties(
             const useDagger = isPhysicalRanged && stance === 'dagger';
             if (useDagger) {
               if (dMon > 36) {
-                moveEntityTowardWithBridge(m, nearbyMonster.x, nearbyMonster.y, 62, simDt, world);
+                if (isLeaderDzChase) {
+                  const dzWatch = stepPartyTravelWatchdog(
+                    world,
+                    party.id,
+                    'executing',
+                    nearbyMonster.x,
+                    nearbyMonster.y,
+                    m,
+                    simDt,
+                    dzTargetKey
+                  );
+                  if (dzWatch.status === 'stuck') {
+                    triggerPartyObstructedRetreat(world, party, quest, guildParty, m, emitEvent);
+                    break;
+                  }
+                  if (
+                    dzWatch.status === 'detouring' &&
+                    dzWatch.detourX !== undefined &&
+                    dzWatch.detourY !== undefined
+                  ) {
+                    moveEntityTowardWithBridge(m, dzWatch.detourX, dzWatch.detourY, 62, simDt, world);
+                  } else {
+                    moveEntityTowardWithBridge(m, nearbyMonster.x, nearbyMonster.y, 62, simDt, world);
+                  }
+                } else {
+                  moveEntityTowardWithBridge(m, nearbyMonster.x, nearbyMonster.y, 62, simDt, world);
+                }
               } else {
+                if (isLeaderDzChase) clearPartyTravelProgress(world, party.id);
                 m.vx = 0;
                 m.vy = 0;
               }
@@ -3434,6 +3497,26 @@ export function stepAdventurerParties(
                 { kiteDist: 56, kiteSpeed: 54, chaseSpeed: 62 }
               );
               const postMoveDist = Math.hypot(nearbyMonster.x - m.x, nearbyMonster.y - m.y);
+              if (isLeaderDzChase) {
+                if (moveState === 'closing' && postMoveDist > attackRange) {
+                  const dzWatch = stepPartyTravelWatchdog(
+                    world,
+                    party.id,
+                    'executing',
+                    nearbyMonster.x,
+                    nearbyMonster.y,
+                    m,
+                    simDt,
+                    dzTargetKey
+                  );
+                  if (dzWatch.status === 'stuck') {
+                    triggerPartyObstructedRetreat(world, party, quest, guildParty, m, emitEvent);
+                    break;
+                  }
+                } else {
+                  clearPartyTravelProgress(world, party.id);
+                }
+              }
               if (
                 (moveState === 'hold' ||
                   moveState === 'kiting' ||
@@ -3453,10 +3536,37 @@ export function stepAdventurerParties(
               }
             }
           } else if (dMon > attackRange) {
+            if (isLeaderDzChase) {
+              const dzWatch = stepPartyTravelWatchdog(
+                world,
+                party.id,
+                'executing',
+                nearbyMonster.x,
+                nearbyMonster.y,
+                m,
+                simDt,
+                dzTargetKey
+              );
+              if (dzWatch.status === 'stuck') {
+                triggerPartyObstructedRetreat(world, party, quest, guildParty, m, emitEvent);
+                break;
+              }
+              if (
+                dzWatch.status === 'detouring' &&
+                dzWatch.detourX !== undefined &&
+                dzWatch.detourY !== undefined
+              ) {
+                moveEntityTowardWithBridge(m, dzWatch.detourX, dzWatch.detourY, 62, simDt, world);
+                continue;
+              }
+            }
+            const preMoveX = m.x;
+            const preMoveY = m.y;
             moveEntityTowardWithBridge(m, nearbyMonster.x, nearbyMonster.y, 62, simDt, world);
+            const movedDist = Math.hypot(m.x - preMoveX, m.y - preMoveY);
             const postMoveDist = Math.hypot(nearbyMonster.x - m.x, nearbyMonster.y - m.y);
-            if (postMoveDist >= dMon - 0.35) {
-              // Desvio perpendicular curto se obstáculo sólido travar aproximação corpo a corpo
+            // Só desliza perpendicularmente se realmente travou (não quando moveEntityTowardWithBridge contorna rio até a ponte)
+            if (postMoveDist >= dMon - 0.35 && movedDist < Math.max(0.5, 62 * simDt * 0.35)) {
               const dx = nearbyMonster.x - m.x;
               const dy = nearbyMonster.y - m.y;
               const inv = postMoveDist > 0.01 ? 1 / postMoveDist : 1;
@@ -3470,6 +3580,7 @@ export function stepAdventurerParties(
               );
             }
           } else {
+            if (isLeaderDzChase) clearPartyTravelProgress(world, party.id);
             m.vx = 0;
             m.vy = 0;
             if ((m.combatCooldown ?? 0) <= 0) {
@@ -3482,9 +3593,12 @@ export function stepAdventurerParties(
 
         if (nearbyGoblin) {
           engagedInCombat = true;
+          const isLeaderDzChase = isDangerZoneHunt && m === consciousMembers[0];
+          const dzTargetKey = `dz_chase:${nearbyGoblin.id}`;
           if ((m.combatCooldown ?? 0) <= 0) {
             const pot = tryConsumeHealingPotion(m);
             if (pot.used) {
+              if (isLeaderDzChase) clearPartyTravelProgress(world, party.id);
               pushCombatTextCue(world, {
                 x: m.x,
                 y: m.y - 26,
@@ -3512,8 +3626,35 @@ export function stepAdventurerParties(
             const useDagger = isPhysicalRanged && stance === 'dagger';
             if (useDagger) {
               if (dGob > 36) {
-                moveEntityTowardWithBridge(m, nearbyGoblin.x, nearbyGoblin.y, 62, simDt, world);
+                if (isLeaderDzChase) {
+                  const dzWatch = stepPartyTravelWatchdog(
+                    world,
+                    party.id,
+                    'executing',
+                    nearbyGoblin.x,
+                    nearbyGoblin.y,
+                    m,
+                    simDt,
+                    dzTargetKey
+                  );
+                  if (dzWatch.status === 'stuck') {
+                    triggerPartyObstructedRetreat(world, party, quest, guildParty, m, emitEvent);
+                    break;
+                  }
+                  if (
+                    dzWatch.status === 'detouring' &&
+                    dzWatch.detourX !== undefined &&
+                    dzWatch.detourY !== undefined
+                  ) {
+                    moveEntityTowardWithBridge(m, dzWatch.detourX, dzWatch.detourY, 62, simDt, world);
+                  } else {
+                    moveEntityTowardWithBridge(m, nearbyGoblin.x, nearbyGoblin.y, 62, simDt, world);
+                  }
+                } else {
+                  moveEntityTowardWithBridge(m, nearbyGoblin.x, nearbyGoblin.y, 62, simDt, world);
+                }
               } else {
+                if (isLeaderDzChase) clearPartyTravelProgress(world, party.id);
                 m.vx = 0;
                 m.vy = 0;
               }
@@ -3538,6 +3679,27 @@ export function stepAdventurerParties(
                 world,
                 { kiteDist: 56, kiteSpeed: 54, chaseSpeed: 62 }
               );
+              const postMoveDist = Math.hypot(nearbyGoblin.x - m.x, nearbyGoblin.y - m.y);
+              if (isLeaderDzChase) {
+                if (moveState === 'closing' && postMoveDist > attackRange) {
+                  const dzWatch = stepPartyTravelWatchdog(
+                    world,
+                    party.id,
+                    'executing',
+                    nearbyGoblin.x,
+                    nearbyGoblin.y,
+                    m,
+                    simDt,
+                    dzTargetKey
+                  );
+                  if (dzWatch.status === 'stuck') {
+                    triggerPartyObstructedRetreat(world, party, quest, guildParty, m, emitEvent);
+                    break;
+                  }
+                } else {
+                  clearPartyTravelProgress(world, party.id);
+                }
+              }
               if (
                 (moveState === 'hold' || moveState === 'kiting' || moveState === 'paused') &&
                 (m.combatCooldown ?? 0) <= 0
@@ -3557,9 +3719,34 @@ export function stepAdventurerParties(
               }
             }
           } else if (dGob > attackRange) {
+            if (isLeaderDzChase) {
+              const dzWatch = stepPartyTravelWatchdog(
+                world,
+                party.id,
+                'executing',
+                nearbyGoblin.x,
+                nearbyGoblin.y,
+                m,
+                simDt,
+                dzTargetKey
+              );
+              if (dzWatch.status === 'stuck') {
+                triggerPartyObstructedRetreat(world, party, quest, guildParty, m, emitEvent);
+                break;
+              }
+              if (
+                dzWatch.status === 'detouring' &&
+                dzWatch.detourX !== undefined &&
+                dzWatch.detourY !== undefined
+              ) {
+                moveEntityTowardWithBridge(m, dzWatch.detourX, dzWatch.detourY, 62, simDt, world);
+                continue;
+              }
+            }
             tryWarriorGapCloserCharge(m, nearbyGoblin, world, simDt);
             moveEntityTowardWithBridge(m, nearbyGoblin.x, nearbyGoblin.y, 62, simDt, world);
           } else {
+            if (isLeaderDzChase) clearPartyTravelProgress(world, party.id);
             m.vx = 0;
             m.vy = 0;
             if ((m.combatCooldown ?? 0) <= 0) {
@@ -3605,24 +3792,7 @@ export function stepAdventurerParties(
             simDt
           );
           if (execWatch.status === 'stuck') {
-            party.state = 'returning';
-            party.retreatReason = 'rota obstruída — retorno seguro';
-            if (quest.status === 'active') {
-              quest.status = 'open';
-              quest.assignedPartyId = null;
-            }
-            if (guildParty) {
-              guildParty.status = 'retreating';
-              appendGuildPartyHistory(
-                guildParty,
-                `Dia ${world.time.totalDays}: Retornou com segurança de "${quest.title}" (rota obstruída).`
-              );
-            }
-            emitEvent?.(
-              'guild',
-              `${guildParty ? guildParty.name : 'Grupo da Guilda'} não conseguiu avançar até "${quest.title}" por rota obstruída e iniciou retorno seguro.`,
-              { agentId: m.id, x: m.x, y: m.y }
-            );
+            triggerPartyObstructedRetreat(world, party, quest, guildParty, m, emitEvent);
             break;
           }
           if (execWatch.status === 'detouring' && execWatch.detourX !== undefined && execWatch.detourY !== undefined) {
