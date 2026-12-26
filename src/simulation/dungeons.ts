@@ -815,6 +815,8 @@ export function startDungeonRun(
     m.inDungeonId = dungeon.id;
     m.dungeonFloor = startFloor;
     m.isInsideHouse = false;
+    m.lastAttackerId = null;
+    m.downedByAgentId = null;
     m.vx = 0;
     m.vy = 0;
     m.action = 'exploring';
@@ -1290,6 +1292,8 @@ export function recordDungeonMemberDeath(
   deadAgent.partyId = null;
   deadAgent.deathYear = world.time.year;
   deadAgent.downedByLabel = cause;
+  deadAgent.downedByAgentId = null;
+  deadAgent.lastAttackerId = null;
   deadAgent.vx = 0;
   deadAgent.vy = 0;
 
@@ -1303,7 +1307,10 @@ export function recordDungeonMemberDeath(
 
   // Grava causa detalhada diretamente no Jazigo/Lápide antes de handleAgentLoss (que respeita dedup por nome)
   recordDeceasedInMemorial(world, deadAgent, cause, rng);
-  handleAgentLoss(deadAgent, world, (type, msg, target) => emitEvent?.(type, msg, target));
+  handleAgentLoss(deadAgent, world, (type, msg, target) => emitEvent?.(type, msg, target), {
+    deathCause: 'monster',
+    rng,
+  });
   handleGuildPartyMemberLoss(world, deadAgent.id, cause, emitEvent);
 
   emitEvent?.('death', deathMsg, {
@@ -1392,6 +1399,7 @@ function resolveNonCombatRoomEvent(
         if (run.theme === 'toxic_pit' || run.theme === 'spider_den') {
           dmg = applyPoisonOrToxicResistance(victim, dmg);
         }
+        victim.lastAttackerId = null;
         applyAgentHpDelta(victim, -dmg);
         if (victim.hp <= 0 && !tryTriggerRelentlessEndurance(victim, world)) {
           enterUnconsciousState(victim, world, `Armadilha (${themeSpec.name})`);
@@ -1940,6 +1948,7 @@ export function stepDungeonRuns(
               1,
               Math.round((rawExp - getAgentDamageReduction(hero)) * (1 - Math.min(0.5, fireResist * 0.5)))
             );
+            hero.lastAttackerId = null;
             applyAgentHpDelta(hero, -expDmg);
             if (hero.hp <= 0 && !tryTriggerRelentlessEndurance(hero, world)) {
               enterUnconsciousState(hero, world, `Explosão de ${targetSpec.label}`);
@@ -2137,6 +2146,7 @@ export function stepDungeonRuns(
           const minFloor = lowPopProtected
             ? Math.max(1, Math.ceil((targetHero.maxHp * LOW_POP_SAFE_HP_FLOOR_PCT) / 100))
             : 0;
+          targetHero.lastAttackerId = null;
           applyAgentHpDelta(targetHero, -reduced, minFloor);
           if (
             targetHero.equipment?.specialItem?.effect === 'thorns' &&

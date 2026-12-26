@@ -910,6 +910,20 @@ export function createGoblinAgent(
   return draft;
 }
 
+export const GOBLIN_CAMP_INITIAL_ROLES: readonly GoblinRole[] = [
+  'scavenger',
+  'tent_builder',
+  'warrior',
+  'archer',
+  'shaman',
+];
+
+export const GOBLIN_CAMP_INITIAL_POPULATION = GOBLIN_CAMP_INITIAL_ROLES.length;
+
+export function isGoblinCombatantRole(role: GoblinRole | undefined): boolean {
+  return role === 'warrior' || role === 'archer' || role === 'shaman' || role === 'hobgoblin';
+}
+
 export function foundGoblinCamp(
   world: WorldState,
   rng: () => number,
@@ -1008,13 +1022,7 @@ export function foundGoblinCamp(
   }
 
   // 5 Goblins iniciais: 2 econômicos + 3 classes de combate
-  const initialRoles: GoblinRole[] = [
-    'scavenger',
-    'tent_builder',
-    'warrior',
-    'archer',
-    'shaman',
-  ];
+  const initialRoles: GoblinRole[] = [...GOBLIN_CAMP_INITIAL_ROLES];
   for (let i = 0; i < initialRoles.length; i++) {
     const angle = (i / initialRoles.length) * Math.PI * 2 + 0.4;
     const gx = camp.centerX + Math.cos(angle) * 68;

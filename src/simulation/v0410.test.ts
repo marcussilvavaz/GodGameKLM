@@ -14,14 +14,18 @@ import {
   getRivalsSnapshot,
   isNemesisHidden,
   recordNemesisDeed,
+  resolveInspectableAgentSelection,
   resolveNemesisLeadershipDuel,
   shouldNemesisRetreatEarly,
   tryTriggerNemesisCheatedDeath,
   updateNemesisDaily,
 } from './nemesis';
 import {
+  GOBLIN_CAMP_INITIAL_POPULATION,
   createGoblinAgent,
   foundGoblinCamp,
+  getAliveCampGoblins,
+  isGoblinCombatantRole,
   resolveAgentVsAgentAttack,
   stepGoblinWorld,
 } from './goblins';
@@ -39,6 +43,9 @@ import {
   settleHuntQuestsOnAgentDeath,
   stepAdventurerParties,
 } from './guild';
+import { createMonsterEntity, resolveMonsterAttackAgent } from './monsters';
+import { recordDungeonMemberDeath, startDungeonRun } from './dungeons';
+import { EMERGENCY_MAX_ALIVE_AGENTS } from './divinePowers';
 import { executeWordOfGodPlan } from './wordOfGod';
 import {
   SAVE_VERSION,
@@ -702,4 +709,266 @@ test('v0.41.0 Bloco 6 (Carona Palavra de Deus): trigger_goblin_raid cria acampam
   assert.ok((genesisWorld.goblinCamps ?? []).some((c) => c.state === 'active'));
   assert.equal(genesisWorld.activeGoblinRaid, null);
   assert.match(genRes.manifested[0], /sem nenhuma vila fundada/i);
+});
+
+test('v0.41.0 Micro-patch #1: Morte em masmorra após ferimento por goblin/bandido não credita abate ao agressor anterior', () => {
+  const world = makeTestWorld(41011);
+  const rng = createRng(41011);
+  const camp = foundGoblinCamp(world, rng)!;
+  const gob = createGoblinAgent(world, camp, 'warrior', camp.centerX, camp.centerY, null, rng);
+  gob.nemesis = undefined;
+  gob.nemesisKills = 0;
+  world.agents.push(gob);
+
+  const hero = world.agents.find((a) => a.alive && a.species === 'human')!;
+  hero.guildMember = true;
+  hero.guildClass = 'Cavaleiro';
+  hero.lastAttackerId = gob.id;
+
+  const dungeon = (world.dungeons ?? [])[0];
+  assert.ok(dungeon, 'mundo deve possuir ao menos 1 dungeon');
+  const run = startDungeonRun(world, dungeon, [hero], rng);
+  assert.ok(run, 'deve iniciar expedição de masmorra');
+  assert.equal(hero.lastAttackerId, null, 'entrada em masmorra deve limpar lastAttackerId anterior');
+
+  // Mesmo se um lastAttackerId residual estiver presente no momento da morte na masmorra, não pode creditar
+  hero.lastAttackerId = gob.id;
+  recordDungeonMemberDeath(world, run, hero, 'Aranha Gigante', rng);
+  assert.equal(hero.alive, false);
+  assert.equal(hero.lastAttackerId, null);
+  assert.equal(gob.nemesisKills ?? 0, 0, 'morte em masmorra nunca pode creditar abate ao goblin anterior');
+  assert.equal(gob.nemesis, undefined);
+});
+
+test('v0.41.0 Micro-patch #2: Monstro atacando Nêmesis aplica reckless (+2 acerto) e exposed_flank (flanco real)', () => {
+  const world = makeTestWorld(41012);
+  const rng = createRng(41012);
+  const camp = foundGoblinCamp(world, rng)!;
+
+  // Cenário A: reckless (+2 acerto corpo-a-corpo) faz um golpe limítrofe acertar o Nêmesis
+  const recklessNem = createGoblinAgent(world, camp, 'warrior', 1800, 1800, null, rng);
+  recklessNem.stats.agi = 4;
+  recklessNem.equipment = {
+    weaponKind: 'sword',
+    weaponTier: 'stone',
+    armorTier: 'none',
+    hasShield: false,
+    specialItem: null,
+  };
+  recklessNem.hp = 60;
+  recklessNem.maxHp = 60;
+  recklessNem.nemesis = makeNemesisProfile({
+    strength: 'bloodthirsty',
+    weakness: 'reckless',
+  });
+  const controlGob = createGoblinAgent(world, camp, 'warrior', 1800, 1800, null, rng);
+  controlGob.stats.agi = 4;
+  controlGob.equipment = {
+    weaponKind: 'sword',
+    weaponTier: 'stone',
+    armorTier: 'none',
+    hasShield: false,
+    specialItem: null,
+  };
+  controlGob.hp = 60;
+  controlGob.maxHp = 60;
+  controlGob.nemesis = undefined;
+  world.agents.push(recklessNem, controlGob);
+
+  // Monstro com attackBonus = 2 vs CA 12: d20 = 9 (rng=0.42 -> floor(0.42*20)+1 = 9)
+  // Sem reckless: 9 + 2 = 11 < 12 (erra); com reckless (+2): 9 + 4 = 13 >= 12 (acerta)
+  const monA = createMonsterEntity('mon_reck_1', 'wolf', 1810, 1800, null, rng);
+  monA.attackBonus = 2;
+  const monB = createMonsterEntity('mon_reck_2', 'wolf', 1810, 1800, null, rng);
+  monB.attackBonus = 2;
+  world.monsters = [monA];
+  const missVsNormal = resolveMonsterAttackAgent(monA, controlGob, world, () => 0.42);
+  world.monsters = [monB];
+  const hitVsReckless = resolveMonsterAttackAgent(monB, recklessNem, world, () => 0.42);
+  assert.notEqual(missVsNormal.resolution.outcome, 'hit', 'sem reckless deve errar a rolagem limítrofe');
+  assert.equal(hitVsReckless.resolution.outcome, 'hit', 'com reckless (+2 acerto) deve acertar a mesma rolagem');
+
+  // Cenário B: exposed_flank recebe +2 dano extra apenas quando há flanqueador real próximo
+  const makeFlankTarget = () => {
+    const t = createGoblinAgent(world, camp, 'warrior', 2200, 2200, null, rng);
+    t.stats.vig = 6;
+    t.stats.agi = 4;
+    t.equipment = {
+      weaponKind: 'sword',
+      weaponTier: 'stone',
+      armorTier: 'none',
+      hasShield: false,
+      specialItem: null,
+    };
+    t.hp = 60;
+    t.maxHp = 60;
+    t.needs.health = 100;
+    t.nemesis = makeNemesisProfile({
+      strength: 'bloodthirsty',
+      weakness: 'exposed_flank',
+    });
+    return t;
+  };
+  const flankNemSolo = makeFlankTarget();
+  const flankNemFlanked = makeFlankTarget();
+  world.agents.push(flankNemSolo);
+
+  const attackerMonSolo = createMonsterEntity('mon_flank_1', 'wolf', 2215, 2200, null, rng);
+  attackerMonSolo.attackBonus = 10;
+  attackerMonSolo.damageBonus = 1;
+  const attackerMonFlanked = createMonsterEntity('mon_flank_2', 'wolf', 2215, 2200, null, rng);
+  attackerMonFlanked.attackBonus = 10;
+  attackerMonFlanked.damageBonus = 1;
+  const flankerMon = createMonsterEntity('mon_flank_3', 'slime', 2185, 2200, null, rng);
+
+  // Sem flanqueador próximo
+  world.monsters = [attackerMonSolo];
+  resolveMonsterAttackAgent(attackerMonSolo, flankNemSolo, world, () => 0.6);
+  const dmgSolo = Math.round(60 - flankNemSolo.hp);
+
+  // Com flanqueador próximo (<= 95px)
+  world.agents = world.agents.filter((a) => a.id !== flankNemSolo.id);
+  world.agents.push(flankNemFlanked);
+  world.monsters = [attackerMonFlanked, flankerMon];
+  resolveMonsterAttackAgent(attackerMonFlanked, flankNemFlanked, world, () => 0.6);
+  const dmgFlanked = Math.round(60 - flankNemFlanked.hp);
+
+  assert.equal(dmgFlanked, dmgSolo + 2, 'exposed_flank deve aplicar +2 de dano quando flanqueado por outro monstro');
+});
+
+test('v0.41.0 Micro-patch #3: Seleção do InspectorPanel limpa automaticamente quando o Nêmesis entra em isNemesisHidden', () => {
+  const world = makeTestWorld(41013);
+  const rng = createRng(41013);
+  const camp = foundGoblinCamp(world, rng)!;
+  const nem = createGoblinAgent(world, camp, 'warrior', camp.centerX, camp.centerY, null, rng);
+  nem.nemesis = makeNemesisProfile({
+    epithet: 'o Espectro',
+    cheatedDeathUsed: false,
+  });
+  world.agents.push(nem);
+
+  assert.equal(
+    resolveInspectableAgentSelection(world, nem.id)?.id,
+    nem.id,
+    'antes do Cheated Death o Nêmesis selecionado deve permanecer visível no inspetor'
+  );
+
+  const escaped = tryTriggerNemesisCheatedDeath(nem, world, () => 0.01);
+  assert.equal(escaped, true);
+  assert.equal(isNemesisHidden(nem, world), true);
+  assert.equal(
+    resolveInspectableAgentSelection(world, nem.id),
+    null,
+    'assim que entra em isNemesisHidden a seleção deve ser limpa sem spoiler'
+  );
+});
+
+test('v0.41.0 Micro-patch #4: Duelo 1v1 de liderança ignora aura war_cry do adversário e de terceiros', () => {
+  const world = makeTestWorld(41014);
+  const rng = createRng(41014);
+  const camp = foundGoblinCamp(world, rng)!;
+
+  const duelistA = createGoblinAgent(world, camp, 'warrior', camp.centerX, camp.centerY, null, rng);
+  const duelistB = createGoblinAgent(world, camp, 'warrior', camp.centerX + 12, camp.centerY, null, rng);
+  const bystander = createGoblinAgent(world, camp, 'warrior', camp.centerX - 16, camp.centerY, null, rng);
+
+  duelistA.nemesis = makeNemesisProfile({
+    epithet: 'o Desafiante',
+    strength: 'iron_skin',
+    weakness: 'weak_to_ranged',
+  });
+  duelistB.nemesis = makeNemesisProfile({
+    epithet: 'o Brado',
+    strength: 'war_cry',
+    weakness: 'weak_to_ranged',
+  });
+  bystander.nemesis = makeNemesisProfile({
+    epithet: 'o Arauto',
+    strength: 'war_cry',
+    weakness: 'weak_to_ranged',
+  });
+  world.agents.push(duelistA, duelistB, bystander);
+
+  const normalMods = getNemesisCombatModifiers(duelistA, duelistB, world, {
+    isRanged: false,
+    isMagic: false,
+  });
+  assert.equal(normalMods.warCryAuraActive, true, 'fora de duelo isolado a aura war_cry ativa normalmente');
+  assert.equal(normalMods.attackBonusDelta, 1);
+  assert.equal(normalMods.damageBonusDelta, 1);
+
+  const duelMods = getNemesisCombatModifiers(duelistA, duelistB, world, {
+    isRanged: false,
+    isMagic: false,
+    isIsolatedDuel: true,
+  });
+  assert.equal(duelMods.warCryAuraActive, false, 'no duelo 1v1 isolado war_cry deve ficar desativado');
+  assert.equal(duelMods.attackBonusDelta, 0);
+  assert.equal(duelMods.damageBonusDelta, 0);
+});
+
+test('v0.41.0 Micro-patch #5: trigger_goblin_raid respeita reserva real de 5 goblins no teto e completa 2 combatentes reais', () => {
+  // Parte A: reserva real de GOBLIN_CAMP_INITIAL_POPULATION (5) contra EMERGENCY_MAX_ALIVE_AGENTS
+  const capWorld = makeTestWorld(41015);
+  capWorld.goblinCamps = [];
+  capWorld.activeGoblinRaid = null;
+  const templateHuman = capWorld.agents.find((a) => a.alive && a.species === 'human')!;
+  let aliveNow = capWorld.agents.filter((a) => a.alive).length;
+  // Deixa apenas 3 vagas (< 5 necessárias para fundar acampamento)
+  while (aliveNow < EMERGENCY_MAX_ALIVE_AGENTS - (GOBLIN_CAMP_INITIAL_POPULATION - 2)) {
+    capWorld.agents.push({
+      ...templateHuman,
+      id: `dummy_cap_${aliveNow}`,
+      alive: true,
+    });
+    aliveNow += 1;
+  }
+  const capRes = executeWordOfGodPlan(
+    capWorld,
+    {
+      narrative: 'Tentativa acima do limite!',
+      actions: [{ type: 'trigger_goblin_raid' }],
+    },
+    { freeFaithMode: true }
+  );
+  assert.equal(capWorld.activeGoblinRaid, null, 'não deve lançar raid nem ultrapassar teto de segurança');
+  assert.equal((capWorld.goblinCamps ?? []).length, 0, 'não deve fundar acampamento de 5 goblins sem 5 vagas');
+  assert.ok(
+    capWorld.agents.filter((a) => a.alive).length <= EMERGENCY_MAX_ALIVE_AGENTS,
+    'nunca deve exceder EMERGENCY_MAX_ALIVE_AGENTS'
+  );
+  assert.equal(capRes.manifested.length, 0);
+
+  // Parte B: acampamento só com adultos não-combatentes (scavenger/tent_builder) -> completa 2 combatentes reais
+  const combatWorld = makeTestWorld(41016);
+  const rng = createRng(41016);
+  combatWorld.goblinCamps = [];
+  combatWorld.activeGoblinRaid = null;
+  const camp = foundGoblinCamp(combatWorld, rng)!;
+  // Converte todos os goblins do acampamento em catadores/construtores (0 combatentes reais)
+  for (const g of getAliveCampGoblins(combatWorld, camp.id)) {
+    g.goblinRole = 'scavenger';
+    g.lifeStage = 'adult';
+    g.needs.health = 100;
+  }
+  const combatRes = executeWordOfGodPlan(
+    combatWorld,
+    {
+      narrative: 'Guerreiros goblins marcham!',
+      actions: [{ type: 'trigger_goblin_raid' }],
+    },
+    { freeFaithMode: true }
+  );
+  assert.equal(combatRes.ok, true);
+  const launchedRaid = combatWorld.activeGoblinRaid as { raiderIds: string[] } | null;
+  assert.ok(launchedRaid, 'deve lançar raid após completar combatentes reais');
+  const combatantCount = getAliveCampGoblins(combatWorld, camp.id).filter(
+    (g) => isGoblinCombatantRole(g.goblinRole) && g.needs.health >= 60
+  ).length;
+  assert.ok(combatantCount >= 2, 'deve ter completado ao menos 2 combatentes saudáveis reais');
+  const raidersAreCombatants = launchedRaid.raiderIds.filter((id: string) => {
+    const ag = combatWorld.agents.find((a) => a.id === id);
+    return Boolean(ag && isGoblinCombatantRole(ag.goblinRole));
+  }).length;
+  assert.ok(raidersAreCombatants >= 2, 'ao menos 2 saqueadores da invasão devem ser combatentes reais');
 });

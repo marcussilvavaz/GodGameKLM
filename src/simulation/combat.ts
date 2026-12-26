@@ -1311,6 +1311,7 @@ export function enterUnconsciousState(
   agent.unconsciousTimer = durationSeconds;
   agent.downedByLabel = attackerLabel;
   agent.downedByAgentId = attackerAgentId ?? null;
+  agent.lastAttackerId = attackerAgentId ?? null;
   agent.isInsideHouse = false;
   agent.action = 'unconscious';
   agent.actionLabel = 'Inconsciente';

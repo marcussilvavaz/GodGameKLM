@@ -1588,6 +1588,7 @@ export function handleAgentLoss(
       cause === 'downed' ||
       cause === 'captive' ||
       (cause === undefined &&
+        !deceased.inDungeonId &&
         deceased.age < deceased.maxAge &&
         !(deceased.needs.hunger >= 95 && !deceased.downedByLabel) &&
         (!deceased.condition || deceased.condition.kind === 'wound_severe'));

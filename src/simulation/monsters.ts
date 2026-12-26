@@ -3463,9 +3463,30 @@ export function resolveMonsterAttackAgent(
 
   const isMonsterRanged =
     spec.archetypes.includes('ranged_backline') || monsterHasTag(monster.species, 'ranged');
+  const flankingAllies = defender.nemesis
+    ? (world.monsters ?? []).filter(
+        (other) =>
+          other.id !== monster.id &&
+          other.state !== 'dead' &&
+          other.hp > 0 &&
+          Math.hypot(other.x - defender.x, other.y - defender.y) <= 95
+      ).length +
+      world.agents.filter(
+        (other) =>
+          other.alive &&
+          other.id !== defender.id &&
+          other.species !== defender.species &&
+          !other.unconscious &&
+          !other.inDungeonId &&
+          !other.captiveInStructureId &&
+          !isNemesisHidden(other, world) &&
+          Math.hypot(other.x - defender.x, other.y - defender.y) <= 95
+      ).length
+    : 0;
   const nemMods = getNemesisCombatModifiers(null, defender, world, {
     isRanged: isMonsterRanged && !usedMagicBolt && !usedFireBreath,
     isMagic: usedMagicBolt || usedFireBreath,
+    flankingAllies,
   });
   const baseTargetAc = Math.max(8, computeAgentArmorClass(defender) - (spec.ignoresAc ?? 0));
   const targetAc =
@@ -3488,7 +3509,7 @@ export function resolveMonsterAttackAgent(
 
   const baseRes = resolveAttackRoll(
     {
-      attackBonus: monster.attackBonus + packBonus,
+      attackBonus: monster.attackBonus + packBonus + nemMods.attackBonusDelta,
       damageDie: monster.damageDie,
       damageBonus: monster.damageBonus,
       targetAc,

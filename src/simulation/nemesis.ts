@@ -298,11 +298,13 @@ export function getNemesisCombatModifiers(
     isHolySmite?: boolean;
     flankingAllies?: number;
     hasHobgoblinAura?: boolean;
+    isIsolatedDuel?: boolean;
   }
 ): NemesisCombatModifiers {
   const attackerNem = attacker?.nemesis ?? null;
   const defenderNem = defender.nemesis ?? null;
   const warCryAura =
+    !ctx.isIsolatedDuel &&
     attacker != null &&
     !ctx.hasHobgoblinAura &&
     (attacker.species === 'goblin' || attacker.species === 'bandit') &&
@@ -966,6 +968,7 @@ export function resolveNemesisLeadershipDuel(
       isMagic: false,
       flankingAllies: 0,
       hasHobgoblinAura: false,
+      isIsolatedDuel: true,
     });
     const statMod = getStatModifier(atk.stats.vig);
     const atkBonus = 2 + statMod + Math.floor(((atk.level ?? 1) - 1) / 2) + mods.attackBonusDelta;
@@ -1401,3 +1404,21 @@ export function getRivalsSnapshot(world: WorldState): {
 
   return { active, dead };
 }
+
+/**
+ * Resolve se um agente selecionado continua visível/inspecionável no HUD.
+ * Retorna `null` assim que um Nêmesis entra em ocultação pós-Cheated Death
+ * para fechar o InspectorPanel imediatamente sem spoiler.
+ */
+export function resolveInspectableAgentSelection(
+  world: WorldState,
+  selectedAgentId: string | null | undefined
+): Agent | null {
+  if (!selectedAgentId) return null;
+  const found = world.agents.find((a) => a.id === selectedAgentId);
+  if (!found) return null;
+  if (isNemesisHidden(found, world)) return null;
+  if (!found.alive && !(world.protagonistIds ?? []).includes(found.id)) return null;
+  return found;
+}
+

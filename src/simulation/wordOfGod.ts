@@ -52,9 +52,11 @@ import {
   triggerWinterFeverOutbreakEvent,
 } from './worldEvents';
 import {
+  GOBLIN_CAMP_INITIAL_POPULATION,
   createGoblinAgent,
   foundGoblinCamp,
   getAliveCampGoblins,
+  isGoblinCombatantRole,
   startGoblinRaid,
 } from './goblins';
 import { isNemesisHidden } from './nemesis';
@@ -1301,7 +1303,7 @@ function prepareActionAgainstWorld(
             let createdCamp = false;
             if (!activeCamp) {
               const aliveCount = world.agents.filter((a) => a.alive).length;
-              if (aliveCount + 2 > EMERGENCY_MAX_ALIVE_AGENTS) {
+              if (aliveCount + GOBLIN_CAMP_INITIAL_POPULATION > EMERGENCY_MAX_ALIVE_AGENTS) {
                 return {
                   ok: false,
                   message: `Limite de segurança atingido (${aliveCount}/${EMERGENCY_MAX_ALIVE_AGENTS} agentes vivos) para erguer um acampamento goblin.`,
@@ -1317,30 +1319,38 @@ function prepareActionAgainstWorld(
               createdCamp = true;
             }
 
-            // Garante ao menos 2 guerreiros saudáveis no acampamento (respeitando teto de segurança)
-            let healthyAdults = getAliveCampGoblins(world, activeCamp.id).filter(
+            // Garante ao menos 2 combatentes saudáveis reais no acampamento (respeitando teto de segurança)
+            let healthyCombatants = getAliveCampGoblins(world, activeCamp.id).filter(
               (g) =>
                 g.lifeStage !== 'child' &&
                 g.needs.health >= 60 &&
-                !isNemesisHidden(g, world)
+                !isNemesisHidden(g, world) &&
+                isGoblinCombatantRole(g.goblinRole)
             ).length;
-            while (healthyAdults < 2) {
-              if (world.agents.filter((a) => a.alive).length >= EMERGENCY_MAX_ALIVE_AGENTS) {
-                break;
+            const missingCombatants = Math.max(0, 2 - healthyCombatants);
+            if (missingCombatants > 0) {
+              const currentAlive = world.agents.filter((a) => a.alive).length;
+              if (currentAlive + missingCombatants > EMERGENCY_MAX_ALIVE_AGENTS) {
+                return {
+                  ok: false,
+                  message: `Limite de segurança atingido (${currentAlive}/${EMERGENCY_MAX_ALIVE_AGENTS} agentes vivos) para reunir 2 combatentes goblins saudáveis.`,
+                };
               }
-              const offsetX = healthyAdults === 0 ? -18 : 18;
-              const warrior = createGoblinAgent(
-                world,
-                activeCamp,
-                'warrior',
-                Math.round(activeCamp.centerX + offsetX),
-                Math.round(activeCamp.centerY + 14),
-                null,
-                subRng,
-                'adult'
-              );
-              world.agents.push(warrior);
-              healthyAdults += 1;
+              for (let i = 0; i < missingCombatants; i++) {
+                const offsetX = (healthyCombatants + i) % 2 === 0 ? -18 : 18;
+                const warrior = createGoblinAgent(
+                  world,
+                  activeCamp,
+                  'warrior',
+                  Math.round(activeCamp.centerX + offsetX),
+                  Math.round(activeCamp.centerY + 14),
+                  null,
+                  subRng,
+                  'adult'
+                );
+                world.agents.push(warrior);
+              }
+              healthyCombatants += missingCombatants;
             }
 
             // Modo Gênesis (sem nenhuma vila fundada): cria o acampamento e informa claramente

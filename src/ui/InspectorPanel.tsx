@@ -782,7 +782,17 @@ export function InspectorPanel({
     setCampfireTab('reino');
   }, [structure?.id]);
 
-  if (!agent && !structure && !monster && !dungeon && !caravan && !lostGodStatue) return null;
+  const hiddenSelectedAgent = Boolean(agent && world && isNemesisHidden(agent, world));
+  if (
+    (!agent || hiddenSelectedAgent) &&
+    !structure &&
+    !monster &&
+    !dungeon &&
+    !caravan &&
+    !lostGodStatue
+  ) {
+    return null;
+  }
 
   const atProtagonistLimit = Boolean(
     agent && !agent.isProtagonist && protagonistCount >= maxProtagonists

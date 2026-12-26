@@ -128,7 +128,11 @@ import { PrayerModal } from './ui/PrayerModal';
 import { WordOfGodModal } from './ui/WordOfGodModal';
 import { GeopoliticsModal } from './ui/GeopoliticsModal';
 import { RivalsModal } from './ui/RivalsModal';
-import { getRivalsSnapshot } from './simulation/nemesis';
+import {
+  getRivalsSnapshot,
+  isNemesisHidden,
+  resolveInspectableAgentSelection,
+} from './simulation/nemesis';
 import { ClanSheet } from './ui/ClanSheet';
 import { applyPrayerReply } from './simulation/prayers';
 import { requestPrayerReplyAsync } from './services/prayerService';
@@ -412,9 +416,7 @@ function buildHudSnapshot(
   let selectedCaptiveAgent: Agent | null = null;
 
   if (selection?.type === 'agent') {
-    const found = world.agents.find(
-      (a) => a.id === selection.id && (a.alive || world.protagonistIds.includes(a.id))
-    );
+    const found = resolveInspectableAgentSelection(world, selection.id);
     if (found) {
       selectedAgent = {
         ...found,
@@ -880,11 +882,8 @@ export default function App() {
     const world = worldRef.current;
     if (!world) return;
     if (selectionRef.current?.type === 'agent') {
-      const selected = world.agents.find((a) => a.id === selectionRef.current?.id);
-      const keepMemorial = Boolean(
-        selected && !selected.alive && world.protagonistIds.includes(selected.id)
-      );
-      if (!selected || (!selected.alive && !keepMemorial)) {
+      const selected = resolveInspectableAgentSelection(world, selectionRef.current.id);
+      if (!selected) {
         selectionRef.current = null;
         followingRef.current = false;
         setIsFollowing(false);
@@ -2438,12 +2437,17 @@ export default function App() {
         }
       } else if (followingRef.current && selectionRef.current?.type === 'agent') {
         const targetAgent = world.agents.find(
-          (a) => a.id === selectionRef.current?.id && a.alive
+          (a) => a.id === selectionRef.current?.id && a.alive && !isNemesisHidden(a, world)
         );
         if (targetAgent) {
           cam.targetX = targetAgent.x;
           cam.targetY = targetAgent.y - 16;
         } else {
+          const rawSelected = world.agents.find((a) => a.id === selectionRef.current?.id);
+          if (rawSelected && isNemesisHidden(rawSelected, world)) {
+            selectionRef.current = null;
+            syncHudNow();
+          }
           followingRef.current = false;
           setIsFollowing(false);
         }
