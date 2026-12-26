@@ -96,6 +96,7 @@ import {
   getUnreadAlertsForAgent,
   getVisibleProtagonists,
   isAgentInDanger,
+  isWorldEventHiddenNemesis,
   markProtagonistAlertsRead,
   MAX_PROTAGONISTS,
   resolveSelectableProtagonist,
@@ -165,6 +166,7 @@ import {
 } from './services/chatterService';
 import { computeLiveThought } from './simulation/dialogue';
 import {
+  canSwitchFollowTarget,
   evaluateFollowTargetStatus,
   isEligibleFollowTarget,
   pickNextFollowTarget,
@@ -178,7 +180,10 @@ import {
   revalidateWhisperTarget,
   type UniversalWhisperAction,
 } from './simulation/whisperUniversal';
-import { requestWhisperInterpretation } from './services/whisperService';
+import {
+  cancelPendingWhisperInterpretation,
+  runGuardedFreeTextWhisper,
+} from './services/whisperService';
 import { STORYTELLER_PROFILES } from './simulation/storytellers';
 import {
   applyWorldRulesPreset,
@@ -688,10 +693,14 @@ function buildHudSnapshot(
     chronicles: [...(world.chronicles ?? [])],
     liveMilestones: world.events.filter((e) => e.isMilestone),
     pendingPrayers: (world.pendingPrayers ?? []).map((p) => ({ ...p })),
-    canSwitchFollowLife:
-      aliveHumans.filter((a) => !a.inDungeonId).length > 1 ||
-      (world.monsters ?? []).filter((m) => m.state !== 'dead' && m.hp > 0 && m.dungeonId === null)
-        .length > 1,
+    canSwitchFollowLife: canSwitchFollowTarget(
+      world,
+      selectedAgent
+        ? { type: 'agent', id: selectedAgent.id }
+        : selectedMonster
+          ? { type: 'monster', id: selectedMonster.id }
+          : null
+    ),
   };
 }
 
@@ -818,6 +827,9 @@ export default function App() {
   const divineCooldownTimerRef = useRef<number | null>(null);
   const divineNoticeTimerRef = useRef<number | null>(null);
   const whisperNoticeTimerRef = useRef<number | null>(null);
+  const whisperRequestSeqRef = useRef<number>(0);
+  const whisperActiveRequestSeqRef = useRef<number | null>(null);
+  const whisperAbortControllerRef = useRef<AbortController | null>(null);
   const lastSavedElapsedRef = useRef<number>(worldRef.current?.elapsedRealSeconds ?? 0);
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(
     () => initialBootSavedAtRef.current
@@ -909,8 +921,10 @@ export default function App() {
     }
 
     const latestEvent = world.events[0];
+    const latestEventIsHiddenNemesis = isWorldEventHiddenNemesis(world, latestEvent);
     if (
       latestEvent &&
+      !latestEventIsHiddenNemesis &&
       latestEvent.type !== 'dungeon' &&
       (latestEvent.type === 'raid' ||
         latestEvent.message.includes('raptad') ||
@@ -923,6 +937,8 @@ export default function App() {
         urgentAlertTimerRef.current = window.setTimeout(() => setUrgentAlert(null), 9000);
         return latestEvent;
       });
+    } else {
+      setUrgentAlert((prev) => (prev && isWorldEventHiddenNemesis(world, prev) ? null : prev));
     }
 
     if (
@@ -1030,6 +1046,12 @@ export default function App() {
       setDivineNotice(null);
       setWhisperNotice(null);
       setWhisperComposerOpen(false);
+      whisperActiveRequestSeqRef.current = null;
+      if (whisperAbortControllerRef.current) {
+        whisperAbortControllerRef.current.abort();
+        whisperAbortControllerRef.current = null;
+      }
+      cancelPendingWhisperInterpretation();
       setWhisperAiInFlight(false);
       setDivineEyeActive(nextWorld.divineEyeActive ?? false);
       setShowActionBubbles(nextWorld.showActionBubbles ?? true);
@@ -1769,6 +1791,11 @@ export default function App() {
       const cam = cameraRef.current;
       if (!target || !world || !cam) return;
 
+      // v0.41.2 (micro-patch): Nunca vaza coordenadas nem desengata seguir ao clicar evento de Nêmesis oculto
+      if (isWorldEventHiddenNemesis(world, event)) {
+        return;
+      }
+
       followingRef.current = false;
       setIsFollowing(false);
       followLifeModeRef.current = false;
@@ -1971,7 +1998,7 @@ export default function App() {
     async (target: FollowTarget, rawText: string) => {
       unlockAudio();
       const world = worldRef.current;
-      if (!world || whisperAiInFlight) return;
+      if (!world || whisperActiveRequestSeqRef.current !== null) return;
       const initialCheck = revalidateWhisperTarget(world, target, 'inspire');
       if (!initialCheck.valid || !initialCheck.entity || !initialCheck.category) {
         if (!initialCheck.hidden && initialCheck.reason) {
@@ -1988,43 +2015,38 @@ export default function App() {
             : null;
       if (!targetUnion) return;
 
-      setWhisperAiInFlight(true);
-      try {
-        const category = getWhisperTargetCategory(targetUnion);
-        const interp = await requestWhisperInterpretation({
-          text: rawText,
-          category,
-          target: targetUnion,
-        });
-
-        // Revalidação obrigatória no retorno assíncrono sobre o worldRef atual (o jogo não pausa!)
-        const latestWorld = worldRef.current;
-        if (!latestWorld) return;
-
-        if (interp.action === 'unsupported') {
-          const checkNow = revalidateWhisperTarget(latestWorld, target, 'unsupported');
-          if (!checkNow.hidden) {
-            showTransientWhisperNotice(
-              interp.reasonIfUnsupported ??
-                'Sussurro sem efeito: esta criatura não pode cumprir esse pedido.'
-            );
-          }
-          syncHudNow();
-          return;
-        }
-
-        handleCastUniversalWhisper(target, interp.action, interp.reactionLine);
-      } finally {
-        setWhisperAiInFlight(false);
-      }
+      const category = getWhisperTargetCategory(targetUnion);
+      await runGuardedFreeTextWhisper(
+        {
+          getWorld: () => worldRef.current,
+          getWorldEpoch: () => worldEpochRef.current,
+          getActiveRequestSeq: () => whisperActiveRequestSeqRef.current,
+          setActiveRequestSeq: (seq) => {
+            whisperActiveRequestSeqRef.current = seq;
+          },
+          nextRequestSeq: () => {
+            whisperRequestSeqRef.current += 1;
+            return whisperRequestSeqRef.current;
+          },
+          setInFlight: setWhisperAiInFlight,
+          setAbortController: (controller) => {
+            whisperAbortControllerRef.current = controller;
+          },
+          onApply: (_latestWorld, tgt, action, reactionLine) => {
+            handleCastUniversalWhisper(tgt, action, reactionLine);
+          },
+          onUnsupported: (_latestWorld, _tgt, reason) => {
+            showTransientWhisperNotice(reason);
+          },
+          onAfterUnsupported: syncHudNow,
+        },
+        target,
+        category,
+        targetUnion,
+        rawText
+      );
     },
-    [
-      handleCastUniversalWhisper,
-      showTransientWhisperNotice,
-      syncHudNow,
-      unlockAudio,
-      whisperAiInFlight,
-    ]
+    [handleCastUniversalWhisper, showTransientWhisperNotice, syncHudNow, unlockAudio]
   );
 
   const handleCastWhisper = useCallback(

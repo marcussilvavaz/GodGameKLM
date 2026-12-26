@@ -2967,11 +2967,16 @@ function stepGoblinRaid(
       continue;
     }
 
+    const raidWhisperKind = raiderWhisperOv?.kind;
+    const raidAggroRadius =
+      240 + (raidWhisperKind === 'enrage' ? 120 : raidWhisperKind === 'alert_taunt' ? 60 : 0);
+
     raider.action = 'raiding';
     raider.actionLabel = raid.phase === 'skirmishing' ? 'Saqueando a aldeia' : 'Invadindo a aldeia';
 
     // Catador goblin: prioriza agarrar loot_pouch / carne / espólio exposto e fugir de volta ao acampamento
-    if (raider.goblinRole === 'scavenger') {
+    // (Sussurros de Fúria/Provocar suspendem temporariamente a coleta de saque)
+    if (raider.goblinRole === 'scavenger' && !raidWhisperKind) {
       if (raider.carryingFood >= 3 || raider.carryingWood >= 2) {
         raider.action = 'retreating';
         raider.actionLabel = 'Fugindo com espólio';
@@ -3005,7 +3010,12 @@ function stepGoblinRaid(
         }
         continue;
       }
-    } else if (raider.lifeStage !== 'child' && Array.isArray(world.lootPouches) && world.lootPouches.length > 0) {
+    } else if (
+      !raidWhisperKind &&
+      raider.lifeStage !== 'child' &&
+      Array.isArray(world.lootPouches) &&
+      world.lootPouches.length > 0
+    ) {
       // Qualquer goblin adulto em raid também pode agarrar uma bolsinha próxima com item valioso ou relíquia
       const nearbyValuable = world.lootPouches.find(
         (p) =>
@@ -3030,10 +3040,10 @@ function stepGoblinRaid(
 
     // Xamã prioriza curar aliado ferido e se posiciona atrás da linha de frente
     if (raider.goblinRole === 'shaman') {
-      if (tryShamanHealAlly(raider, world, rng)) {
+      if (raidWhisperKind !== 'enrage' && tryShamanHealAlly(raider, world, rng)) {
         continue;
       }
-      const foe = findNearestCombatableHuman(raider, world, 240);
+      const foe = findNearestCombatableHuman(raider, world, raidAggroRadius);
       if (foe) {
         const dist = Math.hypot(foe.x - raider.x, foe.y - raider.y);
         const frontlineAlly = aliveRaiders.find(
@@ -3086,7 +3096,7 @@ function stepGoblinRaid(
       }
     }
 
-    const foe = findNearestCombatableHuman(raider, world, 240);
+    const foe = findNearestCombatableHuman(raider, world, raidAggroRadius);
 
     // Arqueiro goblin mantém distância tática (110–170px) com kiting unificado e adaga secundária implícita (<=32 / <52px)
     if (raider.goblinRole === 'archer' && foe) {
@@ -3146,7 +3156,9 @@ function stepGoblinRaid(
     const attackRange = 42;
     if (foe) {
       // Guerreiros feridos (<35% HP) recuam para trás da linha/xamã enquanto o esquadrão segura o moral
+      // (Fúria individual ignora temporariamente o recuo por ferimento)
       if (
+        raidWhisperKind !== 'enrage' &&
         raidSquadView &&
         raidSquadView.isWoundedRetreat(raider.id) &&
         raider.goblinRole !== 'scavenger'
@@ -3167,14 +3179,19 @@ function stepGoblinRaid(
         moveGoblinToward(raider, fallbackX, fallbackY, 62, dt, world);
         continue;
       }
-      raider.actionLabel = 'Atacando a aldeia';
+      raider.actionLabel =
+        raidWhisperKind === 'enrage'
+          ? 'Enfurecido atacando a aldeia'
+          : raidWhisperKind === 'alert_taunt'
+            ? 'Em alerta atacando a aldeia'
+            : 'Atacando a aldeia';
       const dist = Math.hypot(foe.x - raider.x, foe.y - raider.y);
       if (dist <= attackRange) {
         raider.vx = 0;
         raider.vy = 0;
         raider.facing = foe.x >= raider.x ? 1 : -1;
         if ((raider.combatCooldown ?? 0) <= 0) {
-          raider.combatCooldown = 1.55;
+          raider.combatCooldown = raidWhisperKind === 'enrage' ? 1.35 : 1.55;
           resolveAgentVsAgentAttack(
             raider,
             foe,
@@ -3191,8 +3208,21 @@ function stepGoblinRaid(
         if (raider.goblinRole === 'warrior' || raider.goblinRole === 'hobgoblin') {
           tryWarriorGapCloserCharge(raider, foe, world, dt);
         }
-        moveGoblinToward(raider, foe.x, foe.y, 64, dt, world);
+        moveGoblinToward(raider, foe.x, foe.y, raidWhisperKind === 'enrage' ? 74 : 64, dt, world);
       }
+    } else if (raidWhisperKind === 'alert_taunt' && raiderWhisperOv) {
+      // Provocação sem alvo imediato: para brevemente em alerta olhando a direção da âncora
+      raider.action = 'raiding';
+      raider.actionLabel = 'Em alerta pelo sussurro';
+      const dxA = raiderWhisperOv.anchorX - raider.x;
+      if (Math.abs(dxA) > 2) raider.facing = dxA >= 0 ? 1 : -1;
+      raider.vx = 0;
+      raider.vy = 0;
+      continue;
+    } else if (raidWhisperKind === 'enrage') {
+      // Fúria sem alvo imediato: ignora espera de formação e avança direto contra o centro da aldeia
+      raider.actionLabel = 'Enfurecido avançando na aldeia';
+      moveGoblinToward(raider, lootX, lootY, 74, dt, world);
     } else if (raidSquadView && raidSquadView.phase === 'rallying') {
       // Rally Point (180–240px do alvo ou após saída da ponte): agrupa em meia-lua larga antes do assalto
       raider.actionLabel = 'Reagrupando o bando';

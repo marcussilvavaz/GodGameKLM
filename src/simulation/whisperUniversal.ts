@@ -827,6 +827,19 @@ export function executeUniversalWhisper(
 
     // 3. Overrides táticos em Goblin / Bandido / Nêmesis (`repel`, `enrage`, `alert_taunt`)
     if (action === 'repel' || action === 'enrage' || action === 'alert_taunt') {
+      if (
+        entity.species === 'goblin' &&
+        (entity.goblinRaidState === 'retreating' ||
+          (world.activeGoblinRaid?.phase === 'retreating' &&
+            world.activeGoblinRaid.raiderIds.includes(entity.id)))
+      ) {
+        return {
+          ok: false,
+          action,
+          tactical: true,
+          message: `${entity.name} já está em retirada coletiva com o bando e ignora ordens individuais.`,
+        };
+      }
       setWhisperOverride(entity, world, action);
       setTargetTacticalCooldown(world, entity);
       entity.thought = reactionLine;

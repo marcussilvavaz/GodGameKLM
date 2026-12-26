@@ -2,6 +2,7 @@ import type {
   Agent,
   ProtagonistAlert,
   ProtagonistAlertKind,
+  WorldEvent,
   WorldState,
 } from '../types/world';
 import { isNemesisHidden } from './nemesis';
@@ -73,6 +74,20 @@ export function resolveSelectableProtagonist(
   if (!agent) return null;
   if (isNemesisHidden(agent, world)) return null;
   return agent;
+}
+
+/**
+ * v0.41.2 (micro-patch): Verifica se um evento do mundo referencia um Nêmesis atualmente
+ * oculto em Cheated Death (`isNemesisHidden`), para suprimir alertas urgentes e cliques de câmera.
+ */
+export function isWorldEventHiddenNemesis(
+  world: WorldState,
+  event: Pick<WorldEvent, 'target'> | null | undefined
+): boolean {
+  const agentId = event?.target?.agentId;
+  if (!agentId) return false;
+  const agent = world.agents.find((a) => a.id === agentId);
+  return Boolean(agent && isNemesisHidden(agent, world));
 }
 
 export function markProtagonistAlertsRead(

@@ -276,3 +276,17 @@ export function pickNextFollowTarget(
   );
   return nextHuman ? { type: 'agent', id: nextHuman.id } : null;
 }
+
+/**
+ * v0.41.2 (micro-patch): Fonte única de verdade para habilitar o botão "Trocar",
+ * garantindo paridade exata com `pickNextFollowTarget` e ignorando Nêmesis ocultos.
+ */
+export function canSwitchFollowTarget(
+  world: WorldState,
+  currentTarget: FollowTarget | null,
+): boolean {
+  if (!currentTarget) return false;
+  const next = pickNextFollowTarget(world, currentTarget, 1);
+  if (!next) return false;
+  return next.type !== currentTarget.type || next.id !== currentTarget.id;
+}

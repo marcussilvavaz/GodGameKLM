@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createWorldState, SECONDS_PER_DAY, stepWorld } from './engine';
 import {
+  canSwitchFollowTarget,
   evaluateFollowTargetStatus,
   isEligibleFollowTarget,
   pickNextFollowTarget,
@@ -10,6 +11,7 @@ import {
 import {
   checkProtagonistDanger,
   getVisibleProtagonists,
+  isWorldEventHiddenNemesis,
   notifyProtagonistEvent,
   resolveSelectableProtagonist,
   toggleProtagonist,
@@ -17,7 +19,8 @@ import {
 import { isNemesisHidden, recordNemesisDeed } from './nemesis';
 import { isMonsterDistantPassive, stepMonsters } from './monsters';
 import { stepGoblinWorld } from './goblins';
-import { isPointInWater } from './mapGenerator';
+import { isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
+import { runGuardedFreeTextWhisper, type WhisperAiInterpretation } from '../services/whisperService';
 import { parseWorldSaveJson, serializeWorldSave } from '../storage/saveManager';
 import {
   classifyWhisperLocally,
@@ -367,3 +370,283 @@ test('v0.41.2-6: Revalidação pós-latência, fallback local honesto e catálog
   assert.equal(hiddenExec.ok, false);
   assert.equal(hiddenExec.silent, true, 'alvo Nêmesis oculto deve abortar silenciosamente sem spoiler');
 });
+
+test('v0.41.2-7 (micro-patch): canSwitchFollowTarget habilita Trocar com goblin/bandido único + humano e ignora Nêmesis oculto', () => {
+  const world = createWorldState(41207, 'winding_river');
+  const human = world.agents.find((a) => a.alive && a.species === 'human' && !a.inDungeonId)!;
+  const goblin = world.agents.find((a) => a.alive && a.species === 'goblin' && a.lifeStage !== 'child')!;
+  const banditSource = { ...goblin, id: 'bandit_solo_test', species: 'bandit' as const, nemesis: undefined };
+
+  // Isola exatamente 1 humano elegível + 1 goblin + 1 bandido
+  for (const a of world.agents) {
+    if (a.id !== human.id && a.id !== goblin.id) {
+      a.alive = false;
+    }
+  }
+  world.agents.push(banditSource);
+
+  // Goblin único + humano elegível -> Trocar habilitado e aponta para o humano
+  assert.equal(canSwitchFollowTarget(world, { type: 'agent', id: goblin.id }), true);
+  assert.deepEqual(pickNextFollowTarget(world, { type: 'agent', id: goblin.id }, 1), {
+    type: 'agent',
+    id: human.id,
+  });
+
+  // Bandido único + humano elegível -> Trocar habilitado e aponta para o humano
+  assert.equal(canSwitchFollowTarget(world, { type: 'agent', id: banditSource.id }), true);
+  assert.deepEqual(pickNextFollowTarget(world, { type: 'agent', id: banditSource.id }, 1), {
+    type: 'agent',
+    id: human.id,
+  });
+
+  // Sem nenhum humano elegível e com o segundo goblin como Nêmesis oculto -> Trocar desabilitado
+  human.alive = false;
+  const hiddenGoblin = { ...goblin, id: 'goblin_hidden_test', alive: true, inDungeonId: null };
+  world.agents.push(hiddenGoblin);
+  recordNemesisDeed(world, hiddenGoblin, 'hero_kill', 'Abateu um herói', () => 0.5);
+  hiddenGoblin.nemesis!.hiddenUntilDay = world.time.totalDays + 5;
+  assert.equal(isNemesisHidden(hiddenGoblin, world), true);
+  assert.equal(canSwitchFollowTarget(world, { type: 'agent', id: goblin.id }), false);
+});
+
+test('v0.41.2-8 (micro-patch): Goblin em incursão aplica enrage/alert_taunt reais e recusa ordens na retirada coletiva sem gastar cooldown', () => {
+  const world = createWorldState(41208, 'winding_river');
+  const camp = world.goblinCamps![0];
+  const campGoblins = world.agents.filter(
+    (a) => a.alive && a.species === 'goblin' && a.goblinCampId === camp.id && a.lifeStage !== 'child'
+  );
+  assert.ok(campGoblins.length >= 2);
+  const raiderA = campGoblins[0];
+  const raiderB = campGoblins[1];
+  const village = world.villages[0];
+
+  // Afasta humanos para isolar o teste de alerta sem alvo imediato e garante posição fora de água
+  for (const a of world.agents) {
+    if (a.species === 'human') {
+      a.x = village.centerX + 950;
+      a.y = village.centerY + 950;
+    }
+  }
+  raiderA.goblinRole = 'warrior';
+  raiderA.goblinRaidState = 'raiding';
+  raiderB.goblinRaidState = 'raiding';
+  raiderA.x = village.centerX + 260;
+  raiderA.y = village.centerY;
+  raiderB.x = village.centerX + 300;
+  raiderB.y = village.centerY;
+  world.activeGoblinRaid = {
+    id: 'raid_mp_1',
+    campId: camp.id,
+    targetVillageId: village.id,
+    raiderIds: [raiderA.id, raiderB.id],
+    initialRaiderCount: 2,
+    startedDay: world.time.totalDays,
+    alertedVillage: true,
+    phase: 'skirmishing',
+    lootStolen: 0,
+  };
+
+  // alert_taunt produz efeito real (para em alerta) sem alterar fase da raid
+  const tauntRes = executeUniversalWhisper(world, { type: 'agent', id: raiderA.id }, 'alert_taunt');
+  assert.equal(tauntRes.ok, true);
+  stepGoblinWorld(world, 0.1, () => 0.5);
+  assert.equal(world.activeGoblinRaid?.phase, 'skirmishing');
+  assert.equal(raiderA.actionLabel, 'Em alerta pelo sussurro');
+  assert.equal(raiderA.vx, 0);
+  assert.equal(raiderA.vy, 0);
+
+  // enrage produz efeito real (avança enfurecido) sem alterar fase da raid
+  advanceSimSec(world, 26);
+  const startX = raiderA.x;
+  const enrageRes = executeUniversalWhisper(world, { type: 'agent', id: raiderA.id }, 'enrage');
+  assert.equal(enrageRes.ok, true);
+  stepGoblinWorld(world, 0.2, () => 0.5);
+  assert.equal(world.activeGoblinRaid?.phase, 'skirmishing');
+  assert.equal(raiderA.actionLabel, 'Enfurecido avançando na aldeia');
+  assert.ok(Math.abs(raiderA.x - startX) > 1 || raiderA.vx !== 0 || raiderA.vy !== 0);
+
+  // Em retirada coletiva: ordens individuais são recusadas honestamente sem consumir cooldown
+  advanceSimSec(world, 26);
+  world.activeGoblinRaid.phase = 'retreating';
+  raiderA.goblinRaidState = 'retreating';
+  const refuseEnrage = executeUniversalWhisper(world, { type: 'agent', id: raiderA.id }, 'enrage');
+  assert.equal(refuseEnrage.ok, false);
+  assert.equal(getTargetTacticalCooldownRemainingSec(world, raiderA), 0);
+  stepGoblinWorld(world, 0.1, () => 0.5);
+  assert.equal(world.activeGoblinRaid?.phase, 'retreating');
+  assert.equal(raiderA.action, 'retreating');
+});
+
+test('v0.41.2-9 (micro-patch): Resposta atrasada de sussurro livre entre mundos com mesmo ID é invalidada sem corromper requisição nova', async () => {
+  const worldA = createWorldState(41209, 'winding_river');
+  const worldB = createWorldState(41210, 'winding_river');
+  const agentA = worldA.agents.find((a) => a.alive && a.species === 'human')!;
+  const agentB = worldB.agents.find((a) => a.alive && a.species === 'human')!;
+  // Força o mesmo ID no mundo novo para provar blindagem por worldEpoch + requestSeq
+  agentB.id = agentA.id;
+
+  let currentWorld = worldA;
+  let worldEpoch = 1;
+  let seqCounter = 0;
+  let activeSeq: number | null = null;
+  let inFlight = false;
+  let activeController: AbortController | null = null;
+  const applied: Array<{ world: typeof worldA; targetId: string; action: string }> = [];
+  const notices: string[] = [];
+
+  let resolveFirst!: (val: WhisperAiInterpretation) => void;
+  let resolveSecond!: (val: WhisperAiInterpretation) => void;
+  let callIdx = 0;
+
+  const ctx = {
+    getWorld: () => currentWorld,
+    getWorldEpoch: () => worldEpoch,
+    getActiveRequestSeq: () => activeSeq,
+    setActiveRequestSeq: (seq: number | null) => {
+      activeSeq = seq;
+    },
+    nextRequestSeq: () => ++seqCounter,
+    setInFlight: (busy: boolean) => {
+      inFlight = busy;
+    },
+    setAbortController: (controller: AbortController | null) => {
+      activeController = controller;
+    },
+    interpret: () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise<WhisperAiInterpretation>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return new Promise<WhisperAiInterpretation>((resolve) => {
+        resolveSecond = resolve;
+      });
+    },
+    onApply: (world: typeof worldA, target: { id: string }, action: string) => {
+      applied.push({ world, targetId: target.id, action });
+    },
+    onUnsupported: (_world: typeof worldA, _target: { id: string }, reason: string) => {
+      notices.push(reason);
+    },
+  };
+
+  // Lança requisição #1 no Mundo A
+  const p1 = runGuardedFreeTextWhisper(
+    ctx,
+    { type: 'agent', id: agentA.id },
+    'villager',
+    { type: 'agent', agent: agentA },
+    'Fique em segurança!'
+  );
+  assert.equal(inFlight, true);
+  assert.equal(activeSeq, 1);
+  const firstController = activeController as AbortController | null;
+
+  // Simula applyLoadedWorld(): incrementa época, aborta controller e limpa estado ativo
+  worldEpoch += 1;
+  currentWorld = worldB;
+  activeSeq = null;
+  firstController?.abort();
+  activeController = null;
+  inFlight = false;
+
+  // Lança requisição #2 no Mundo B com o mesmo agent.id
+  const p2 = runGuardedFreeTextWhisper(
+    ctx,
+    { type: 'agent', id: agentB.id },
+    'villager',
+    { type: 'agent', agent: agentB },
+    'Concentre-se no trabalho!'
+  );
+  assert.equal(inFlight, true);
+  assert.equal(activeSeq, 2);
+
+  // Resposta atrasada da requisição #1 chega DEPOIS da #2 iniciar: deve ser descartada sem soltar o lock da #2
+  resolveFirst({ action: 'retreat_safe', source: 'ai', reactionLine: 'Atrasada!' });
+  const r1 = await p1;
+  assert.equal(r1.status, 'stale');
+  assert.equal(applied.length, 0);
+  assert.equal(notices.length, 0);
+  assert.equal(inFlight, true, 'finalização atrasada não pode soltar o lock da requisição #2');
+  assert.equal(activeSeq, 2);
+
+  // Resposta válida da requisição #2 aplica corretamente sobre worldB
+  resolveSecond({ action: 'focus_work', source: 'ai', reactionLine: 'No foco!' });
+  const r2 = await p2;
+  assert.equal(r2.status, 'applied');
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].world, worldB);
+  assert.equal(applied[0].action, 'focus_work');
+  assert.equal(inFlight, false);
+  assert.equal(activeSeq, null);
+});
+
+test('v0.41.2-10 (micro-patch): Evento de Nêmesis oculto é bloqueado para alerta urgente/câmera preservando pin e eventos legítimos', () => {
+  const world = createWorldState(41211, 'winding_river');
+  const human = world.agents.find((a) => a.alive && a.species === 'human')!;
+  const goblin = world.agents.find((a) => a.alive && a.species === 'goblin' && a.lifeStage !== 'child')!;
+  recordNemesisDeed(world, goblin, 'hero_kill', 'Abateu um herói', () => 0.5);
+  assert.equal(toggleProtagonist(world, goblin.id), 'pinned');
+
+  // Entra em Cheated Death (oculto)
+  goblin.nemesis!.hiddenUntilDay = world.time.totalDays + 5;
+  const hiddenEvent = {
+    id: 'ev_hidden_nemesis',
+    day: world.time.totalDays,
+    year: world.time.year,
+    season: world.time.season,
+    type: 'raid' as const,
+    message: 'Invasão suspeita do rival!',
+    target: { agentId: goblin.id, x: goblin.x, y: goblin.y },
+  };
+  const legitEvent = {
+    id: 'ev_legit_human',
+    day: world.time.totalDays,
+    year: world.time.year,
+    season: world.time.season,
+    type: 'raid' as const,
+    message: 'Aldeão em perigo!',
+    target: { agentId: human.id, x: human.x, y: human.y },
+  };
+
+  assert.equal(isWorldEventHiddenNemesis(world, hiddenEvent), true);
+  assert.equal(isWorldEventHiddenNemesis(world, legitEvent), false);
+  assert.equal(world.protagonistIds.includes(goblin.id), true, 'pin deve ser preservado');
+
+  // Ao retornar do Cheated Death, o mesmo evento volta a ser legítimo
+  world.time.totalDays += 6;
+  assert.equal(isWorldEventHiddenNemesis(world, hiddenEvent), false);
+});
+
+test('v0.41.2-11 (micro-patch): computeSafeRepelStep evita água e bordas com saída lateral segura e retorna null quando cercado', () => {
+  const world = createWorldState(41212, 'winding_river');
+  const cx = 1200;
+  const cy = 1200;
+  world.map.river = [];
+  world.map.coastHarmonics = undefined;
+  world.map.islandCenter = undefined;
+  world.map.islandRadii = undefined;
+  world.map.lakes = [{ x: cx + 32, y: cy, rx: 28, ry: 28, rotation: 0 }];
+
+  // 1) Água bloqueando o caminho direto à direita -> encontra ângulo lateral seco sem entrar na água
+  const escapeWater = computeSafeRepelStep(world, cx, cy, cx - 80, cy, 32, { waterMargin: 8 });
+  assert.ok(escapeWater, 'deve encontrar saída lateral seca quando há apenas 1 lago à frente');
+  assert.equal(isPointInWater(escapeWater.x, escapeWater.y, world.map, 8), false);
+
+  // 2) Borda superior do mapa (MOUNTAIN_BAND_Y) bloqueando fuga direta -> desvia para baixo/lado dentro dos limites
+  world.map.lakes = [];
+  const nearTopY = MOUNTAIN_BAND_Y + 34;
+  const escapeBorder = computeSafeRepelStep(world, 600, nearTopY, 600, nearTopY + 100, 40, {
+    waterMargin: 8,
+  });
+  assert.ok(escapeBorder, 'deve encontrar saída lateral/inferior segura junto à borda superior');
+  assert.ok(escapeBorder.y >= MOUNTAIN_BAND_Y + 32);
+  assert.ok(escapeBorder.x >= 64 && escapeBorder.x <= world.map.width - 64);
+
+  // 3) Completamente cercado por água -> retorna null sem mover para terreno proibido
+  world.map.lakes = [{ x: cx, y: cy, rx: 220, ry: 220, rotation: 0 }];
+  const trapped = computeSafeRepelStep(world, cx, cy, cx - 60, cy, 32, { waterMargin: 8 });
+  assert.equal(trapped, null);
+});
+
