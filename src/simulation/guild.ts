@@ -251,8 +251,10 @@ export function resolveGuildQuestTarget(
               ? 'caravan'
               : 'monster');
 
-  if (kind === 'monster' && quest.targetId) {
-    const m = (world.monsters ?? []).find((mo) => mo.id === quest.targetId);
+  if (kind === 'monster') {
+    const cleanTargetId = typeof quest.targetId === 'string' ? quest.targetId.trim() : '';
+    if (!cleanTargetId) return { status: 'missing', x: quest.targetX, y: quest.targetY };
+    const m = (world.monsters ?? []).find((mo) => mo.id === cleanTargetId);
     if (!m) return { status: 'missing', x: quest.targetX, y: quest.targetY };
     return {
       status: m.hp > 0 && m.state !== 'dead' ? 'alive' : 'dead',
@@ -2243,7 +2245,10 @@ export function stepAdventurerParties(
           (m) => Math.hypot(m.x - homeX, m.y - homeY) <= 120
         );
         const droppedMembers = members.filter((m) => !readyMembers.includes(m));
-        if (readyMembers.length < 2) {
+        const isRankSDepartureBlocked =
+          Boolean(quest && quest.questRank === 'S' && !quest.isGlobalCrisis) &&
+          !isPartyEligibleForRankS(readyMembers, guildParty);
+        if (readyMembers.length < 2 || isRankSDepartureBlocked) {
           // Cancela saída sem penalizar defeatMarks nem questsFailed
           for (const m of members) {
             m.partyId = null;

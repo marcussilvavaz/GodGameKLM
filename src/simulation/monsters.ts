@@ -2966,7 +2966,9 @@ export function resolveAgentAttackMonster(
         const expDmg = rollDie(spec.explodeDie, rng);
         const expMinFloor =
           getWorldRules(world).earlyDeathProtection &&
-          world.agents.filter((a) => a.alive && a.species === 'human').length <= LOW_POP_PROTECTION_MAX_ALIVE
+          world.agents.filter(
+            (a) => a.alive && a.species === 'human' && !a.isUnsettled && a.villageId !== ''
+          ).length <= LOW_POP_PROTECTION_MAX_ALIVE
             ? Math.max(1, Math.ceil((attacker.maxHp * LOW_POP_SAFE_HP_FLOOR_PCT) / 100))
             : 1;
         applyAgentHpDelta(attacker, -expDmg, expMinFloor);
@@ -3565,8 +3567,12 @@ export function resolveMonsterAttackAgent(
     return { resolution: baseRes, preventedDeath: false, died: false, usedFireBreath };
   }
 
-  const aliveCount = world.agents.filter((a) => a.alive && a.species === 'human').length;
+  const isDefenderSettled = Boolean(!defender.isUnsettled && defender.villageId !== '');
+  const aliveCount = world.agents.filter(
+    (a) => a.alive && a.species === 'human' && !a.isUnsettled && a.villageId !== ''
+  ).length;
   const lowPopProtected =
+    isDefenderSettled &&
     getWorldRules(world).earlyDeathProtection &&
     defender.species === 'human' &&
     aliveCount <= LOW_POP_PROTECTION_MAX_ALIVE;
@@ -4777,13 +4783,9 @@ export function stepMonsters(
   }
 }
 
-export function canMonsterEnterCentralChunk(m: Monster, world: WorldState): boolean {
+export function canMonsterEnterCentralChunk(m: Monster, _world: WorldState): boolean {
   if (m.canEnterCentralChunk || m.isDivineSummon) return true;
   if (m.summonedById && m.targetVillageId) return true;
-  const threat = world.activeBossThreat;
-  if (threat && threat.state === 'marching') {
-    if (m.id === threat.bossId || m.summonedById === threat.bossId) return true;
-  }
   return false;
 }
 
@@ -5064,12 +5066,13 @@ export function updateBossThreatDaily(
     }
   }
 
-  // Round-robin determinístico compartilhando MAX_GLOBAL_LICH_MINIONS = 20 entre todos os Liches vivos
+  // Round-robin determinístico com cursor persistente imune à paridade de 2 dias
   let globalSlots = getAvailableGlobalLichMinionSlots(world);
   if (livingLiches.length > 0 && globalSlots > 0) {
-    const startIdx = Math.abs(Math.floor(currentDay)) % livingLiches.length;
+    const startIdx = (world.lichWaveCursor ?? 0) % livingLiches.length;
     for (let li = 0; li < livingLiches.length && globalSlots > 0; li++) {
-      const lich = livingLiches[(startIdx + li) % livingLiches.length];
+      const lichIdx = (startIdx + li) % livingLiches.length;
+      const lich = livingLiches[lichIdx];
       if (currentDay - (lich.lichLastWaveDay ?? currentDay) < 2) continue;
 
       const myAliveMinions = (world.monsters ?? []).filter(
@@ -5160,6 +5163,7 @@ export function updateBossThreatDaily(
       world.monsters.push(minion);
       lich.lichNextSpecies = speciesToSpawn === 'skeleton' ? 'zombie' : 'skeleton';
       lich.lichLastWaveDay = currentDay;
+      world.lichWaveCursor = (lichIdx + 1) % livingLiches.length;
       globalSlots--;
     }
   }
@@ -5758,10 +5762,17 @@ export function repopulateSlimeFieldsDaily(
 
   const activeVillageIds = new Set(
     world.villages
-      .filter(
-        (v) =>
-          world.villages.length === 1 ||
-          world.agents.some((a) => a.alive && a.species === 'human' && a.villageId === v.id)
+      .filter((v) =>
+        world.agents.length === 0
+          ? world.villages.length === 1
+          : world.agents.some(
+              (a) =>
+                a.alive &&
+                a.species === 'human' &&
+                !a.isUnsettled &&
+                a.villageId !== '' &&
+                a.villageId === v.id
+            )
       )
       .map((v) => v.id)
   );
@@ -6009,7 +6020,9 @@ export function tryTriggerNightAmbush(
   if (isNearCompletedOutpost(world, agent.x, agent.y, 120)) return null;
 
   const rules = getWorldRules(world);
-  const alivePop = world.agents.filter((a) => a.alive && a.species === 'human').length;
+  const alivePop = world.agents.filter(
+    (a) => a.alive && a.species === 'human' && !a.isUnsettled && a.villageId !== ''
+  ).length;
   if (rules.earlyDeathProtection && alivePop <= LOW_POP_PROTECTION_MAX_ALIVE) return null;
 
   if (typeof agent.lastAmbushDay === 'number' && agent.lastAmbushDay >= world.time.totalDays) {

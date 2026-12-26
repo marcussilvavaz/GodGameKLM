@@ -2319,6 +2319,8 @@ export interface WorldState {
   lastLichDay?: number;
   /** v0.40.9: Dia em que a 1ª vila do mundo foi fundada (null em Gênesis até fundação) */
   firstVillageFoundedDay?: number | null;
+  /** v0.40.9: Cursor persistente de rodízio justo de ondas entre múltiplos Liches */
+  lichWaveCursor?: number;
   lastNaturalWeatherDay?: number;
   discoveries: DiscoveryState;
   events: WorldEvent[];

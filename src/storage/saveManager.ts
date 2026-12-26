@@ -1012,6 +1012,9 @@ export function sanitizeWorldForSave(
       : isFiniteNumber(world.firstVillageFoundedDay)
         ? { firstVillageFoundedDay: Math.floor(world.firstVillageFoundedDay) }
         : { firstVillageFoundedDay: undefined }),
+    ...(isFiniteNumber(world.lichWaveCursor)
+      ? { lichWaveCursor: Math.max(0, Math.floor(world.lichWaveCursor)) }
+      : { lichWaveCursor: undefined }),
     ...(sanitizeLastSummonedGenderByRace(world.lastSummonedGenderByRace)
       ? { lastSummonedGenderByRace: sanitizeLastSummonedGenderByRace(world.lastSummonedGenderByRace) }
       : { lastSummonedGenderByRace: undefined }),
@@ -3588,6 +3591,9 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           : rawWorld.startingMode === 'genesis' && normalizedVillages.length === 0
             ? null
             : 1,
+    ...(isFiniteNumber(rawWorld.lichWaveCursor)
+      ? { lichWaveCursor: Math.max(0, Math.floor(rawWorld.lichWaveCursor)) }
+      : {}),
     lastNaturalWeatherDay: isFiniteNumber(rawWorld.lastNaturalWeatherDay)
       ? rawWorld.lastNaturalWeatherDay
       : ((migrated = true), -999),

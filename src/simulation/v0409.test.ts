@@ -12,6 +12,7 @@ import {
   ensureSlimeFields,
   handleMonsterDefeated,
   isMonsterDistantPassive,
+  repopulateSlimeFieldsDaily,
   resolveAgentAttackMonster,
   resolveMonsterAttackAgent,
   spawnAlphaWolfPack,
@@ -162,8 +163,15 @@ test('v0.40.9 — 1. Rank S: elegibilidade, fila multi-quest, crédito por dano 
   assert.equal(formed.questId, 'q_normal');
   assert.equal(rankSQuest.status, 'open');
 
-  // resolveGuildQuestTarget: 'missing' quando o alvo não existe mais
+  // resolveGuildQuestTarget: 'missing' quando o alvo não existe mais ou targetId é vazio/ausente
   assert.equal(resolveGuildQuestTarget(world, { ...normalQuest, targetId: 'nao_existe' }).status, 'missing');
+  assert.equal(resolveGuildQuestTarget(world, { ...normalQuest, targetId: '' }).status, 'missing');
+  assert.equal(resolveGuildQuestTarget(world, { ...normalQuest, targetId: '   ' }).status, 'missing');
+  assert.equal(resolveGuildQuestTarget(world, { ...normalQuest, targetId: undefined }).status, 'missing');
+  assert.equal(
+    resolveGuildQuestTarget(world, { ...normalQuest, targetId: null as unknown as string }).status,
+    'missing'
+  );
 
   // Sem dano real: morte do chefe fecha como 'expired' sem recompensa nem penalidade
   world.adventurerParties = [
@@ -333,6 +341,114 @@ test('v0.40.9 — 1. Rank S: elegibilidade, fila multi-quest, crédito por dano 
   stepAdventurerParties(reloadedWorld, 0.2, createRng(9));
   assert.equal(tpkQuest.status, 'open');
   assert.equal(tpkQuest.assignedPartyId, null);
+
+  // Revalidação Rank S na partida ('forming'): 1 membro inconsciente (ficam 2 prontos) cancela partida de forma limpa
+  const depGuild = reloadedWorld.structures.find((s) => s.kind === 'adventurer_guild' && s.villageId === v.id)!;
+  const depAgents = reloadedWorld.agents.slice(0, 3);
+  for (const a of depAgents) {
+    a.alive = true;
+    a.unconscious = false;
+    a.isInsideHouse = false;
+    a.captiveInStructureId = null;
+    a.inDungeonId = null;
+    a.level = 7;
+    a.x = depGuild.x;
+    a.y = depGuild.y + 42;
+    a.partyId = 'gp_dep_unc';
+    a.needs = { ...a.needs, health: 100, energy: 100, hunger: 10 };
+  }
+  depAgents[2].unconscious = true; // apenas 2 prontos na hora de sair
+  const qDepUnc: GuildQuest = {
+    ...tpkQuest,
+    id: 'q_dep_unc',
+    status: 'active',
+    assignedPartyId: 'gp_dep_unc',
+  };
+  const gpDepUnc: GuildParty = {
+    id: 'gp_dep_unc',
+    name: 'Escudo de Ferro',
+    villageId: v.id,
+    fame: 15,
+    history: [],
+    leaderId: depAgents[0].id,
+    viceLeaderId: depAgents[1].id,
+    contractorIds: [depAgents[2].id],
+    activeQuestId: qDepUnc.id,
+    status: 'marching',
+    questsCompleted: 5,
+    questsFailed: 0,
+    defeatMarks: 0,
+  };
+  reloadedWorld.guildQuests = [qDepUnc];
+  reloadedWorld.guildParties = [gpDepUnc];
+  reloadedWorld.adventurerParties = [
+    {
+      id: gpDepUnc.id,
+      leaderId: depAgents[0].id,
+      memberIds: depAgents.map((a) => a.id),
+      questId: qDepUnc.id,
+      state: 'forming',
+      targetX: aliveRetBoss.x,
+      targetY: aliveRetBoss.y,
+      targetId: aliveRetBoss.id,
+      startedDay: 1,
+      maxDays: 5,
+      villageId: v.id,
+    },
+  ];
+  stepAdventurerParties(reloadedWorld, 0.1, createRng(10));
+  assert.equal(qDepUnc.status, 'open', 'Rank S com < 3 prontos deve voltar para open');
+  assert.equal(qDepUnc.assignedPartyId, null);
+  assert.equal(reloadedWorld.adventurerParties.length, 0);
+  assert.equal(gpDepUnc.status, 'idle');
+  assert.equal(gpDepUnc.defeatMarks, 0);
+  assert.equal(gpDepUnc.questsFailed, 0);
+  assert.ok(depAgents.every((a) => a.partyId === null));
+
+  // Revalidação Rank S na partida ('forming'): 3 prontos porém média de nível < 6 e patente Prata cancela partida
+  depAgents[2].unconscious = false;
+  depAgents[0].level = 5;
+  depAgents[1].level = 5;
+  depAgents[2].level = 6; // média 5.33 < 6
+  for (const a of depAgents) a.partyId = 'gp_dep_lvl';
+  const qDepLvl: GuildQuest = {
+    ...qDepUnc,
+    id: 'q_dep_lvl',
+    status: 'active',
+    assignedPartyId: 'gp_dep_lvl',
+  };
+  const gpDepLvl: GuildParty = {
+    ...gpDepUnc,
+    id: 'gp_dep_lvl',
+    fame: 4,
+    questsCompleted: 2, // Prata (não Ouro+)
+    activeQuestId: qDepLvl.id,
+    status: 'marching',
+  };
+  reloadedWorld.guildQuests = [qDepLvl];
+  reloadedWorld.guildParties = [gpDepLvl];
+  reloadedWorld.adventurerParties = [
+    {
+      id: gpDepLvl.id,
+      leaderId: depAgents[0].id,
+      memberIds: depAgents.map((a) => a.id),
+      questId: qDepLvl.id,
+      state: 'forming',
+      targetX: aliveRetBoss.x,
+      targetY: aliveRetBoss.y,
+      targetId: aliveRetBoss.id,
+      startedDay: 1,
+      maxDays: 5,
+      villageId: v.id,
+    },
+  ];
+  stepAdventurerParties(reloadedWorld, 0.1, createRng(11));
+  assert.equal(qDepLvl.status, 'open', 'Rank S com média < 6 sem Ouro+ deve voltar para open');
+  assert.equal(qDepLvl.assignedPartyId, null);
+  assert.equal(reloadedWorld.adventurerParties.length, 0);
+  assert.equal(gpDepLvl.status, 'idle');
+  assert.equal(gpDepLvl.defeatMarks, 0);
+  assert.equal(gpDepLvl.questsFailed, 0);
 });
 
 test('v0.40.9 — 2. Multi-Lich independente, relógio pós-1ª vila (Gênesis), teto global 20 em round-robin, marcha 7x7 e migração legada', () => {
@@ -411,6 +527,75 @@ test('v0.40.9 — 2. Multi-Lich independente, relógio pós-1ª vila (Gênesis),
   const fromA = totalLichMinions.filter((m) => m.summonedById === lA.id).length;
   const fromB = totalLichMinions.filter((m) => m.summonedById === lB.id).length;
   assert.ok(fromA >= 8 && fromB >= 8, `Round-robin deve equilibrar os 2 Liches (A=${fromA}, B=${fromB})`);
+
+  // Desacoplamento total de activeBossThreat em canMonsterEnterCentralChunk
+  const plainMon = createMonsterEntity('mon_plain_lock', 'slime', pA.x, pA.y, null, createRng(7));
+  plainMon.canEnterCentralChunk = false;
+  world.activeBossThreat = {
+    bossId: plainMon.id,
+    species: 'lich',
+    chunkX: 0,
+    chunkY: 0,
+    riftX: pA.x,
+    riftY: pA.y,
+    spawnedDay: 1,
+    minionIds: [],
+    state: 'marching',
+    lastWaveDay: world.time.totalDays,
+  };
+  assert.equal(
+    canMonsterEnterCentralChunk(plainMon, world),
+    false,
+    'activeBossThreat nunca deve liberar entrada central para monstro comum'
+  );
+
+  // Rodízio justo de 2 Liches disputando 1 única vaga (19/20) em dias alternados (3, 5, 7) com persistência
+  let fairWorld = createWorldState(40910, 'winding_river', 'classic', { startingMode: 'four_kingdoms' });
+  const fpA = findDryPoint(fairWorld, 900);
+  const fpB = { x: fpA.x + 220, y: fpA.y + 120 };
+  const fA = createMonsterEntity('boss_lich_fair_a', 'lich', fpA.x, fpA.y, null, createRng(1));
+  fA.isBoss = true;
+  fA.lichSpawnedDay = 1;
+  fA.lichLastWaveDay = 1;
+  fA.lichNextSpecies = 'skeleton';
+  fA.lichVillageCursor = 0;
+  const fB = createMonsterEntity('boss_lich_fair_b', 'lich', fpB.x, fpB.y, null, createRng(2));
+  fB.isBoss = true;
+  fB.lichSpawnedDay = 1;
+  fB.lichLastWaveDay = 1;
+  fB.lichNextSpecies = 'skeleton';
+  fB.lichVillageCursor = 0;
+  fairWorld.monsters = [fA, fB];
+  fairWorld.lichWaveCursor = 0;
+  for (let i = 0; i < MAX_GLOBAL_LICH_MINIONS - 1; i++) {
+    const filler = createMonsterEntity(`fill_${i}`, 'skeleton', fpA.x + 30, fpA.y + 30, null, createRng(20 + i));
+    filler.summonedById = i % 2 === 0 ? fA.id : fB.id;
+    fairWorld.monsters.push(filler);
+  }
+  const spawnedOwners: string[] = [];
+  for (const day of [3, 5, 7]) {
+    fairWorld.time.totalDays = day;
+    updateBossThreatDaily(fairWorld, () => 0.5);
+    const newest = fairWorld.monsters![fairWorld.monsters!.length - 1];
+    assert.ok(newest.summonedById === fA.id || newest.summonedById === fB.id, `Dia ${day} deveria invocar 1 lacaio`);
+    spawnedOwners.push(newest.summonedById!);
+    // Simula morte do lacaio mais recente para manter exatamente 1 vaga livre na próxima rodada
+    newest.state = 'dead';
+    newest.hp = 0;
+    if (day === 3) {
+      // Roundtrip save/load entre ondas confirma persistência de lichWaveCursor
+      const savedFair = parseWorldSaveJson(serializeWorldSave(fairWorld).json);
+      assert.equal(savedFair.ok, true);
+      if (!savedFair.ok) return;
+      assert.equal(savedFair.envelope.world.lichWaveCursor, 1);
+      fairWorld = savedFair.envelope.world;
+    }
+  }
+  assert.deepEqual(
+    spawnedOwners,
+    [fA.id, fB.id, fA.id],
+    '2 Liches disputando 1 vaga em dias alternados devem revezar A -> B -> A'
+  );
 
   // Migração legada: Lich vivo sem lichLastWaveDay recebe currentDay e NÃO dispara onda imediata no load
   const legacyWorld = createWorldState(40904, 'winding_river');
@@ -491,6 +676,8 @@ test('v0.40.9 — 3. Lobo calibrado, sem vazamento cross-species, trio Lobo Alfa
   const loadedAlpha = savedHowl.envelope.world.monsters!.find((m) => m.id === alpha.id)!;
   const loadedEscort = savedHowl.envelope.world.monsters!.find((m) => m.id === escort1.id)!;
   assert.equal(loadedAlpha.howlCooldown, ALPHA_WOLF_HOWL_COOLDOWN_SEC);
+  assert.ok((loadedAlpha.howlActiveTimer ?? 0) > 0, 'howlActiveTimer do Lobo Alfa deve sobreviver ao save/load');
+  assert.ok((loadedEscort.howlActiveTimer ?? 0) > 0, 'howlActiveTimer da escolta deve sobreviver ao save/load');
   assert.equal(loadedEscort.escortLeaderId, alpha.id);
 
   // Sem vazamento cross-species entre kobold e hell_hound
@@ -574,4 +761,53 @@ test('v0.40.9 — 4. Caronas v0.40.8: sem fallback r=0 em Slimes, exclusão isUn
   b1.bandit.alive = false;
   const bEmpty = summonSingleDivineBandit(world, spot.x + 50, spot.y + 300, createRng(6));
   assert.equal(bEmpty.createdAnchorCamp, true);
+
+  // repopulateSlimeFieldsDaily também ignora vila que só possui humanos isUnsettled
+  const v0 = world.villages[0];
+  world.slimeFields = {
+    [v0.id]: {
+      villageId: v0.id,
+      chunkCol: 0,
+      chunkRow: 0,
+      centerX: spot.x,
+      centerY: spot.y,
+      kills: 0,
+      lastRefillDay: -999,
+    },
+  };
+  world.monsters = [];
+  repopulateSlimeFieldsDaily(world, createRng(3));
+  assert.equal(
+    world.monsters.filter((m) => m.slimeFieldVillageId === v0.id).length,
+    0,
+    'repopulateSlimeFieldsDaily não deve repor campo de vila apenas com humanos isUnsettled'
+  );
+
+  // resolveMonsterAttackAgent não concede proteção de baixa população a humano isUnsettled
+  const nomad = {
+    ...world.agents.find((a) => a.species === 'human')!,
+    id: 'nomad_no_prot',
+    alive: true,
+    unconscious: false,
+    isInsideHouse: false,
+    captiveInStructureId: null,
+    inDungeonId: null,
+    isUnsettled: true,
+    villageId: '',
+    maxHp: 20,
+    hp: 5,
+    x: spot.x,
+    y: spot.y,
+    needs: { ...world.agents[0].needs, health: 25 },
+  };
+  world.agents = [nomad];
+  world.rules = { ...world.rules, earlyDeathProtection: true };
+  const hardHitter = createMonsterEntity('mon_hit_nomad', 'dragon', spot.x + 10, spot.y, null, createRng(8));
+  hardHitter.isBoss = true;
+  const nomadRes = resolveMonsterAttackAgent(hardHitter, nomad, world, () => 0.99);
+  assert.equal(
+    nomadRes.preventedDeath,
+    false,
+    'Humano isUnsettled não deve receber proteção de baixa população de vila'
+  );
 });
