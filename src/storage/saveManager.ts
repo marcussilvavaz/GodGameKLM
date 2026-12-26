@@ -143,7 +143,7 @@ import {
 import { base64ToUint8Array, createInitialFog } from '../simulation/fogOfWar';
 import { hydratePeripheralWorld } from '../simulation/monsters';
 import { rebalanceVillageHousing } from '../simulation/social';
-import { clearOrphanPartyIds } from '../simulation/guild';
+import { clearOrphanPartyIds, syncNemesisQuestRanks } from '../simulation/guild';
 import {
   buildLegacyVillageFoundingEntry,
   FEMALE_HUMAN_NAMES,
@@ -1171,8 +1171,8 @@ function sanitizeNemesisProfile(raw: unknown): NemesisProfile | undefined {
       : 'o Infame';
   const rank: 1 | 2 | 3 = raw.rank === 3 ? 3 : raw.rank === 2 ? 2 : 1;
   const notoriety = isFiniteNumber(raw.notoriety)
-    ? Math.max(1, Math.min(200, Math.floor(raw.notoriety)))
-    : 1;
+    ? Math.max(0, Math.min(200, Math.floor(raw.notoriety)))
+    : 0;
   const promotedDay = isFiniteNumber(raw.promotedDay) ? Math.max(1, Math.floor(raw.promotedDay)) : 1;
   const killsCount = isFiniteNumber(raw.killsCount) ? Math.max(0, Math.floor(raw.killsCount)) : 0;
   const guildEncountersSurvived = isFiniteNumber(raw.guildEncountersSurvived)
@@ -4931,6 +4931,11 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       d.deepestReachedFloor = best;
       migrated = true;
     }
+  }
+
+  // v0.41.1: Alinha contratos antigos de Nêmesis ao nemesis.rank preservando grupos que já aceitaram a missão
+  if (syncNemesisQuestRanks(world)) {
+    migrated = true;
   }
 
   return { world, migrated, legacyShiftX: shiftX, legacyShiftY: shiftY };

@@ -1533,6 +1533,7 @@ export type AgentDeathCause =
   | 'disease'
   | 'monster'
   | 'animal'
+  | 'caravan'
   | 'divine';
 
 export function handleAgentLoss(
@@ -1650,11 +1651,17 @@ export function handleAgentLoss(
     });
 
     if (isCombatDeath && deceased.nemesis && !deceased.nemesis.rewardGranted) {
-      const slayer =
-        options?.killerAgent ??
-        (deceased.lastAttackerId
-          ? world.agents.find((ag) => ag.id === deceased.lastAttackerId && ag.alive) ?? null
-          : null);
+      const isNonAgentKillerCause =
+        cause === 'caravan' || cause === 'monster' || cause === 'animal';
+      const hasExplicitKiller = Boolean(options && 'killerAgent' in options);
+      const slayer = isNonAgentKillerCause
+        ? null
+        : hasExplicitKiller
+          ? (options?.killerAgent ?? null)
+          : deceased.lastAttackerId
+            ? world.agents.find((ag) => ag.id === deceased.lastAttackerId && ag.alive) ?? null
+            : null;
+      deceased.lastAttackerId = null;
       grantNemesisKillRewards(world, deceased, slayer, options?.rng ?? Math.random, {
         isCombatDeath,
         alreadyCarriedRareOrBetter,
@@ -1665,6 +1672,8 @@ export function handleAgentLoss(
           : undefined,
         spawnPouch: spawnLootPouch,
       });
+    } else {
+      deceased.lastAttackerId = null;
     }
 
     dropNpcPreservedValuablesOnDeath(deceased, world);

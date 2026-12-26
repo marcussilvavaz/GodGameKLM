@@ -1749,6 +1749,7 @@ export function stepMerchantCaravan(
             defenseDmg + nemMods.extraIncomingDamage - nemMods.flatDamageReductionBonus
           );
           applyAgentHpDelta(b, -effectiveDefenseDmg, hasActiveEscort ? 0 : 1);
+          b.lastAttackerId = null;
           caravan.travelerFacing = b.x >= caravan.x ? 1 : -1;
           if (b.hp <= 0) {
             const cheated = tryTriggerNemesisCheatedDeath(b, world, ambushRng, {
@@ -1762,7 +1763,8 @@ export function stepMerchantCaravan(
                 emitEvent?.(t, msg, tgt)
               );
               handleAgentLoss(b, world, (t, msg, tgt) => emitEvent?.(t, msg, tgt), {
-                deathCause: 'combat',
+                deathCause: 'caravan',
+                killerAgent: null,
                 rng: ambushRng,
               });
             }
@@ -1787,6 +1789,7 @@ export function stepMerchantCaravan(
             defenseDmg + nemMods.extraIncomingDamage - nemMods.flatDamageReductionBonus
           );
           applyAgentHpDelta(gob, -effectiveDefenseDmg, hasActiveEscort ? 0 : 1);
+          gob.lastAttackerId = null;
           caravan.travelerFacing = gob.x >= caravan.x ? 1 : -1;
           if (gob.hp <= 0) {
             const cheated = tryTriggerNemesisCheatedDeath(gob, world, ambushRng, {
@@ -1797,7 +1800,8 @@ export function stepMerchantCaravan(
               gob.vx = 0;
               gob.vy = 0;
               handleAgentLoss(gob, world, (t, msg, tgt) => emitEvent?.(t, msg, tgt), {
-                deathCause: 'combat',
+                deathCause: 'caravan',
+                killerAgent: null,
                 rng: ambushRng,
               });
             }

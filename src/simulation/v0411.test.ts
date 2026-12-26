@@ -21,7 +21,8 @@ import {
   trySplitGoblinCamp,
   updateGoblinCampsDaily,
 } from './goblins';
-import { refreshGuildQuestBoard } from './guild';
+import { refreshGuildQuestBoard, syncNemesisQuestRanks } from './guild';
+import { stepMerchantCaravan } from './caravan';
 import { handleAgentLoss } from './social';
 import { buildCraftedItemFromRecipe } from './economy';
 import { FORGE_RECIPES } from './economyTable';
@@ -550,3 +551,260 @@ test('v0.41.1 Bloco 4: Helpers visuais dos Nêmesis (escala +6/+10/+14%, oculto 
   });
   assert.equal(goblinArmored.bodySheetKey, 'villager_goblin_rigsheet');
 });
+
+test('v0.41.1 Micro-patch #1: Abate por caravana escoltada não premia atacante humano anterior (lastAttackerId)', () => {
+  const world = makeTestWorld(41106);
+  const rng = createRng(41106);
+  const village = world.villages[0];
+  assert.ok(village);
+
+  const camp = foundGoblinCamp(world, rng);
+  assert.ok(camp);
+  const nem = getAliveCampGoblins(world, camp.id)[0];
+  assert.ok(nem);
+  nem.nemesis = makeNemesis({ rank: 2, notoriety: 55, cheatedDeathUsed: true });
+
+  const priorHuman = world.agents.find((a) => a.alive && a.species === 'human' && a.lifeStage !== 'child')!;
+  assert.ok(priorHuman);
+  const escortLeader = world.agents.find(
+    (a) => a.alive && a.species === 'human' && a.lifeStage !== 'child' && a.id !== priorHuman.id
+  )!;
+  assert.ok(escortLeader);
+
+  // Humano feriu o Nêmesis anteriormente (deixando-o com 2 HP sincronizado em needs.health)
+  world.monsters = [];
+  nem.lastAttackerId = priorHuman.id;
+  nem.hp = 2;
+  nem.needs.health = Math.round((nem.hp / Math.max(1, nem.maxHp)) * 100);
+  nem.x = village.centerX + 310;
+  nem.y = village.centerY + 15;
+
+  const gp: GuildParty = {
+    id: 'gparty_escort_caravan',
+    villageId: village.id,
+    name: 'Escolta do Vale',
+    leaderId: escortLeader.id,
+    viceLeaderId: null,
+    contractorIds: [],
+    status: 'marching',
+    activeQuestId: null,
+    fame: 4,
+    questsCompleted: 1,
+    questsFailed: 0,
+    history: [],
+  };
+  world.guildParties = [gp];
+  world.merchantCaravan = {
+    id: 'caravan_test_1',
+    merchantName: 'Bram Mercador',
+    phase: 'arriving',
+    x: nem.x + 24,
+    y: nem.y,
+    anchorX: village.centerX,
+    anchorY: village.centerY,
+    facing: -1,
+    arrivedDay: world.time.totalDays,
+    departDay: world.time.totalDays + 3,
+    coins: 120,
+    markupMultiplier: 1.0,
+    craftedStock: [],
+    materialsOffer: {},
+    medicineOffer: 1,
+    fogMapOffer: 0,
+    specialItem: null,
+    escortPartyId: gp.id,
+    ambushActive: true,
+    travelerAlive: true,
+    travelerHp: 36,
+    travelerMaxHp: 36,
+    travelerCombatCooldown: 0,
+    travelerFacing: -1,
+  };
+
+  const coinsBefore = priorHuman.coins;
+  const xpBefore = priorHuman.xp;
+  const diaryBefore = priorHuman.diary.length;
+
+  stepMerchantCaravan(world, 0.25);
+
+  assert.equal(nem.alive, false, 'caravana escoltada deve abater o Nêmesis com 2 HP');
+  assert.equal(nem.lastAttackerId, null, 'lastAttackerId deve ser limpo após abate da caravana');
+  assert.equal(priorHuman.coins, coinsBefore, 'humano que apenas feriu antes não pode receber moedas de abate');
+  assert.equal(priorHuman.xp, xpBefore, 'humano que apenas feriu antes não pode receber XP bônus de abate');
+  assert.equal(
+    priorHuman.diary.slice(diaryBefore).some((d) => d.text.includes('Algoz de')),
+    false,
+    'humano anterior não pode receber marco de Algoz no Diário'
+  );
+});
+
+test('v0.41.1 Micro-patch #2: Contrato legado Rank S em Nêmesis Rank 1 alinha para Rank B preservando grupo e teto +1 Fama', () => {
+  const world = makeTestWorld(41107);
+  const rng = createRng(41107);
+  const village = world.villages[0];
+  assert.ok(village);
+
+  const camp = foundGoblinCamp(world, rng);
+  assert.ok(camp);
+  const nem1 = getAliveCampGoblins(world, camp.id)[0];
+  const nemDirect = getAliveCampGoblins(world, camp.id)[1];
+  assert.ok(nem1 && nemDirect);
+  nem1.nemesis = makeNemesis({ rank: 1, notoriety: 25, cheatedDeathUsed: true });
+  nemDirect.nemesis = makeNemesis({ rank: 1, notoriety: 25, cheatedDeathUsed: true });
+
+  const hero = world.agents.find((a) => a.alive && a.species === 'human' && a.lifeStage !== 'child')!;
+  assert.ok(hero);
+
+  const gp: GuildParty = {
+    id: 'gparty_legacy_s',
+    villageId: village.id,
+    name: 'Guarda Antiga',
+    leaderId: hero.id,
+    viceLeaderId: null,
+    contractorIds: [],
+    status: 'fighting',
+    activeQuestId: 'q_legacy_s',
+    fame: 10,
+    questsCompleted: 2,
+    questsFailed: 0,
+    history: [],
+  };
+  world.guildParties = [gp];
+  hero.partyId = gp.id;
+
+  const legacyQuest: GuildQuest = {
+    id: 'q_legacy_s',
+    villageId: village.id,
+    kind: 'hunt',
+    title: `Caçada a Nêmesis: ${nem1.name}`,
+    dangerTier: 4,
+    questRank: 'S',
+    targetEntityKind: 'agent',
+    targetX: nem1.x,
+    targetY: nem1.y,
+    targetId: nem1.id,
+    rewardCoins: 48,
+    rewardXp: 110,
+    createdDay: 19,
+    expiresDay: 28,
+    status: 'active',
+    assignedPartyId: gp.id,
+    hasDealtDamageToTarget: true,
+    source: 'board',
+  };
+  world.guildQuests = [legacyQuest];
+  world.adventurerParties = [
+    {
+      id: gp.id,
+      villageId: village.id,
+      leaderId: hero.id,
+      memberIds: [hero.id],
+      questId: legacyQuest.id,
+      state: 'executing',
+      targetX: nem1.x,
+      targetY: nem1.y,
+      startedDay: 20,
+      maxDays: 6,
+    },
+  ];
+
+  // 1) Round-trip de save/load alinha contrato legado Rank S -> Rank B preservando o grupo aceito
+  const { json } = serializeWorldSave(world);
+  const parsed = parseWorldSaveJson(json);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  const loaded = parsed.envelope.world;
+
+  const loadedQuest = (loaded.guildQuests ?? []).find((q) => q.id === 'q_legacy_s');
+  const loadedGp = (loaded.guildParties ?? []).find((p) => p.id === gp.id);
+  const loadedAp = (loaded.adventurerParties ?? []).find((p) => p.id === gp.id);
+  const loadedNem = loaded.agents.find((a) => a.id === nem1.id)!;
+  const loadedHero = loaded.agents.find((a) => a.id === hero.id)!;
+  assert.ok(loadedQuest && loadedGp && loadedAp && loadedNem && loadedHero);
+
+  assert.equal(loadedQuest.questRank, 'B', 'contrato legado Rank S em Nêmesis Rank 1 deve alinhar para Rank B no load');
+  assert.equal(loadedQuest.dangerTier, 2, 'dangerTier do contrato Rank B deve alinhar para 2');
+  assert.equal(loadedQuest.status, 'active', 'contrato deve permanecer ativo após alinhamento');
+  assert.equal(loadedQuest.assignedPartyId, gp.id, 'grupo atribuído ao contrato deve ser preservado');
+  assert.equal(loadedGp.activeQuestId, loadedQuest.id, 'GuildParty deve continuar vinculada ao contrato');
+  assert.equal(loadedAp.questId, loadedQuest.id, 'AdventurerParty deve continuar vinculada ao contrato');
+
+  // Pagamento após load respeita teto +1 de Fama para Rank 1
+  const fameBeforeLoaded = loadedGp.fame;
+  loadedNem.alive = false;
+  handleAgentLoss(loadedNem, loaded, undefined, { deathCause: 'combat', killerAgent: loadedHero, rng });
+  assert.equal(loadedQuest.status, 'completed');
+  assert.equal(loadedGp.fame, fameBeforeLoaded + 1, 'Fama total no pagamento de Nêmesis Rank 1 deve ser estritamente +1');
+
+  // 2) Mesmo sem passar pelo load/refresh, pagamento direto de contrato legado Rank S em memória respeita teto +1 (nunca +4)
+  const gpDirect: GuildParty = {
+    id: 'gparty_direct_s',
+    villageId: village.id,
+    name: 'Vanguarda Direta',
+    leaderId: hero.id,
+    viceLeaderId: null,
+    contractorIds: [],
+    status: 'fighting',
+    activeQuestId: 'q_direct_s',
+    fame: 10,
+    questsCompleted: 2,
+    questsFailed: 0,
+    history: [],
+  };
+  world.guildParties = [gpDirect];
+  hero.partyId = gpDirect.id;
+  const directQuest: GuildQuest = {
+    ...legacyQuest,
+    id: 'q_direct_s',
+    targetId: nemDirect.id,
+    assignedPartyId: gpDirect.id,
+    questRank: 'S',
+    dangerTier: 4,
+    status: 'active',
+    hasDealtDamageToTarget: true,
+  };
+  world.guildQuests = [directQuest];
+  world.adventurerParties = [
+    {
+      id: gpDirect.id,
+      villageId: village.id,
+      leaderId: hero.id,
+      memberIds: [hero.id],
+      questId: directQuest.id,
+      state: 'executing',
+      targetX: nemDirect.x,
+      targetY: nemDirect.y,
+      startedDay: 20,
+      maxDays: 6,
+    },
+  ];
+  nemDirect.alive = false;
+  handleAgentLoss(nemDirect, world, undefined, { deathCause: 'combat', killerAgent: hero, rng });
+  assert.equal(directQuest.status, 'completed');
+  assert.equal(directQuest.questRank, 'B');
+  assert.equal(gpDirect.fame, 11, 'contrato legado Rank S em memória nunca pode pagar +4 em Nêmesis Rank 1');
+  assert.equal(syncNemesisQuestRanks(world), false, 'contrato concluído não deve ser alterado novamente');
+});
+
+test('v0.41.1 Micro-patch #3: Save/load preserva notoriety === 0 (intervalo 0..200 sem virar 1)', () => {
+  const world = makeTestWorld(41108);
+  const rng = createRng(41108);
+  const camp = foundGoblinCamp(world, rng);
+  assert.ok(camp);
+  const gobs = getAliveCampGoblins(world, camp.id);
+  assert.ok(gobs.length >= 2);
+
+  gobs[0].nemesis = makeNemesis({ rank: 1, notoriety: 0 });
+  gobs[1].nemesis = makeNemesis({ rank: 3, notoriety: 250 });
+
+  const { json } = serializeWorldSave(world);
+  const parsed = parseWorldSaveJson(json);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  const loadedZero = parsed.envelope.world.agents.find((a) => a.id === gobs[0].id);
+  const loadedMax = parsed.envelope.world.agents.find((a) => a.id === gobs[1].id);
+  assert.equal(loadedZero?.nemesis?.notoriety, 0, 'notoriety 0 deve ser preservado exatamente como 0 no save/load');
+  assert.equal(loadedMax?.nemesis?.notoriety, 200, 'notoriety acima de 200 deve ser limitado a 200');
+});
+

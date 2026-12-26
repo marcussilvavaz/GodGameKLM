@@ -183,6 +183,15 @@ export function getNemesisContractRank(rank: 1 | 2 | 3): 'B' | 'A' | 'S' {
   return 'B';
 }
 
+/**
+ * v0.41.1: Teto único de Fama da Guilda por abate/contrato de Nêmesis (1 -> +1, 2 -> +2, 3 -> +4).
+ */
+export function getNemesisFameCap(rank: 1 | 2 | 3): number {
+  if (rank >= 3) return 4;
+  if (rank === 2) return 2;
+  return 1;
+}
+
 export function getNemesisSpeedMultiplier(agent: Pick<Agent, 'nemesis'>): number {
   return agent.nemesis?.strength === 'fleet_footed' ? 1.18 : 1.0;
 }
@@ -1550,10 +1559,10 @@ export function grantNemesisKillRewards(
   const rank = profile.rank;
   const rankCfg =
     rank >= 3
-      ? { minCoins: 45, maxCoins: 60, xp: 100, fameCap: 4 }
+      ? { minCoins: 45, maxCoins: 60, xp: 100, fameCap: getNemesisFameCap(rank) }
       : rank === 2
-        ? { minCoins: 24, maxCoins: 35, xp: 60, fameCap: 2 }
-        : { minCoins: 12, maxCoins: 18, xp: 30, fameCap: 1 };
+        ? { minCoins: 24, maxCoins: 35, xp: 60, fameCap: getNemesisFameCap(rank) }
+        : { minCoins: 12, maxCoins: 18, xp: 30, fameCap: getNemesisFameCap(rank) };
 
   const validSlayer =
     slayer && slayer.alive && slayer.species === 'human' ? slayer : null;

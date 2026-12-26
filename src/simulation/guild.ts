@@ -53,7 +53,7 @@ import {
   spawnLootPouch,
 } from './monsters';
 import { resolveAgentVsAgentAttack } from './goblins';
-import { getNemesisContractRank, isNemesisHidden } from './nemesis';
+import { getNemesisContractRank, getNemesisFameCap, isNemesisHidden } from './nemesis';
 import { ensureAgentEquipment } from './economy';
 import { ensureAgentBag, MAX_AGENT_POTIONS } from './inventory';
 import { syncAgentEquipmentSlots } from './equipmentSets';
@@ -360,11 +360,24 @@ function settleHuntQuestsOnTargetDeath(
   if (!quests || quests.length === 0) return result;
   const isCombatDeath = options?.isCombatDeath !== false;
 
+  const targetAgent =
+    target.kind === 'agent'
+      ? world.agents.find((a) => a.id === target.id) ?? null
+      : null;
+  const targetNemesis = targetAgent?.nemesis ?? null;
+  const nemesisFameCap = targetNemesis ? getNemesisFameCap(targetNemesis.rank) : null;
+
   for (const quest of quests) {
     if (quest.kind !== 'hunt' || quest.targetId !== target.id) continue;
     const expectedKind = quest.targetEntityKind ?? 'monster';
     if (expectedKind !== target.kind) continue;
     if (quest.status === 'completed' || quest.status === 'expired') continue;
+
+    if (targetNemesis) {
+      const alignedRank = getNemesisContractRank(targetNemesis.rank);
+      quest.questRank = alignedRank;
+      quest.dangerTier = alignedRank === 'S' ? 4 : alignedRank === 'A' ? 3 : 2;
+    }
 
     if (quest.status === 'open') {
       quest.status = 'expired';
@@ -386,7 +399,10 @@ function settleHuntQuestsOnTargetDeath(
       }
       if (guildParty) {
         guildParty.status = 'retreating';
-        const fameGain = quest.questRank === 'S' || quest.isGlobalCrisis ? 4 : quest.dangerTier >= 3 ? 2 : 1;
+        const rawFameGain =
+          quest.questRank === 'S' || quest.isGlobalCrisis ? 4 : quest.dangerTier >= 3 ? 2 : 1;
+        const fameGain =
+          nemesisFameCap !== null ? Math.min(rawFameGain, nemesisFameCap) : rawFameGain;
         guildParty.fame += fameGain;
         guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
         result.contractFameByPartyId.set(
@@ -1099,6 +1115,44 @@ export function syncVillageGuildMembership(world: WorldState): void {
   syncGuildParties(world);
 }
 
+/**
+ * v0.41.1: Alinha contratos de Nêmesis já existentes (inclusive carregados de saves antigos)
+ * para o rank estrito de `nemesis.rank` (1->B, 2->A, 3->S), preservando grupos que já aceitaram a missão.
+ */
+export function syncNemesisQuestRanks(world: WorldState): boolean {
+  const quests = world.guildQuests;
+  if (!Array.isArray(quests) || quests.length === 0) return false;
+  let changed = false;
+
+  for (const quest of quests) {
+    if (quest.kind !== 'hunt') continue;
+    if (quest.status !== 'open' && quest.status !== 'active') continue;
+    const targetId = typeof quest.targetId === 'string' ? quest.targetId.trim() : '';
+    if (!targetId) continue;
+    if (quest.targetEntityKind && quest.targetEntityKind !== 'agent') continue;
+
+    const target = world.agents.find((a) => a.id === targetId);
+    if (!target?.nemesis) continue;
+
+    const expectedRank = getNemesisContractRank(target.nemesis.rank);
+    const expectedDangerTier = expectedRank === 'S' ? 4 : expectedRank === 'A' ? 3 : 2;
+    if (quest.targetEntityKind !== 'agent') {
+      quest.targetEntityKind = 'agent';
+      changed = true;
+    }
+    if (quest.questRank !== expectedRank) {
+      quest.questRank = expectedRank;
+      changed = true;
+    }
+    if (quest.dangerTier !== expectedDangerTier) {
+      quest.dangerTier = expectedDangerTier;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
 export function refreshGuildQuestBoard(
   world: WorldState,
   rng: () => number,
@@ -1126,6 +1180,8 @@ export function refreshGuildQuestBoard(
   world.guildQuests = world.guildQuests.filter(
     (q) => q.status === 'open' || q.status === 'active'
   );
+  // v0.41.1: Alinha contratos de Nêmesis já existentes ao nemesis.rank preservando grupos aceitos
+  syncNemesisQuestRanks(world);
 
   for (const guild of completedGuilds) {
     const guildVillageId = guild.villageId;
