@@ -33,6 +33,11 @@ import {
   isWorldPointExplored,
   revealRandomFogSector,
 } from './fogOfWar';
+import {
+  computeSafeRepelStep,
+  getActiveWhisperOverride,
+  hasActiveWhisperOverride,
+} from './whisperUniversal';
 import { syncAgentEquipmentSlots } from './equipmentSets';
 import { isSacredProphet } from './lostGod';
 import {
@@ -3898,6 +3903,7 @@ export function isMonsterDistantPassive(
   if (spec.isBoss || m.isDivineSummon || m.aggroTargetId) return false;
   if (m.summonedById && m.targetVillageId) return false;
   if ((m.moraleFleeTimer ?? 0) > 0) return false;
+  if (hasActiveWhisperOverride(m, world)) return false;
   if (m.state === 'fighting' || m.state === 'chasing' || m.state === 'fleeing') return false;
   const radiusSq = 900 * 900;
   for (let vi = 0; vi < world.villages.length; vi++) {
@@ -3980,8 +3986,10 @@ export function stepMonsters(
     // Quando chamado via pass dedicado de hibernação espacial (`onlyDistantPassive`), não re-acumula.
     // v0.40.7: Throttle dedicado mobile (0.35s) para Slimes ociosos de Campo de Slimes sem agentes a <= 340px
     let stepDt = dt;
+    const whisperOverrideActive = hasActiveWhisperOverride(m, world);
     if (
       !onlyDistant &&
+      !whisperOverrideActive &&
       m.slimeFieldVillageId &&
       m.species === 'slime' &&
       !m.aggroTargetId &&
@@ -4015,6 +4023,7 @@ export function stepMonsters(
       }
     } else if (
       !onlyDistant &&
+      !whisperOverrideActive &&
       !world.divineEyeActive &&
       !spec.isBoss &&
       !m.isDivineSummon &&
@@ -4164,6 +4173,54 @@ export function stepMonsters(
       continue;
     }
 
+    // v0.41.2: Override tático individual temporário do Sussurro Universal (sempre abaixo de moraleFleeTimer e sem alterar escortLeaderId/homeX/Y)
+    const whisperOv = getActiveWhisperOverride(m, world);
+    if (whisperOv?.kind === 'repel') {
+      m.state = 'fleeing';
+      m.aggroTargetId = null;
+      const moveDt = Math.min(0.25, stepDt);
+      const fleeSpeed = spec.moveSpeed * 1.15;
+      let awayX = whisperOv.anchorX;
+      let awayY = whisperOv.anchorY;
+      let nearestHumanDist = 360;
+      for (let ai = 0; ai < world.agents.length; ai++) {
+        const ag = world.agents[ai];
+        if (!ag.alive || ag.unconscious || ag.inDungeonId || ag.species !== 'human') continue;
+        const d = Math.hypot(ag.x - m.x, ag.y - m.y);
+        if (d < nearestHumanDist) {
+          nearestHumanDist = d;
+          awayX = ag.x;
+          awayY = ag.y;
+        }
+      }
+      const step = computeSafeRepelStep(
+        world,
+        m.x,
+        m.y,
+        awayX,
+        awayY,
+        fleeSpeed * moveDt,
+        {
+          waterMargin: waterStepMargin,
+          forbidVillageChunk: !allowCentral,
+          villageMargin: 30,
+        }
+      );
+      if (step) {
+        m.x = step.x;
+        m.y = step.y;
+        if (Math.abs(step.dx) > 0.5) m.facing = step.dx >= 0 ? 1 : -1;
+        m.walkPhase += fleeSpeed * moveDt * 0.16;
+      } else {
+        m.vx = 0;
+        m.vy = 0;
+      }
+      continue;
+    } else if (!whisperOv && m.state === 'fleeing' && !m.aggroTargetId) {
+      // Restaura autonomia limpa assim que o override temporário de repel expira
+      m.state = 'patrolling';
+    }
+
     // Coleira territorial rígida: monstros naturais não ultrapassam leashRadius nem invadem o Chunk Central (1,1),
     // salvo quando predador faminto (>= 90) expande ronda após o Dia 7 ou lacaio de Lich em marcha cross-map.
     if (
@@ -4235,11 +4292,13 @@ export function stepMonsters(
       }
     }
 
-    if (!targetAgent && m.state !== 'fleeing' && !inLeashRetreatCooldown) {
+    if (!targetAgent && m.state !== 'fleeing' && (!inLeashRetreatCooldown || whisperOv?.kind === 'enrage')) {
       const bloodMoonAggroMult = world.activeWorldEvent?.kind === 'blood_moon' ? 1.35 : 1;
+      const whisperAggroBonus = whisperOv?.kind === 'enrage' ? 120 : whisperOv?.kind === 'alert_taunt' ? 60 : 0;
       let closestDist =
         (m.isDivineSummon ? Math.max(spec.aggroRadius, 260) : spec.aggroRadius) *
-        bloodMoonAggroMult;
+          bloodMoonAggroMult +
+        whisperAggroBonus;
       const villages = world.villages ?? [];
       for (const a of world.agents) {
         if (
@@ -4275,6 +4334,9 @@ export function stepMonsters(
         m.feedingCorpseId = null;
         m.feedingTimer = 0;
         m.state = 'chasing';
+      } else if (whisperOv?.kind === 'alert_taunt') {
+        const dxA = whisperOv.anchorX - m.x;
+        if (Math.abs(dxA) > 2) m.facing = dxA >= 0 ? 1 : -1;
       }
     }
 

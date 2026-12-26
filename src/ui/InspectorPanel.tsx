@@ -15,16 +15,13 @@ import {
   Flag,
   Flame,
   Hammer,
-  HeartHandshake,
   Home,
   Leaf,
-  Lightbulb,
   Shield,
   Skull,
   Sparkles,
   Star,
   Store,
-  Sun,
   Tent,
   Unlock,
   Users,
@@ -138,6 +135,12 @@ import { ClanCrestSvg } from './ClanCrestSvg';
 import { ItemPopover, type InspectableItem } from './ItemPopover';
 import { ClanSheet } from './ClanSheet';
 import { GuildBoardSection } from './GuildBoardSection';
+import {
+  getQuickWhisperChipsForTarget,
+  getTargetTacticalCooldownRemainingSec,
+  type UniversalWhisperAction,
+} from '../simulation/whisperUniversal';
+import type { FollowTarget } from '../simulation/followLife';
 
 export interface RelatedAgentLink {
   id: string;
@@ -227,6 +230,11 @@ export interface InspectorPanelProps {
   onEnterFollowLife?: () => void;
   onToggleProtagonist: (agentId: string) => void;
   onCastWhisper?: (agentId: string, power: WhisperPowerId) => void;
+  onCastUniversalWhisper?: (
+    target: FollowTarget,
+    action: Exclude<UniversalWhisperAction, 'unsupported'>
+  ) => void;
+  onOpenWhisperComposer?: () => void;
   onDismissMemorial: (agentId: string) => void;
   onFocusStructure: (x: number, y: number) => void;
   onSelectAgent: (agentId: string) => void;
@@ -747,9 +755,11 @@ export function InspectorPanel({
   whisperCooldownActive = false,
   whisperNotice = null,
   onToggleFollow,
-  onEnterFollowLife,
+  onEnterFollowLife: _onEnterFollowLife,
   onToggleProtagonist,
   onCastWhisper,
+  onCastUniversalWhisper,
+  onOpenWhisperComposer,
   onDismissMemorial,
   onFocusStructure,
   onSelectAgent,
@@ -1529,94 +1539,93 @@ export function InspectorPanel({
                 );
               })()}
 
-              {/* Sussurros Individuais do Observador */}
-              {agent.alive && onCastWhisper && (
-                <div
-                  className="border-t border-[#E4D7BE] pt-2"
-                  data-testid="inspector-whispers"
-                >
-                  <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-[#3C2F26]">
-                    <span>Sussurros</span>
-                    {whisperCooldownActive && (
-                      <span className="text-[10px] font-medium text-[#85725F]">Aguarde…</span>
+              {/* Sussurros Universais do Observador (v0.41.2: aldeão 2×2, goblin 3+Dom, bandido/Nêmesis 3 táticos + texto livre) */}
+              {agent.alive && !agent.inDungeonId && (onCastUniversalWhisper || onCastWhisper) && (() => {
+                const target: FollowTarget = { type: 'agent', id: agent.id };
+                const chips = getQuickWhisperChipsForTarget({ type: 'agent', agent });
+                const tacticalRemainingSec = world
+                  ? Math.ceil(getTargetTacticalCooldownRemainingSec(world, agent))
+                  : 0;
+                const tacticalBlocked = tacticalRemainingSec > 0;
+                return (
+                  <div
+                    className="border-t border-[#E4D7BE] pt-2"
+                    data-testid="inspector-whispers"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-1 text-[11px] font-semibold text-[#3C2F26]">
+                      <div className="flex items-center gap-1.5">
+                        <span>Sussurro de Deus</span>
+                        {tacticalBlocked ? (
+                          <span className="rounded bg-[#F3E4CE] px-1.5 py-0.5 text-[9.5px] font-semibold tabular-nums text-[#8F4A1E]">
+                            Tático {tacticalRemainingSec}s
+                          </span>
+                        ) : whisperCooldownActive ? (
+                          <span className="text-[10px] font-medium text-[#85725F]">Aguarde…</span>
+                        ) : null}
+                      </div>
+                      {onOpenWhisperComposer && (
+                        <button
+                          type="button"
+                          onClick={onOpenWhisperComposer}
+                          data-testid="inspector-open-whisper-composer"
+                          className="flex items-center gap-1 rounded-md border border-[#C78F6B] bg-[#F4E3CE] px-2 py-0.5 text-[10px] font-semibold text-[#6F3318] transition-colors hover:bg-[#ECD4B6] cursor-pointer"
+                        >
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                          <span>Texto livre</span>
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      className={`grid gap-1.5 ${chips.length === 3 ? 'grid-cols-3' : 'grid-cols-2'}`}
+                    >
+                      {chips.map((chip) => {
+                        const disabled = chip.tactical ? tacticalBlocked : whisperCooldownActive;
+                        const isGiftActive =
+                          chip.action === 'awaken_gift' && hasMagicAffinity(agent);
+                        return (
+                          <button
+                            key={chip.action}
+                            type="button"
+                            disabled={disabled}
+                            aria-pressed={chip.action === 'awaken_gift' ? isGiftActive : undefined}
+                            onClick={() => {
+                              if (onCastUniversalWhisper) {
+                                onCastUniversalWhisper(target, chip.action);
+                              } else if (
+                                onCastWhisper &&
+                                (chip.action === 'inspire' ||
+                                  chip.action === 'comfort' ||
+                                  chip.action === 'awaken_gift' ||
+                                  chip.action === 'induce_meeting')
+                              ) {
+                                onCastWhisper(agent.id, chip.action);
+                              }
+                            }}
+                            data-testid={`whisper-${chip.action}`}
+                            className={`flex min-h-[38px] min-w-0 items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition-colors disabled:opacity-45 cursor-pointer ${
+                              isGiftActive
+                                ? 'border-[#C89B40] bg-[#F5E7B8] text-[#6E470B] hover:bg-[#EEDF9F]'
+                                : 'border-[#D8C9AE] bg-[#F2E9D6] text-[#2D241E] hover:bg-[#E7DBC0]'
+                            }`}
+                          >
+                            <span aria-hidden="true">{chip.icon}</span>
+                            <span className="max-w-full truncate">{chip.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {whisperNotice && (
+                      <p
+                        role="status"
+                        data-testid="whisper-notice"
+                        className="mt-1.5 text-[11px] leading-snug text-[#7A3F20]"
+                      >
+                        {whisperNotice}
+                      </p>
                     )}
                   </div>
-                  <div className="grid grid-cols-4 gap-1">
-                    <button
-                      type="button"
-                      disabled={whisperCooldownActive}
-                      onClick={() => onCastWhisper(agent.id, 'inspire')}
-                      data-testid="whisper-inspire"
-                      title="Inspirar Ideia (+22% na descoberta ativa ou +20 XP)"
-                      className="flex min-h-[44px] min-w-0 lg:min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1 py-1 text-[10px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-50 cursor-pointer"
-                    >
-                      <Lightbulb className="h-3.5 w-3.5 shrink-0 text-[#B66418]" aria-hidden="true" />
-                      <span className="max-w-full truncate">Inspirar</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={whisperCooldownActive}
-                      onClick={() => onCastWhisper(agent.id, 'comfort')}
-                      data-testid="whisper-comfort"
-                      title="Alento Divino (+35 saúde, +25 energia, -18 fome)"
-                      className="flex min-h-[44px] min-w-0 lg:min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1 py-1 text-[10px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-50 cursor-pointer"
-                    >
-                      <Sun className="h-3.5 w-3.5 shrink-0 text-[#558B4C]" aria-hidden="true" />
-                      <span className="max-w-full truncate">Alento</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={whisperCooldownActive}
-                      onClick={() => onCastWhisper(agent.id, 'awaken_gift')}
-                      aria-pressed={hasMagicAffinity(agent)}
-                      data-testid="whisper-awaken_gift"
-                      title={
-                        agent.species === 'goblin'
-                          ? agent.goblinRole === 'shaman'
-                            ? 'Xamã Goblin ativo (dom tribal permanente)'
-                            : 'Despertar como Xamã Goblin (cura aliados e dispara raios mágicos)'
-                          : agent.profession === 'Curandeiro'
-                            ? 'Dom bloqueado enquanto atuar como Curandeiro'
-                            : hasMagicAffinity(agent)
-                              ? 'Recolher Afinidade Mágica'
-                              : 'Despertar Afinidade Mágica'
-                      }
-                      className={`flex min-h-[44px] min-w-0 lg:min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border px-1 py-1 text-[10px] font-semibold transition-colors disabled:opacity-50 cursor-pointer ${
-                        hasMagicAffinity(agent)
-                          ? 'border-[#C89B40] bg-[#F5E7B8] text-[#6E470B] hover:bg-[#EEDF9F]'
-                          : 'border-[#D8C9AE] bg-[#F2E9D6] text-[#2D241E] hover:bg-[#E7DBC0]'
-                      }`}
-                    >
-                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#9B6B1E]" aria-hidden="true" />
-                      <span className="max-w-full truncate">Dom</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={whisperCooldownActive}
-                      onClick={() => onCastWhisper(agent.id, 'induce_meeting')}
-                      data-testid="whisper-induce_meeting"
-                      title={
-                        agent.species === 'goblin'
-                          ? 'Induzir Encontro com outro goblin da mesma tribo'
-                          : 'Induzir Encontro com companheiro compatível'
-                      }
-                      className="flex min-h-[44px] min-w-0 lg:min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1 py-1 text-[10px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-50 cursor-pointer"
-                    >
-                      <HeartHandshake className="h-3.5 w-3.5 shrink-0 text-[#B44B42]" aria-hidden="true" />
-                      <span className="max-w-full truncate">Encontro</span>
-                    </button>
-                  </div>
-                  {whisperNotice && (
-                    <p
-                      role="status"
-                      data-testid="whisper-notice"
-                      className="mt-1.5 text-[11px] leading-snug text-[#7A3F20]"
-                    >
-                      {whisperNotice}
-                    </p>
-                  )}
-                </div>
-              )}
+                );
+              })()}
 
               {/* Equipamento Atual (7 Slots D&D + Bônus de Conjunto 2/4 peças) */}
               {equipment && (() => {
@@ -2170,70 +2179,37 @@ export function InspectorPanel({
           )}
           </div>
 
-          {/* Rodapé do Inspetor: Seguir Câmera + Seguir Vida (humano vivo na superfície) ou Dispensar Memorial (falecido) */}
+          {/* Rodapé do Inspetor: Botão único Seguir (v0.41.2) ou Dispensar Memorial (falecido) */}
           <div className="shrink-0 pt-2 border-t border-[#E4D7BE]/60">
           {agent.alive ? (
-            agent.species === 'human' && !agent.inDungeonId && onEnterFollowLife ? (
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onToggleFollow();
-                  }}
-                  aria-pressed={isFollowing}
-                  data-testid="follow-camera-btn"
-                  className={`flex min-h-[40px] w-full items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] leading-tight font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934] ${
-                    isFollowing
-                      ? 'bg-[#C25934] text-[#FFFDF8] hover:bg-[#AA4B2A]'
-                      : 'border border-[#D4C3A3] bg-[#F1E8D5] text-[#2D241E] hover:bg-[#E7DBC0]'
-                  }`}
-                >
-                  {isFollowing ? (
-                    <Unlock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  ) : (
-                    <Crosshair className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  )}
-                  <span className="whitespace-normal text-center">
-                    {isFollowing ? 'Destravar' : 'Seguir Câmera'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onEnterFollowLife();
-                  }}
-                  data-testid="follow-life-btn"
-                  className="flex min-h-[40px] w-full items-center justify-center gap-1 rounded-lg border border-[#C78F6B] bg-[#F4E3CE] px-2 py-1.5 text-[11.5px] leading-tight font-semibold text-[#6F3318] transition-colors hover:bg-[#ECD4B6] cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934]"
-                >
-                  <Eye className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span className="whitespace-normal text-center">Seguir Vida</span>
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onToggleFollow();
-                }}
-                aria-pressed={isFollowing}
-                data-testid="follow-camera-btn"
-                className={`flex w-full items-center justify-center gap-2 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934] ${
-                  isFollowing
-                    ? 'bg-[#C25934] text-[#FFFDF8] hover:bg-[#AA4B2A]'
-                    : 'border border-[#D4C3A3] bg-[#F1E8D5] text-[#2D241E] hover:bg-[#E7DBC0]'
-                }`}
-              >
-                {isFollowing ? (
-                  <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
-                ) : (
-                  <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span>{isFollowing ? 'Destravar Câmera (Close-Up)' : 'Seguir Câmera'}</span>
-              </button>
-            )
+            <button
+              type="button"
+              disabled={Boolean(agent.inDungeonId)}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleFollow();
+              }}
+              aria-pressed={isFollowing}
+              data-testid="follow-unified-btn"
+              className={`flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934] ${
+                isFollowing
+                  ? 'bg-[#C25934] text-[#FFFDF8] hover:bg-[#AA4B2A]'
+                  : 'border border-[#C78F6B] bg-[#F4E3CE] text-[#6F3318] hover:bg-[#ECD4B6]'
+              }`}
+            >
+              {isFollowing ? (
+                <Unlock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <Eye className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>
+                {agent.inDungeonId
+                  ? 'Em masmorra'
+                  : isFollowing
+                    ? 'Parar de Seguir'
+                    : 'Seguir'}
+              </span>
+            </button>
           ) : (
             <button
               type="button"
@@ -3528,20 +3504,89 @@ export function InspectorPanel({
                 )}
               </div>
 
+              {/* Sussurro de Deus em Monstros (v0.41.2: 3 chips táticos + texto livre) */}
+              {monster.state !== 'dead' && monster.hp > 0 && monster.dungeonId === null && onCastUniversalWhisper && (() => {
+                const target: FollowTarget = { type: 'monster', id: monster.id };
+                const chips = getQuickWhisperChipsForTarget({ type: 'monster', monster });
+                const tacticalRemainingSec = world
+                  ? Math.ceil(getTargetTacticalCooldownRemainingSec(world, monster))
+                  : 0;
+                const tacticalBlocked = tacticalRemainingSec > 0;
+                return (
+                  <div
+                    className="border-t border-[#E4D7BE] pt-2"
+                    data-testid="inspector-monster-whispers"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-1 text-[11px] font-semibold text-[#3C2F26]">
+                      <div className="flex items-center gap-1.5">
+                        <span>Sussurro de Deus</span>
+                        {tacticalBlocked && (
+                          <span className="rounded bg-[#F3E4CE] px-1.5 py-0.5 text-[9.5px] font-semibold tabular-nums text-[#8F4A1E]">
+                            Tático {tacticalRemainingSec}s
+                          </span>
+                        )}
+                      </div>
+                      {onOpenWhisperComposer && (
+                        <button
+                          type="button"
+                          onClick={onOpenWhisperComposer}
+                          data-testid="inspector-open-whisper-composer"
+                          className="flex items-center gap-1 rounded-md border border-[#C78F6B] bg-[#F4E3CE] px-2 py-0.5 text-[10px] font-semibold text-[#6F3318] transition-colors hover:bg-[#ECD4B6] cursor-pointer"
+                        >
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                          <span>Texto livre</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {chips.map((chip) => (
+                        <button
+                          key={chip.action}
+                          type="button"
+                          disabled={tacticalBlocked}
+                          onClick={() => onCastUniversalWhisper(target, chip.action)}
+                          data-testid={`whisper-monster-${chip.action}`}
+                          className="flex min-h-[38px] min-w-0 items-center justify-center gap-1 rounded-lg border border-[#D8C9AE] bg-[#F2E9D6] px-1.5 py-1 text-[10.5px] font-semibold text-[#2D241E] transition-colors hover:bg-[#E7DBC0] disabled:opacity-45 cursor-pointer"
+                        >
+                          <span aria-hidden="true">{chip.icon}</span>
+                          <span className="truncate">{chip.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                    {whisperNotice && (
+                      <p
+                        role="status"
+                        data-testid="whisper-notice"
+                        className="mt-1.5 text-[11px] leading-snug text-[#7A3F20]"
+                      >
+                        {whisperNotice}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
               <button
                 type="button"
+                disabled={monster.state === 'dead' || monster.hp <= 0 || monster.dungeonId !== null}
                 onClick={(e) => {
                   e.currentTarget.blur();
                   onToggleFollow();
                 }}
-                className={`flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                aria-pressed={isFollowing}
+                data-testid="follow-unified-btn"
+                className={`flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors disabled:opacity-45 cursor-pointer ${
                   isFollowing
-                    ? 'border-[#B4532A] bg-[#E8D5B7] text-[#7A2D14]'
-                    : 'border-[#D4C3A3] bg-[#F1E8D5] text-[#2D241E] hover:bg-[#E7DBC0]'
+                    ? 'border-[#B4532A] bg-[#C25934] text-[#FFFDF8] hover:bg-[#AA4B2A]'
+                    : 'border-[#C78F6B] bg-[#F4E3CE] text-[#6F3318] hover:bg-[#ECD4B6]'
                 }`}
               >
-                <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{isFollowing ? 'Seguindo Criatura' : 'Seguir Câmera'}</span>
+                {isFollowing ? (
+                  <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{isFollowing ? 'Parar de Seguir' : 'Seguir'}</span>
               </button>
             </div>
           );

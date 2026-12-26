@@ -23,6 +23,10 @@ import {
 import { clearNaturalObstaclesInFootprint, overlapsBuiltObjects } from './placement';
 import { createDefaultBag } from './inventory';
 import {
+  computeSafeRepelStep,
+  getActiveWhisperOverride,
+} from './whisperUniversal';
+import {
   computeAgentMaxHp,
   equipValuableLootOnNpc,
   getStatModifier,
@@ -1249,8 +1253,14 @@ export function stepBanditWorld(
       }
     }
 
+    const whisperOv = getActiveWhisperOverride(bandit, world);
+
     // 0. Janela explícita de negociação de pedágio ('extorting'): segura combate até decisão
     if (bandit.banditState === 'extorting') {
+      if (whisperOv?.kind === 'repel' || whisperOv?.kind === 'enrage') {
+        extortSessionByBandit.delete(bandit);
+        bandit.banditState = whisperOv.kind === 'enrage' ? 'fighting' : 'patrolling';
+      } else {
       let session = extortSessionByBandit.get(bandit);
       if (!session) {
         const nearbyVictim = world.agents.find(
@@ -1336,6 +1346,7 @@ export function stepBanditWorld(
         }
       }
       continue;
+      }
     }
 
     // 1. Checagem de recuo tático (perdeu >= 50% do bando, HP crítico ou já em retirada)
@@ -1362,9 +1373,41 @@ export function stepBanditWorld(
       continue;
     }
 
+    // v0.41.2: Override tático individual temporário do Sussurro Universal (sempre abaixo de recuo natural do bando)
+    if (whisperOv?.kind === 'repel') {
+      bandit.action = 'retreating';
+      bandit.actionLabel = 'Abalado pelo sussurro';
+      let awayX = whisperOv.anchorX;
+      let awayY = whisperOv.anchorY;
+      let nearestHumanDist = 360;
+      for (const other of world.agents) {
+        if (!other.alive || other.unconscious || other.inDungeonId || other.species !== 'human') continue;
+        const d = Math.hypot(other.x - bandit.x, other.y - bandit.y);
+        if (d < nearestHumanDist) {
+          nearestHumanDist = d;
+          awayX = other.x;
+          awayY = other.y;
+        }
+      }
+      const step = computeSafeRepelStep(world, bandit.x, bandit.y, awayX, awayY, 56 * Math.min(0.25, dt), {
+        waterMargin: 20,
+      });
+      if (step) {
+        bandit.x = step.x;
+        bandit.y = step.y;
+        if (Math.abs(step.dx) > 0.5) bandit.facing = step.dx >= 0 ? 1 : -1;
+      } else {
+        bandit.vx = 0;
+        bandit.vy = 0;
+      }
+      continue;
+    }
+
     // 2. Procura alvo próximo: humano adulto consciente (extorsão/combate) ou goblin (escaramuça NPC-vs-NPC)
     let nearestTarget: Agent | null = null;
-    let nearestDist = BANDIT_AGGRO_RADIUS;
+    let nearestDist =
+      BANDIT_AGGRO_RADIUS +
+      (whisperOv?.kind === 'enrage' ? 120 : whisperOv?.kind === 'alert_taunt' ? 60 : 0);
     for (const other of world.agents) {
       if (!other.alive || other.unconscious || other.id === bandit.id || other.species === 'bandit') continue;
       if (other.isInsideHouse || other.action === 'captive' || other.inDungeonId) continue;
@@ -1374,6 +1417,16 @@ export function stepBanditWorld(
         nearestDist = d;
         nearestTarget = other;
       }
+    }
+
+    if (!nearestTarget && whisperOv?.kind === 'alert_taunt') {
+      bandit.action = 'wandering';
+      bandit.actionLabel = 'Em alerta pelo sussurro';
+      const dxA = whisperOv.anchorX - bandit.x;
+      if (Math.abs(dxA) > 2) bandit.facing = dxA >= 0 ? 1 : -1;
+      bandit.vx = 0;
+      bandit.vy = 0;
+      continue;
     }
 
     if (nearestTarget) {
@@ -1394,8 +1447,9 @@ export function stepBanditWorld(
           }
         }
       }
-      // Extorsão apenas em humanos (fora de cooldown e fora de briga ativa contra goblins)
+      // Extorsão apenas em humanos (fora de cooldown, fora de briga ativa contra goblins e fora de enrage)
       if (
+        whisperOv?.kind !== 'enrage' &&
         nearestTarget.species === 'human' &&
         nearestDist <= BANDIT_EXTORT_RADIUS &&
         (bandit.banditExtortCooldownUntilDay ?? 0) <= world.time.totalDays &&

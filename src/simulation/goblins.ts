@@ -27,6 +27,10 @@ import {
 } from '../types/world';
 import { handleBanditDefeatedByHuman } from './bandits';
 import {
+  computeSafeRepelStep,
+  getActiveWhisperOverride,
+} from './whisperUniversal';
+import {
   arePointsSameSideOfRiver,
   createRng,
   getBridgeCrossingAxis,
@@ -2941,6 +2945,28 @@ function stepGoblinRaid(
       continue;
     }
 
+    // v0.41.2: Override individual temporário em raider (nunca altera raid.phase nem sobrescreve retirada do grupo)
+    const raiderWhisperOv = getActiveWhisperOverride(raider, world);
+    if (raiderWhisperOv?.kind === 'repel') {
+      const nearFoe = findNearestCombatableHuman(raider, world, 360);
+      const awayX = nearFoe?.x ?? raiderWhisperOv.anchorX;
+      const awayY = nearFoe?.y ?? raiderWhisperOv.anchorY;
+      const step = computeSafeRepelStep(world, raider.x, raider.y, awayX, awayY, 64 * Math.min(0.25, dt), {
+        waterMargin: 20,
+      });
+      raider.action = 'fleeing';
+      raider.actionLabel = 'Afastando-se assustado';
+      if (step) {
+        raider.x = step.x;
+        raider.y = step.y;
+        if (Math.abs(step.dx) > 0.5) raider.facing = step.dx >= 0 ? 1 : -1;
+      } else {
+        raider.vx = 0;
+        raider.vy = 0;
+      }
+      continue;
+    }
+
     raider.action = 'raiding';
     raider.actionLabel = raid.phase === 'skirmishing' ? 'Saqueando a aldeia' : 'Invadindo a aldeia';
 
@@ -4223,22 +4249,60 @@ export function stepGoblinWorld(
         continue;
       }
 
+      // v0.41.2: Override tático individual temporário do Sussurro Universal (abaixo de recuo/debandada natural)
+      const campGoblinWhisperOv = getActiveWhisperOverride(goblin, world);
+      if (campGoblinWhisperOv?.kind === 'repel') {
+        goblinDevourChannelMap.delete(goblin);
+        goblin.isInsideHouse = false;
+        goblin.action = 'fleeing';
+        goblin.actionLabel = 'Assustado pelo sussurro';
+        const nearHuman = findNearestCombatableHuman(goblin, world, 360);
+        const awayX = nearHuman?.x ?? campGoblinWhisperOv.anchorX;
+        const awayY = nearHuman?.y ?? campGoblinWhisperOv.anchorY;
+        const step = computeSafeRepelStep(world, goblin.x, goblin.y, awayX, awayY, 58 * Math.min(0.25, simDt), {
+          waterMargin: 20,
+        });
+        if (step) {
+          goblin.x = step.x;
+          goblin.y = step.y;
+          if (Math.abs(step.dx) > 0.5) goblin.facing = step.dx >= 0 ? 1 : -1;
+        } else {
+          goblin.vx = 0;
+          goblin.vy = 0;
+        }
+        continue;
+      }
+
       // Defesa imediata do acampamento dentro do raio territorial (<= 520px do estandarte; inclui escaramuça contra Bandidos)
-      const rawIntruder = distFromCamp <= 520 ? findNearestCombatableHuman(goblin, world, 280) : null;
+      const whisperBonusRadius = campGoblinWhisperOv?.kind === 'enrage' ? 120 : campGoblinWhisperOv?.kind === 'alert_taunt' ? 60 : 0;
+      const rawIntruder =
+        distFromCamp <= 520 + whisperBonusRadius
+          ? findNearestCombatableHuman(goblin, world, 280 + whisperBonusRadius)
+          : null;
       const humanIntruder =
-        rawIntruder && Math.hypot(rawIntruder.x - camp.centerX, rawIntruder.y - camp.centerY) <= 520
+        rawIntruder && Math.hypot(rawIntruder.x - camp.centerX, rawIntruder.y - camp.centerY) <= 520 + whisperBonusRadius
           ? rawIntruder
           : null;
       const banditIntruder =
-        !humanIntruder && distFromCamp <= 520
+        !humanIntruder && distFromCamp <= 520 + whisperBonusRadius
           ? world.agents.find(
               (a) =>
                 a.alive &&
                 a.species === 'bandit' &&
-                Math.hypot(a.x - goblin.x, a.y - goblin.y) <= 240
+                Math.hypot(a.x - goblin.x, a.y - goblin.y) <= 240 + whisperBonusRadius
             ) ?? null
           : null;
       const intruder = humanIntruder ?? banditIntruder;
+      if (!intruder && campGoblinWhisperOv?.kind === 'alert_taunt') {
+        goblin.isInsideHouse = false;
+        goblin.action = 'wandering';
+        goblin.actionLabel = 'Em alerta pelo sussurro';
+        const dxA = campGoblinWhisperOv.anchorX - goblin.x;
+        if (Math.abs(dxA) > 2) goblin.facing = dxA >= 0 ? 1 : -1;
+        goblin.vx = 0;
+        goblin.vy = 0;
+        continue;
+      }
       if (intruder) {
         goblinDevourChannelMap.delete(goblin);
         goblin.isInsideHouse = false;
@@ -4864,6 +4928,8 @@ export function stepGoblinWorld(
     fug.heldItem = getGoblinHeldItem(fug);
 
     // Autodefesa contra inimigos próximos (humanos ou bandidos)
+    const fugWhisperOv = getActiveWhisperOverride(fug, world);
+    const fugAggroRadius = fugWhisperOv?.kind === 'enrage' ? 275 : fugWhisperOv?.kind === 'alert_taunt' ? 215 : 155;
     const nearbyEnemy = world.agents.find(
       (other) =>
         other.alive &&
@@ -4873,18 +4939,36 @@ export function stepGoblinWorld(
         !other.captiveInStructureId &&
         !isNemesisHidden(other, world) &&
         (other.species === 'human' || other.species === 'bandit') &&
-        Math.hypot(other.x - fug.x, other.y - fug.y) <= 155
+        Math.hypot(other.x - fug.x, other.y - fug.y) <= fugAggroRadius
     );
-    if (nearbyEnemy) {
-      if (shouldNemesisRetreatEarly(world, fug) || fug.hp <= fug.maxHp * 0.25) {
-        fug.action = 'fleeing';
-        fug.actionLabel = 'Foragido em fuga';
-        const dx = fug.x - nearbyEnemy.x;
-        const dy = fug.y - nearbyEnemy.y;
-        const dist = Math.max(1, Math.hypot(dx, dy));
-        moveGoblinToward(fug, fug.x + (dx / dist) * 140, fug.y + (dy / dist) * 140, 62, simDt, world);
-        continue;
+    if (nearbyEnemy && (shouldNemesisRetreatEarly(world, fug) || fug.hp <= fug.maxHp * 0.25)) {
+      fug.action = 'fleeing';
+      fug.actionLabel = 'Foragido em fuga';
+      const dx = fug.x - nearbyEnemy.x;
+      const dy = fug.y - nearbyEnemy.y;
+      const dist = Math.max(1, Math.hypot(dx, dy));
+      moveGoblinToward(fug, fug.x + (dx / dist) * 140, fug.y + (dy / dist) * 140, 62, simDt, world);
+      continue;
+    }
+    if (fugWhisperOv?.kind === 'repel') {
+      fug.action = 'fleeing';
+      fug.actionLabel = 'Abalado pelo sussurro';
+      const awayX = nearbyEnemy?.x ?? fugWhisperOv.anchorX;
+      const awayY = nearbyEnemy?.y ?? fugWhisperOv.anchorY;
+      const step = computeSafeRepelStep(world, fug.x, fug.y, awayX, awayY, 60 * Math.min(0.25, simDt), {
+        waterMargin: 20,
+      });
+      if (step) {
+        fug.x = step.x;
+        fug.y = step.y;
+        if (Math.abs(step.dx) > 0.5) fug.facing = step.dx >= 0 ? 1 : -1;
+      } else {
+        fug.vx = 0;
+        fug.vy = 0;
       }
+      continue;
+    }
+    if (nearbyEnemy) {
       const dist = Math.hypot(nearbyEnemy.x - fug.x, nearbyEnemy.y - fug.y);
       const isRanged = fug.goblinRole === 'archer' || fug.goblinRole === 'shaman';
       const atkRange = isRanged ? 140 : 34;
@@ -4909,6 +4993,15 @@ export function stepGoblinWorld(
         );
         fug.combatCooldown = 1.45;
       }
+      continue;
+    }
+    if (fugWhisperOv?.kind === 'alert_taunt') {
+      fug.action = 'wandering';
+      fug.actionLabel = 'Em alerta pelo sussurro';
+      const dxA = fugWhisperOv.anchorX - fug.x;
+      if (Math.abs(dxA) > 2) fug.facing = dxA >= 0 ? 1 : -1;
+      fug.vx = 0;
+      fug.vy = 0;
       continue;
     }
 

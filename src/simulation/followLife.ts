@@ -1,4 +1,5 @@
-import type { Agent, WorldState } from '../types/world';
+import type { Agent, Monster, WorldState } from '../types/world';
+import { isNemesisHidden } from './nemesis';
 
 export type FollowLifeExitReason = 'missing' | 'dead' | 'entered_dungeon';
 
@@ -6,6 +7,22 @@ export interface FollowLifeStatus {
   active: boolean;
   reason?: FollowLifeExitReason;
   agent?: Agent;
+  dungeonRunId?: string | null;
+}
+
+export type FollowTarget =
+  | { type: 'agent'; id: string }
+  | { type: 'monster'; id: string };
+
+export type FollowTargetExitReason = 'missing' | 'dead' | 'entered_dungeon' | 'hidden_nemesis';
+
+export interface FollowTargetStatus {
+  active: boolean;
+  reason?: FollowTargetExitReason;
+  target?: FollowTarget;
+  agent?: Agent;
+  monster?: Monster;
+  targetName: string;
   dungeonRunId?: string | null;
 }
 
@@ -67,7 +84,7 @@ export function getFollowLifeCandidates(
   const eligible: Agent[] = [];
   for (let i = 0; i < world.agents.length; i++) {
     const a = world.agents[i];
-    if (isEligibleFollowLifeAgent(a)) {
+    if (isEligibleFollowLifeAgent(a) && !isNemesisHidden(a, world)) {
       eligible.push(a);
     }
   }
@@ -103,4 +120,159 @@ export function pickNextFollowLifeTarget(
   if (candidates.length === 1) return candidates[0];
   const nextIdx = (idx + direction + candidates.length) % candidates.length;
   return candidates[nextIdx];
+}
+
+/**
+ * v0.41.2: Resolve um agente por ID para seleção/câmera bloqueando Nêmesis em ocultação.
+ */
+export function resolveSelectableAgentById(
+  world: WorldState,
+  agentId: string | null | undefined,
+): Agent | null {
+  if (!agentId) return null;
+  const agent = world.agents.find((a) => a.id === agentId);
+  if (!agent) return null;
+  if (isNemesisHidden(agent, world)) return null;
+  return agent;
+}
+
+/**
+ * v0.41.2: Elegibilidade unificada para o botão único "Seguir" (humanos, goblins, bandidos, Nêmesis visíveis e monstros na superfície).
+ */
+export function isEligibleFollowTarget(
+  world: WorldState,
+  target: FollowTarget | null | undefined,
+): boolean {
+  if (!target) return false;
+  if (target.type === 'agent') {
+    const agent = world.agents.find((a) => a.id === target.id);
+    if (!agent) return false;
+    return agent.alive && !agent.inDungeonId && !isNemesisHidden(agent, world);
+  }
+  const monster = (world.monsters ?? []).find((m) => m.id === target.id);
+  if (!monster) return false;
+  return monster.state !== 'dead' && monster.hp > 0;
+}
+
+/**
+ * v0.41.2: Avaliação em tempo real do alvo unificado (Agent ou Monster) para desengate limpo.
+ */
+export function evaluateFollowTargetStatus(
+  world: WorldState,
+  target: FollowTarget | null | undefined,
+): FollowTargetStatus {
+  if (!target) {
+    return { active: false, reason: 'missing', targetName: 'Alvo', dungeonRunId: null };
+  }
+  if (target.type === 'agent') {
+    const agent = world.agents.find((a) => a.id === target.id);
+    if (!agent) {
+      return { active: false, reason: 'missing', targetName: 'Alvo', dungeonRunId: null };
+    }
+    if (isNemesisHidden(agent, world)) {
+      return {
+        active: false,
+        reason: 'hidden_nemesis',
+        agent,
+        targetName: agent.name,
+        dungeonRunId: null,
+      };
+    }
+    if (!agent.alive) {
+      return {
+        active: false,
+        reason: 'dead',
+        agent,
+        targetName: agent.name,
+        dungeonRunId: null,
+      };
+    }
+    if (agent.inDungeonId) {
+      const activeRun = (world.dungeonRuns ?? []).find(
+        (run) => run.dungeonId === agent.inDungeonId || run.memberIds.includes(agent.id),
+      );
+      return {
+        active: false,
+        reason: 'entered_dungeon',
+        agent,
+        targetName: agent.name,
+        dungeonRunId: activeRun ? activeRun.id : null,
+      };
+    }
+    return { active: true, target, agent, targetName: agent.name, dungeonRunId: null };
+  }
+
+  const monster = (world.monsters ?? []).find((m) => m.id === target.id);
+  if (!monster) {
+    return { active: false, reason: 'missing', targetName: 'Criatura', dungeonRunId: null };
+  }
+  if (monster.state === 'dead' || monster.hp <= 0) {
+    return {
+      active: false,
+      reason: 'dead',
+      monster,
+      targetName: monster.name,
+      dungeonRunId: null,
+    };
+  }
+  return { active: true, target, monster, targetName: monster.name, dungeonRunId: null };
+}
+
+/**
+ * v0.41.2: Alterna ("Trocar") o alvo do modo Seguir unificado sem jamais selecionar Nêmesis oculto.
+ */
+export function pickNextFollowTarget(
+  world: WorldState,
+  currentTarget: FollowTarget | null,
+  direction: 1 | -1 = 1,
+): FollowTarget | null {
+  if (currentTarget?.type === 'monster') {
+    const surfaceMonsters = (world.monsters ?? [])
+      .filter((m) => m.state !== 'dead' && m.hp > 0)
+      .sort((a, b) => a.id.localeCompare(b.id));
+    if (surfaceMonsters.length > 1) {
+      const idx = surfaceMonsters.findIndex((m) => m.id === currentTarget.id);
+      const nextIdx =
+        idx === -1 ? 0 : (idx + direction + surfaceMonsters.length) % surfaceMonsters.length;
+      return { type: 'monster', id: surfaceMonsters[nextIdx].id };
+    }
+    const fallbackHuman = pickNextFollowLifeTarget(world, null, direction);
+    if (fallbackHuman) return { type: 'agent', id: fallbackHuman.id };
+    return surfaceMonsters[0] ? { type: 'monster', id: surfaceMonsters[0].id } : null;
+  }
+
+  if (currentTarget?.type === 'agent') {
+    const currentAgent = world.agents.find((a) => a.id === currentTarget.id);
+    if (currentAgent && currentAgent.species !== 'human') {
+      const peers = world.agents
+        .filter(
+          (a) =>
+            a.alive &&
+            !a.inDungeonId &&
+            a.species === currentAgent.species &&
+            !isNemesisHidden(a, world),
+        )
+        .sort((a, b) => {
+          const aNem = a.nemesis ? 0 : 1;
+          const bNem = b.nemesis ? 0 : 1;
+          if (aNem !== bNem) return aNem - bNem;
+          return a.id.localeCompare(b.id);
+        });
+      if (peers.length > 1) {
+        const idx = peers.findIndex((a) => a.id === currentAgent.id);
+        const nextIdx = idx === -1 ? 0 : (idx + direction + peers.length) % peers.length;
+        return { type: 'agent', id: peers[nextIdx].id };
+      }
+      const fallbackHuman = pickNextFollowLifeTarget(world, null, direction);
+      if (fallbackHuman) return { type: 'agent', id: fallbackHuman.id };
+      return peers[0] ? { type: 'agent', id: peers[0].id } : null;
+    }
+  }
+
+  const nextHuman = pickNextFollowLifeTarget(
+    world,
+    currentTarget?.type === 'agent' ? currentTarget.id : null,
+    direction,
+  );
+  return nextHuman ? { type: 'agent', id: nextHuman.id } : null;
 }

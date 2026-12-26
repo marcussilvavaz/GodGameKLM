@@ -4,6 +4,7 @@ import type {
   ProtagonistAlertKind,
   WorldState,
 } from '../types/world';
+import { isNemesisHidden } from './nemesis';
 
 export const MAX_PROTAGONISTS = 4;
 export const MAX_PROTAGONIST_ALERTS = 12;
@@ -51,6 +52,29 @@ export function getProtagonists(
   return result;
 }
 
+/**
+ * v0.41.2: Projeção visível na barra de Protagonistas — oculta temporariamente Nêmesis
+ * em Cheated Death (`isNemesisHidden`) sem remover o vínculo em `world.protagonistIds`.
+ */
+export function getVisibleProtagonists(world: WorldState): Agent[] {
+  return getProtagonists(world).filter((agent) => !isNemesisHidden(agent, world));
+}
+
+/**
+ * v0.41.2: Resolve clique em Protagonista bloqueando seleção/câmera para Nêmesis oculto.
+ */
+export function resolveSelectableProtagonist(
+  world: WorldState,
+  agentId: string
+): Agent | null {
+  const agent = world.agents.find(
+    (a) => a.id === agentId && (a.alive || world.protagonistIds.includes(a.id))
+  );
+  if (!agent) return null;
+  if (isNemesisHidden(agent, world)) return null;
+  return agent;
+}
+
 export function markProtagonistAlertsRead(
   world: Pick<WorldState, 'protagonistAlerts'>,
   agentId: string
@@ -79,6 +103,7 @@ export function toggleProtagonist(
 ): ToggleProtagonistResult {
   const agent = world.agents.find((a) => a.id === agentId);
   if (!agent) return 'not_found';
+  if (isNemesisHidden(agent, world)) return 'not_found';
 
   const existingIdx = world.protagonistIds.indexOf(agentId);
   if (existingIdx >= 0 || agent.isProtagonist) {
@@ -128,11 +153,13 @@ export function dismissProtagonistMemorial(world: WorldState, agentId: string): 
  */
 export function notifyProtagonistEvent(
   world: WorldState,
-  agent: Pick<Agent, 'id' | 'name' | 'isProtagonist'>,
+  agent: Pick<Agent, 'id' | 'name' | 'isProtagonist'> & { nemesis?: Agent['nemesis'] },
   kind: ProtagonistAlertKind,
   message: string
 ): ProtagonistAlert | null {
   if (!agent.isProtagonist) return null;
+  const fullAgent = world.agents.find((a) => a.id === agent.id);
+  if (fullAgent && isNemesisHidden(fullAgent, world)) return null;
 
   const duplicate = world.protagonistAlerts.find(
     (a) =>
@@ -172,6 +199,8 @@ export function checkProtagonistDanger(
   agent: Pick<Agent, 'id' | 'name' | 'alive' | 'isProtagonist' | 'needs' | 'lastDangerAlertDay'>
 ): ProtagonistAlert | null {
   if (!agent.isProtagonist || !agent.alive) return null;
+  const fullAgent = world.agents.find((a) => a.id === agent.id);
+  if (fullAgent && isNemesisHidden(fullAgent, world)) return null;
   if (!isAgentInDanger(agent)) return null;
 
   if (

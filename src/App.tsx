@@ -42,10 +42,6 @@ import {
   castMapControlledStorm,
   castMapEarthBounty,
   castMapFertileRain,
-  castWhisperAwakenGift,
-  castWhisperComfort,
-  castWhisperInduceMeeting,
-  castWhisperInspire,
   DIVINE_COOLDOWN_MS,
   summonDivineCreature,
   summonDivineWeather,
@@ -97,11 +93,12 @@ import { usePWAInstall } from './hooks/usePWAInstall';
 import { getClanById } from './simulation/clans';
 import {
   dismissProtagonistMemorial,
-  getProtagonists,
   getUnreadAlertsForAgent,
+  getVisibleProtagonists,
   isAgentInDanger,
   markProtagonistAlertsRead,
   MAX_PROTAGONISTS,
+  resolveSelectableProtagonist,
   toggleProtagonist,
 } from './simulation/protagonists';
 import { TopBar } from './ui/TopBar';
@@ -120,6 +117,7 @@ import {
   type RequestedInspectorTab,
 } from './ui/InspectorPanel';
 import { FollowLifeBar } from './ui/FollowLifeBar';
+import { WhisperComposerModal } from './ui/WhisperComposerModal';
 import { WorldLog } from './ui/WorldLog';
 import { WorldMenuModal } from './ui/WorldMenuModal';
 import { ChronicleBookModal } from './ui/ChronicleBookModal';
@@ -130,7 +128,6 @@ import { GeopoliticsModal } from './ui/GeopoliticsModal';
 import { RivalsModal } from './ui/RivalsModal';
 import {
   getRivalsSnapshot,
-  isNemesisHidden,
   resolveInspectableAgentSelection,
 } from './simulation/nemesis';
 import { ClanSheet } from './ui/ClanSheet';
@@ -168,10 +165,20 @@ import {
 } from './services/chatterService';
 import { computeLiveThought } from './simulation/dialogue';
 import {
-  evaluateFollowLifeStatus,
-  isEligibleFollowLifeAgent,
-  pickNextFollowLifeTarget,
+  evaluateFollowTargetStatus,
+  isEligibleFollowTarget,
+  pickNextFollowTarget,
+  resolveSelectableAgentById,
+  type FollowTarget,
 } from './simulation/followLife';
+import {
+  executeUniversalWhisper,
+  getWhisperTargetCategory,
+  LIGHT_WHISPER_COOLDOWN_REAL_MS,
+  revalidateWhisperTarget,
+  type UniversalWhisperAction,
+} from './simulation/whisperUniversal';
+import { requestWhisperInterpretation } from './services/whisperService';
 import { STORYTELLER_PROFILES } from './simulation/storytellers';
 import {
   applyWorldRulesPreset,
@@ -565,7 +572,7 @@ function buildHudSnapshot(
     }
   }
 
-  const protagonists: ProtagonistSummary[] = getProtagonists(world).map((p) => {
+  const protagonists: ProtagonistSummary[] = getVisibleProtagonists(world).map((p) => {
     const clan = getClanById(world, p.clanId);
     const unread = getUnreadAlertsForAgent(world, p.id);
     return {
@@ -681,7 +688,10 @@ function buildHudSnapshot(
     chronicles: [...(world.chronicles ?? [])],
     liveMilestones: world.events.filter((e) => e.isMilestone),
     pendingPrayers: (world.pendingPrayers ?? []).map((p) => ({ ...p })),
-    canSwitchFollowLife: aliveHumans.filter((a) => !a.inDungeonId).length > 1,
+    canSwitchFollowLife:
+      aliveHumans.filter((a) => !a.inDungeonId).length > 1 ||
+      (world.monsters ?? []).filter((m) => m.state !== 'dead' && m.hp > 0 && m.dungeonId === null)
+        .length > 1,
   };
 }
 
@@ -800,6 +810,11 @@ export default function App() {
   const [urgentAlert, setUrgentAlert] = useState<WorldEvent | null>(null);
   const urgentAlertTimerRef = useRef<number | null>(null);
   const [whisperNotice, setWhisperNotice] = useState<string | null>(null);
+  const [whisperComposerOpen, setWhisperComposerOpen] = useState(false);
+  const [whisperAiInFlight, setWhisperAiInFlight] = useState(false);
+  const [lightWhisperCooldownActive, setLightWhisperCooldownActive] = useState(false);
+  const lastLightWhisperRealMsRef = useRef<number>(0);
+  const lightWhisperTimerRef = useRef<number | null>(null);
   const divineCooldownTimerRef = useRef<number | null>(null);
   const divineNoticeTimerRef = useRef<number | null>(null);
   const whisperNoticeTimerRef = useRef<number | null>(null);
@@ -1014,6 +1029,8 @@ export default function App() {
       setFreeFaithMode(nextWorld.freeFaithMode ?? false);
       setDivineNotice(null);
       setWhisperNotice(null);
+      setWhisperComposerOpen(false);
+      setWhisperAiInFlight(false);
       setDivineEyeActive(nextWorld.divineEyeActive ?? false);
       setShowActionBubbles(nextWorld.showActionBubbles ?? true);
       setShowOrganicTrails(nextWorld.showOrganicTrails ?? true);
@@ -1416,6 +1433,7 @@ export default function App() {
     (opts?: { keepFollowing?: boolean; keepSelection?: boolean }) => {
       followLifeModeRef.current = false;
       setFollowLifeMode(false);
+      setWhisperComposerOpen(false);
       if (!opts?.keepFollowing) {
         followingRef.current = false;
         setIsFollowing(false);
@@ -1433,9 +1451,10 @@ export default function App() {
     clearTargetingState();
     const world = worldRef.current;
     const cam = cameraRef.current;
-    if (!world || selectionRef.current?.type !== 'agent') return;
-    const target = world.agents.find((a) => a.id === selectionRef.current?.id);
-    if (!isEligibleFollowLifeAgent(target)) return;
+    const sel = selectionRef.current;
+    if (!world || !sel || (sel.type !== 'agent' && sel.type !== 'monster')) return;
+    const followTarget: FollowTarget = { type: sel.type, id: sel.id };
+    if (!isEligibleFollowTarget(world, followTarget)) return;
 
     followingRef.current = true;
     setIsFollowing(true);
@@ -1444,14 +1463,25 @@ export default function App() {
     setFollowLifeNotice(null);
     setProtagonistLimitNotice(null);
     setWhisperNotice(null);
-    if (world.villages.some((v) => v.id === target.villageId)) {
-      focusedVillageIdRef.current = target.villageId;
-    }
-    if (cam) {
-      const isMobile = viewportRef.current.width < 640;
-      cam.targetX = target.x;
-      cam.targetY = target.y - (isMobile ? 2 : 14);
-      cam.targetZoom = Math.max(cam.targetZoom, isMobile ? 2.25 : FOLLOW_CLOSEUP_ZOOM);
+    if (sel.type === 'agent') {
+      const target = world.agents.find((a) => a.id === sel.id);
+      if (target && world.villages.some((v) => v.id === target.villageId)) {
+        focusedVillageIdRef.current = target.villageId;
+      }
+      if (target && cam) {
+        const isMobile = viewportRef.current.width < 640;
+        cam.targetX = target.x;
+        cam.targetY = target.y - (isMobile ? 2 : 14);
+        cam.targetZoom = Math.max(cam.targetZoom, isMobile ? 2.25 : FOLLOW_CLOSEUP_ZOOM);
+      }
+    } else {
+      const monster = (world.monsters ?? []).find((m) => m.id === sel.id);
+      if (monster && cam) {
+        const isMobile = viewportRef.current.width < 640;
+        cam.targetX = monster.x;
+        cam.targetY = monster.y - (monster.isBoss ? 34 : 18);
+        cam.targetZoom = Math.max(cam.targetZoom, isMobile ? 2.05 : FOLLOW_CLOSEUP_ZOOM);
+      }
     }
     syncHudNow();
   }, [clearTargetingState, syncHudNow, unlockAudio]);
@@ -1461,31 +1491,49 @@ export default function App() {
     const world = worldRef.current;
     const cam = cameraRef.current;
     if (!world) return;
-    const currentId = selectionRef.current?.type === 'agent' ? selectionRef.current.id : null;
-    const next = pickNextFollowLifeTarget(world, currentId, 1);
+    const sel = selectionRef.current;
+    const currentTarget: FollowTarget | null =
+      sel && (sel.type === 'agent' || sel.type === 'monster')
+        ? { type: sel.type, id: sel.id }
+        : null;
+    const next = pickNextFollowTarget(world, currentTarget, 1);
     if (!next) {
       handleExitFollowLife();
       return;
     }
-    selectionRef.current = { type: 'agent', id: next.id };
+    selectionRef.current = next;
     followingRef.current = true;
     setIsFollowing(true);
-    if (world.villages.some((v) => v.id === next.villageId)) {
-      focusedVillageIdRef.current = next.villageId;
-    }
-    if (cam) {
-      const isMobile = viewportRef.current.width < 640;
-      cam.targetX = next.x;
-      cam.targetY = next.y - (isMobile ? 2 : 14);
-      cam.targetZoom = Math.max(cam.targetZoom, isMobile ? 2.25 : FOLLOW_CLOSEUP_ZOOM);
+    setWhisperNotice(null);
+    if (next.type === 'agent') {
+      const nextAgent = world.agents.find((a) => a.id === next.id);
+      if (nextAgent && world.villages.some((v) => v.id === nextAgent.villageId)) {
+        focusedVillageIdRef.current = nextAgent.villageId;
+      }
+      if (nextAgent && cam) {
+        const isMobile = viewportRef.current.width < 640;
+        cam.targetX = nextAgent.x;
+        cam.targetY = nextAgent.y - (isMobile ? 2 : 14);
+        cam.targetZoom = Math.max(cam.targetZoom, isMobile ? 2.25 : FOLLOW_CLOSEUP_ZOOM);
+      }
+    } else {
+      const nextMonster = (world.monsters ?? []).find((m) => m.id === next.id);
+      if (nextMonster && cam) {
+        const isMobile = viewportRef.current.width < 640;
+        cam.targetX = nextMonster.x;
+        cam.targetY = nextMonster.y - (nextMonster.isBoss ? 34 : 18);
+        cam.targetZoom = Math.max(cam.targetZoom, isMobile ? 2.05 : FOLLOW_CLOSEUP_ZOOM);
+      }
     }
     syncHudNow();
   }, [handleExitFollowLife, syncHudNow, unlockAudio]);
 
   const handleOpenInspectorFromFollowLife = useCallback(() => {
     unlockAudio();
+    // Mantém followingRef.current = true (câmera travada no alvo) enquanto a ficha estiver aberta
     followLifeModeRef.current = false;
     setFollowLifeMode(false);
+    setWhisperComposerOpen(false);
     setRequestedTab(null);
     syncHudNow();
   }, [syncHudNow, unlockAudio]);
@@ -1500,21 +1548,19 @@ export default function App() {
 
   const handleToggleFollow = useCallback(() => {
     unlockAudio();
-    if (selectionRef.current?.type !== 'agent' && selectionRef.current?.type !== 'monster') return;
-    const next = !followingRef.current;
-    followingRef.current = next;
-    setIsFollowing(next);
-    if (!next && followLifeModeRef.current) {
+    const sel = selectionRef.current;
+    if (!sel || (sel.type !== 'agent' && sel.type !== 'monster')) return;
+    if (followingRef.current) {
+      followingRef.current = false;
+      setIsFollowing(false);
       followLifeModeRef.current = false;
       setFollowLifeMode(false);
+      setWhisperComposerOpen(false);
+      syncHudNow();
+      return;
     }
-    if (next && cameraRef.current) {
-      cameraRef.current.targetZoom = Math.max(
-        cameraRef.current.targetZoom,
-        FOLLOW_CLOSEUP_ZOOM
-      );
-    }
-  }, [unlockAudio]);
+    handleEnterFollowLife();
+  }, [handleEnterFollowLife, syncHudNow, unlockAudio]);
 
   const handleFocusStructure = useCallback(
     (x: number, y: number) => {
@@ -1584,16 +1630,22 @@ export default function App() {
     (agentId: string) => {
       unlockAudio();
       clearTargetingState();
-      selectionRef.current = { type: 'agent', id: agentId };
+      const world = worldRef.current;
+      if (!world) return;
+      const agent = resolveSelectableAgentById(world, agentId);
+      if (!agent) return;
+      selectionRef.current = { type: 'agent', id: agent.id };
       followingRef.current = false;
       setIsFollowing(false);
+      followLifeModeRef.current = false;
+      setFollowLifeMode(false);
+      setWhisperComposerOpen(false);
       setProtagonistLimitNotice(null);
       setRequestedTab(null);
-      const agent = worldRef.current?.agents.find((a) => a.id === agentId);
-      if (agent && worldRef.current?.villages.some((v) => v.id === agent.villageId)) {
+      if (world.villages.some((v) => v.id === agent.villageId)) {
         focusedVillageIdRef.current = agent.villageId;
       }
-      if (agent && cameraRef.current) {
+      if (cameraRef.current) {
         cameraRef.current.targetX = agent.x;
         cameraRef.current.targetY = agent.y - 10;
       }
@@ -1652,13 +1704,12 @@ export default function App() {
       const world = worldRef.current;
       const cam = cameraRef.current;
       if (!world) return;
-      const agent = world.agents.find(
-        (a) => a.id === agentId && (a.alive || world.protagonistIds.includes(a.id))
-      );
+      const agent = resolveSelectableProtagonist(world, agentId);
       if (!agent) return;
 
       selectionRef.current = { type: 'agent', id: agent.id };
       setProtagonistLimitNotice(null);
+      setWhisperComposerOpen(false);
       markProtagonistAlertsRead(world, agent.id);
       if (openDiary) {
         setRequestedTab({ agentId: agent.id, tab: 'diario', nonce: Date.now() });
@@ -1674,12 +1725,16 @@ export default function App() {
         cam.targetZoom = Math.max(cam.targetZoom, closeupZoom);
       }
 
-      if (agent.alive) {
+      if (agent.alive && !agent.inDungeonId) {
         followingRef.current = true;
         setIsFollowing(true);
+        followLifeModeRef.current = !openDiary;
+        setFollowLifeMode(!openDiary);
       } else {
         followingRef.current = false;
         setIsFollowing(false);
+        followLifeModeRef.current = false;
+        setFollowLifeMode(false);
       }
 
       syncHudNow();
@@ -1736,9 +1791,11 @@ export default function App() {
       }
 
       if (target.agentId) {
-        const agent = world.agents.find(
-          (a) => a.id === target.agentId && (a.alive || world.protagonistIds.includes(a.id))
-        );
+        const candidate = resolveSelectableAgentById(world, target.agentId);
+        const agent =
+          candidate && (candidate.alive || world.protagonistIds.includes(candidate.id))
+            ? candidate
+            : null;
         if (agent) {
           selectionRef.current = { type: 'agent', id: agent.id };
           if (world.villages.some((v) => v.id === agent.villageId)) {
@@ -1805,14 +1862,30 @@ export default function App() {
 
   const handleCloseInspector = useCallback(() => {
     clearTargetingState();
+    setRequestedTab(null);
+    setWhisperNotice(null);
+    // v0.41.2: Se estiver em modo Seguir com a Ficha aberta, fechar a ficha retorna para FollowLifeBar sem destravar a câmera
+    const world = worldRef.current;
+    const sel = selectionRef.current;
+    if (
+      followingRef.current &&
+      world &&
+      sel &&
+      (sel.type === 'agent' || sel.type === 'monster') &&
+      isEligibleFollowTarget(world, { type: sel.type, id: sel.id })
+    ) {
+      followLifeModeRef.current = true;
+      setFollowLifeMode(true);
+      syncHudNow();
+      return;
+    }
     selectionRef.current = null;
     followingRef.current = false;
     setIsFollowing(false);
     followLifeModeRef.current = false;
     setFollowLifeMode(false);
+    setWhisperComposerOpen(false);
     setProtagonistLimitNotice(null);
-    setRequestedTab(null);
-    setWhisperNotice(null);
     syncHudNow();
   }, [clearTargetingState, syncHudNow]);
 
@@ -1849,39 +1922,116 @@ export default function App() {
     }, 2800);
   }, []);
 
-  const handleCastWhisper = useCallback(
-    (agentId: string, power: WhisperPowerId) => {
+  const startLightWhisperCooldown = useCallback(() => {
+    lastLightWhisperRealMsRef.current = Date.now();
+    setLightWhisperCooldownActive(true);
+    if (lightWhisperTimerRef.current !== null) {
+      window.clearTimeout(lightWhisperTimerRef.current);
+    }
+    lightWhisperTimerRef.current = window.setTimeout(() => {
+      setLightWhisperCooldownActive(false);
+      lightWhisperTimerRef.current = null;
+    }, LIGHT_WHISPER_COOLDOWN_REAL_MS);
+  }, []);
+
+  const handleCastUniversalWhisper = useCallback(
+    (
+      target: FollowTarget,
+      action: Exclude<UniversalWhisperAction, 'unsupported'>,
+      customReactionLine?: string
+    ) => {
       unlockAudio();
       const world = worldRef.current;
-      if (!world || divineCooldownActive) return;
+      if (!world) return;
       const emit = (
         type: Parameters<typeof pushWorldEvent>[1],
         message: string,
-        target?: Parameters<typeof pushWorldEvent>[3]
-      ) => pushWorldEvent(world, type, message, target);
+        eventTarget?: Parameters<typeof pushWorldEvent>[3]
+      ) => pushWorldEvent(world, type, message, eventTarget);
 
-      const res =
-        power === 'inspire'
-          ? castWhisperInspire(world, agentId, emit)
-          : power === 'comfort'
-            ? castWhisperComfort(world, agentId, undefined, emit)
-            : power === 'awaken_gift'
-              ? castWhisperAwakenGift(world, agentId, emit)
-              : castWhisperInduceMeeting(world, agentId, emit);
+      const res = executeUniversalWhisper(world, target, action, {
+        customReactionLine,
+        nowRealMs: Date.now(),
+        lastLightWhisperRealMs: lastLightWhisperRealMsRef.current,
+        emitEvent: emit,
+      });
 
-      showTransientWhisperNotice(res.message);
-      if (res.ok) {
-        startDivineCooldown();
+      if (!res.silent) {
+        showTransientWhisperNotice(res.message);
+      }
+      if (res.ok && !res.tactical) {
+        startLightWhisperCooldown();
       }
       syncHudNow();
     },
+    [showTransientWhisperNotice, startLightWhisperCooldown, syncHudNow, unlockAudio]
+  );
+
+  const handleSubmitFreeTextWhisper = useCallback(
+    async (target: FollowTarget, rawText: string) => {
+      unlockAudio();
+      const world = worldRef.current;
+      if (!world || whisperAiInFlight) return;
+      const initialCheck = revalidateWhisperTarget(world, target, 'inspire');
+      if (!initialCheck.valid || !initialCheck.entity || !initialCheck.category) {
+        if (!initialCheck.hidden && initialCheck.reason) {
+          showTransientWhisperNotice(initialCheck.reason);
+        }
+        return;
+      }
+
+      const targetUnion =
+        target.type === 'agent' && 'alive' in initialCheck.entity
+          ? ({ type: 'agent', agent: initialCheck.entity } as const)
+          : target.type === 'monster' && !('alive' in initialCheck.entity)
+            ? ({ type: 'monster', monster: initialCheck.entity } as const)
+            : null;
+      if (!targetUnion) return;
+
+      setWhisperAiInFlight(true);
+      try {
+        const category = getWhisperTargetCategory(targetUnion);
+        const interp = await requestWhisperInterpretation({
+          text: rawText,
+          category,
+          target: targetUnion,
+        });
+
+        // Revalidação obrigatória no retorno assíncrono sobre o worldRef atual (o jogo não pausa!)
+        const latestWorld = worldRef.current;
+        if (!latestWorld) return;
+
+        if (interp.action === 'unsupported') {
+          const checkNow = revalidateWhisperTarget(latestWorld, target, 'unsupported');
+          if (!checkNow.hidden) {
+            showTransientWhisperNotice(
+              interp.reasonIfUnsupported ??
+                'Sussurro sem efeito: esta criatura não pode cumprir esse pedido.'
+            );
+          }
+          syncHudNow();
+          return;
+        }
+
+        handleCastUniversalWhisper(target, interp.action, interp.reactionLine);
+      } finally {
+        setWhisperAiInFlight(false);
+      }
+    },
     [
-      divineCooldownActive,
+      handleCastUniversalWhisper,
       showTransientWhisperNotice,
-      startDivineCooldown,
       syncHudNow,
       unlockAudio,
+      whisperAiInFlight,
     ]
+  );
+
+  const handleCastWhisper = useCallback(
+    (agentId: string, power: WhisperPowerId) => {
+      handleCastUniversalWhisper({ type: 'agent', id: agentId }, power);
+    },
+    [handleCastUniversalWhisper]
   );
 
   const handleSelectMapPower = useCallback(
@@ -2021,6 +2171,7 @@ export default function App() {
       if (divineCooldownTimerRef.current !== null) window.clearTimeout(divineCooldownTimerRef.current);
       if (divineNoticeTimerRef.current !== null) window.clearTimeout(divineNoticeTimerRef.current);
       if (whisperNoticeTimerRef.current !== null) window.clearTimeout(whisperNoticeTimerRef.current);
+      if (lightWhisperTimerRef.current !== null) window.clearTimeout(lightWhisperTimerRef.current);
       if (followLifeNoticeTimerRef.current !== null) window.clearTimeout(followLifeNoticeTimerRef.current);
       if (urgentAlertTimerRef.current !== null) window.clearTimeout(urgentAlertTimerRef.current);
       engine.dispose();
@@ -2414,53 +2565,43 @@ export default function App() {
         cam.targetY += (moveY / len) * panSpeed;
       }
 
-      // 4. Modo "Seguir Vida" / "Seguir Câmera" em close-up no habitante ou monstro selecionado
-      if (followLifeModeRef.current && selectionRef.current?.type === 'agent') {
-        const status = evaluateFollowLifeStatus(world, selectionRef.current.id);
-        if (status.active && status.agent) {
-          cam.targetX = status.agent.x;
-          cam.targetY = status.agent.y - (width < 640 ? 2 : 14);
+      // 4. Modo "Seguir" unificado em close-up (Aldeão, Goblin, Bandido, Nêmesis visível ou Monstro)
+      if (
+        followingRef.current &&
+        selectionRef.current &&
+        (selectionRef.current.type === 'agent' || selectionRef.current.type === 'monster')
+      ) {
+        const followStatus = evaluateFollowTargetStatus(world, {
+          type: selectionRef.current.type,
+          id: selectionRef.current.id,
+        });
+        if (followStatus.active) {
+          if (followStatus.agent) {
+            cam.targetX = followStatus.agent.x;
+            cam.targetY = followStatus.agent.y - (width < 640 ? 2 : 14);
+          } else if (followStatus.monster) {
+            cam.targetX = followStatus.monster.x;
+            cam.targetY = followStatus.monster.y - (followStatus.monster.isBoss ? 34 : 18);
+          }
         } else {
+          const wasBarMode = followLifeModeRef.current;
           followLifeModeRef.current = false;
           setFollowLifeMode(false);
           followingRef.current = false;
           setIsFollowing(false);
-          if (status.reason === 'entered_dungeon' && status.agent) {
+          setWhisperComposerOpen(false);
+          if (followStatus.reason === 'hidden_nemesis') {
+            // Limpeza imediata anti-spoiler quando Nêmesis entra em Cheated Death
+            selectionRef.current = null;
+          } else if (wasBarMode && followStatus.reason === 'entered_dungeon') {
             showTransientFollowLifeNotice(
-              `${status.agent.name} desceu para uma dungeon.`,
-              status.dungeonRunId,
+              `${followStatus.targetName} desceu para uma masmorra.`,
+              followStatus.dungeonRunId
             );
-          } else if (status.reason === 'dead' && status.agent) {
-            showTransientFollowLifeNotice(`${status.agent.name} partiu deste vale.`);
+          } else if (wasBarMode && followStatus.reason === 'dead') {
+            showTransientFollowLifeNotice(`${followStatus.targetName} partiu deste vale.`);
           }
           syncHudNow();
-        }
-      } else if (followingRef.current && selectionRef.current?.type === 'agent') {
-        const targetAgent = world.agents.find(
-          (a) => a.id === selectionRef.current?.id && a.alive && !isNemesisHidden(a, world)
-        );
-        if (targetAgent) {
-          cam.targetX = targetAgent.x;
-          cam.targetY = targetAgent.y - 16;
-        } else {
-          const rawSelected = world.agents.find((a) => a.id === selectionRef.current?.id);
-          if (rawSelected && isNemesisHidden(rawSelected, world)) {
-            selectionRef.current = null;
-            syncHudNow();
-          }
-          followingRef.current = false;
-          setIsFollowing(false);
-        }
-      } else if (followingRef.current && selectionRef.current?.type === 'monster') {
-        const targetMonster = (world.monsters ?? []).find(
-          (m) => m.id === selectionRef.current?.id && m.state !== 'dead' && m.hp > 0
-        );
-        if (targetMonster) {
-          cam.targetX = targetMonster.x;
-          cam.targetY = targetMonster.y - (targetMonster.isBoss ? 34 : 18);
-        } else {
-          followingRef.current = false;
-          setIsFollowing(false);
         }
       }
 
@@ -2774,26 +2915,30 @@ export default function App() {
         rendererRef.current ?? undefined
       );
 
-      // No modo "Seguir Vida": tocar outro humano vivo troca o alvo; tocar vazio mantém imersão; tocar outra entidade abre o inspetor
+      // No modo "Seguir" unificado: tocar outro alvo elegível (Agent ou Monster) troca o alvo; tocar vazio mantém imersão
       if (followLifeModeRef.current) {
         if (!picked) {
           return;
         }
-        if (picked.type === 'agent') {
-          const pickedAgent = worldRef.current.agents.find((a) => a.id === picked.id);
-          if (isEligibleFollowLifeAgent(pickedAgent)) {
-            selectionRef.current = picked;
-            if (worldRef.current.villages.some((v) => v.id === pickedAgent.villageId)) {
+        if (
+          (picked.type === 'agent' || picked.type === 'monster') &&
+          isEligibleFollowTarget(worldRef.current, { type: picked.type, id: picked.id })
+        ) {
+          selectionRef.current = picked;
+          if (picked.type === 'agent') {
+            const pickedAgent = worldRef.current.agents.find((a) => a.id === picked.id);
+            if (pickedAgent && worldRef.current.villages.some((v) => v.id === pickedAgent.villageId)) {
               focusedVillageIdRef.current = pickedAgent.villageId;
             }
-            followingRef.current = true;
-            setIsFollowing(true);
-            syncHudNow();
-            return;
           }
+          followingRef.current = true;
+          setIsFollowing(true);
+          syncHudNow();
+          return;
         }
         followLifeModeRef.current = false;
         setFollowLifeMode(false);
+        setWhisperComposerOpen(false);
       }
 
       selectionRef.current = picked;
@@ -3045,7 +3190,9 @@ export default function App() {
 
       {/* Camada de HUD com pointer-events-none no wrapper e safe-area insets */}
       <div className="hud-safe-inset pointer-events-none fixed inset-0 z-10 flex flex-col justify-between">
-        {followLifeMode && hud.selectedAgent && hud.selectedAgent.alive ? (
+        {followLifeMode &&
+        ((hud.selectedAgent && hud.selectedAgent.alive) ||
+          (hud.selectedMonster && hud.selectedMonster.state !== 'dead' && hud.selectedMonster.hp > 0)) ? (
           <>
             <div className="flex flex-col items-center">
               {urgentAlert && (
@@ -3068,12 +3215,15 @@ export default function App() {
             <div className="pb-1">
               <FollowLifeBar
                 agent={hud.selectedAgent}
+                monster={hud.selectedMonster}
                 clanInfo={hud.selectedAgentClan}
                 speed={hud.speed}
                 canSwitch={hud.canSwitchFollowLife}
+                whisperOpen={whisperComposerOpen}
                 onCycleSpeed={handleCycleFollowLifeSpeed}
                 onSwitchTarget={handleSwitchFollowLifeTarget}
                 onOpenInspector={handleOpenInspectorFromFollowLife}
+                onToggleWhisper={() => setWhisperComposerOpen((prev) => !prev)}
                 onExit={handleExitFollowLifeDefault}
               />
             </div>
@@ -3175,12 +3325,14 @@ export default function App() {
                 maxProtagonists={MAX_PROTAGONISTS}
                 protagonistLimitNotice={protagonistLimitNotice}
                 requestedTab={requestedTab}
-                whisperCooldownActive={divineCooldownActive}
+                whisperCooldownActive={lightWhisperCooldownActive}
                 whisperNotice={whisperNotice}
                 onToggleFollow={handleToggleFollow}
                 onEnterFollowLife={handleEnterFollowLife}
                 onToggleProtagonist={handleToggleProtagonist}
                 onCastWhisper={handleCastWhisper}
+                onCastUniversalWhisper={handleCastUniversalWhisper}
+                onOpenWhisperComposer={() => setWhisperComposerOpen(true)}
                 onDismissMemorial={handleDismissMemorial}
                 onFocusStructure={handleFocusStructure}
                 onSelectAgent={handleSelectAgentById}
@@ -3316,6 +3468,25 @@ export default function App() {
           </button>
         </div>
       )}
+
+      <WhisperComposerModal
+        open={whisperComposerOpen}
+        world={worldRef.current}
+        agent={hud.selectedAgent && hud.selectedAgent.alive ? hud.selectedAgent : null}
+        monster={
+          hud.selectedMonster && hud.selectedMonster.state !== 'dead' && hud.selectedMonster.hp > 0
+            ? hud.selectedMonster
+            : null
+        }
+        lightCooldownActive={lightWhisperCooldownActive}
+        aiInFlight={whisperAiInFlight}
+        notice={whisperNotice}
+        onCastChip={(target, action) => handleCastUniversalWhisper(target, action)}
+        onSubmitFreeText={(target, txt) => {
+          void handleSubmitFreeTextWhisper(target, txt);
+        }}
+        onClose={() => setWhisperComposerOpen(false)}
+      />
 
       <WorldMenuModal
         isOpen={worldMenuOpen}
