@@ -773,7 +773,12 @@ export function GuildBoardSection({
                         className="w-full min-h-[36px] flex items-center justify-between gap-1 text-left cursor-pointer"
                       >
                         <span className="truncate font-semibold text-[#2D241E]">{q.title}</span>
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {q.questRank === 'S' && (
+                            <span className="rounded bg-[#8E2A1A] text-[#FFF] px-1 py-0.5 text-[8.5px] font-bold">
+                              Rank S
+                            </span>
+                          )}
                           <span className="text-[9.5px] font-medium text-[#786655]">
                             Tier {q.dangerTier}
                           </span>

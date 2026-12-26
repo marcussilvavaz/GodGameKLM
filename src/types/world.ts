@@ -896,6 +896,12 @@ export interface GuildQuest {
   captiveAgentId?: string | null;
   /** Fase 5A: vila emissora do contrato */
   villageId?: string;
+  /** v0.40.9: Classificação Rank do contrato (C, B, A, S) */
+  questRank?: 'C' | 'B' | 'A' | 'S';
+  /** v0.40.9: Tipo da entidade alvo para checagem robusta de existência */
+  targetEntityKind?: 'monster' | 'agent' | 'camp' | 'dungeon' | 'structure';
+  /** v0.40.9: Rastreamento persistente de dano real causado ao alvo pela party */
+  partyDealtDamage?: Record<string, boolean>;
 }
 
 export type GuildPartyStatus =
@@ -1117,6 +1123,16 @@ export interface Monster {
   isPortalGuard?: boolean;
   /** v0.40.7: Identificador da vila dona do Campo de Slimes dedicado (orçamento separado de roaming) */
   slimeFieldVillageId?: string;
+  /** v0.40.9: Contagem e identificadores de lacaios do Lich */
+  lichMinionCount?: number;
+  lichRechargeDays?: number;
+  lichLastSpawnDay?: number;
+  lichMinionIds?: string[];
+  /** v0.40.9: Matilha do Lobo Alfa */
+  escortLeaderId?: string;
+  morale?: number;
+  howlCooldown?: number;
+  lastHowlDay?: number;
 }
 
 export interface SlimeFieldState {
@@ -2293,6 +2309,8 @@ export interface WorldState {
   macroDirector?: MacroDirectorState | null;
   activeBossThreat?: ActiveBossThreat | null;
   lastLichDay?: number;
+  /** v0.40.9: Dia em que a primeira vila foi fundada (relógio de 16 dias para o Lich) */
+  firstVillageFoundedDay?: number | null;
   lastNaturalWeatherDay?: number;
   discoveries: DiscoveryState;
   events: WorldEvent[];

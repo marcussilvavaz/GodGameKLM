@@ -2613,6 +2613,14 @@ export function resolveAgentAttackMonster(
     }
 
     monster.hp = Math.max(0, monster.hp - totalDamage);
+    if (attacker.partyId && Array.isArray(world.guildQuests)) {
+      for (const q of world.guildQuests) {
+        if (q.status === 'active' && q.targetId === monster.id && q.assignedPartyId === attacker.partyId) {
+          if (!q.partyDealtDamage) q.partyDealtDamage = {};
+          q.partyDealtDamage[attacker.partyId] = true;
+        }
+      }
+    }
     recordMonsterCombatDamage(world, monster, attacker, totalDamage);
     monster.hitAnimTimer = 0.3;
     monster.aggroTargetId = attacker.id;
@@ -5041,10 +5049,10 @@ function findSlimeFieldSpotNear(
       }
     }
   }
-  // Fallback extremo no centro apenas se todos os anéis com espaçamento mínimo falharem
+  // Fallback com espaçamento mínimo seguro de 42px
   const rx = Math.round(centerX);
   const ry = Math.round(centerY);
-  if (isSlimeFieldSpawnSpotSafe(world, rx, ry, 0)) {
+  if (isSlimeFieldSpawnSpotSafe(world, rx, ry, 42)) {
     return { x: rx, y: ry };
   }
   return null;

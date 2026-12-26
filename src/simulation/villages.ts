@@ -989,6 +989,9 @@ export function foundVillageFromCouple(
   };
 
   world.villages.push(village);
+  if (!world.firstVillageFoundedDay) {
+    world.firstVillageFoundedDay = world.time.totalDays;
+  }
 
   // Acende a fogueira inaugural e garante descoberta do fogo no mundo
   if (!world.discoveries.fire) {
