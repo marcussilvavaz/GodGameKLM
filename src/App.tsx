@@ -1785,16 +1785,15 @@ export default function App() {
   const handleSelectWorldEvent = useCallback(
     (event: WorldEvent) => {
       unlockAudio();
-      clearTargetingState();
-      const target = event.target;
       const world = worldRef.current;
-      const cam = cameraRef.current;
-      if (!target || !world || !cam) return;
-
-      // v0.41.2 (micro-patch): Nunca vaza coordenadas nem desengata seguir ao clicar evento de Nêmesis oculto
-      if (isWorldEventHiddenNemesis(world, event)) {
+      // v0.41.2b (carona): Nunca limpa poder divino/seleção/seguir/câmera ao clicar evento de Nêmesis oculto
+      if (world && isWorldEventHiddenNemesis(world, event)) {
         return;
       }
+      clearTargetingState();
+      const target = event.target;
+      const cam = cameraRef.current;
+      if (!target || !world || !cam) return;
 
       followingRef.current = false;
       setIsFollowing(false);

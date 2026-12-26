@@ -232,12 +232,100 @@ export interface ResolvedGuildQuestTarget {
 }
 
 /**
- * v0.40.9: Resolvedor canônico de alvos de contrato (prepara o sistema Nêmesis da v0.41.0).
+ * Raio canônico de zonas de perigo ("Limpar área de extração" / `dz_*`).
+ * Definido aqui para evitar import circular entre `guild.ts` e `engine.ts`.
+ */
+export const DANGER_ZONE_RADIUS = 260;
+
+/**
+ * v0.41.2b: Reconhece contratos de limpeza de área de extração (`dz_*`),
+ * com retrocompatibilidade total para saves antigos sem `targetEntityKind: 'zone'`.
+ */
+export function isDangerZoneHuntQuest(
+  quest: Pick<GuildQuest, 'kind' | 'targetEntityKind' | 'targetZoneId' | 'targetId'>
+): boolean {
+  if (quest.kind !== 'hunt') return false;
+  if (quest.targetEntityKind === 'zone') return true;
+  if (typeof quest.targetZoneId === 'string' && quest.targetZoneId.startsWith('dz_')) return true;
+  if (typeof quest.targetId === 'string' && quest.targetId.startsWith('dz_')) return true;
+  return false;
+}
+
+export type DangerZoneHostile =
+  | { kind: 'monster'; monster: Monster; x: number; y: number }
+  | { kind: 'agent'; agent: Agent; x: number; y: number };
+
+/**
+ * Lista fechada de hostis elegíveis dentro de `DANGER_ZONE_RADIUS` (260px) de `(quest.targetX, quest.targetY)`.
+ * Nunca depende de `world.dangerZones` existir em memória.
+ */
+export function getDangerZoneHostiles(
+  world: WorldState,
+  quest: Pick<GuildQuest, 'targetX' | 'targetY'>
+): DangerZoneHostile[] {
+  const hostiles: DangerZoneHostile[] = [];
+  const zx = quest.targetX;
+  const zy = quest.targetY;
+  for (const mon of world.monsters ?? []) {
+    if (
+      mon.state !== 'dead' &&
+      mon.hp > 0 &&
+      !mon.dungeonId &&
+      Math.hypot(mon.x - zx, mon.y - zy) <= DANGER_ZONE_RADIUS
+    ) {
+      hostiles.push({ kind: 'monster', monster: mon, x: mon.x, y: mon.y });
+    }
+  }
+  for (const ag of world.agents) {
+    if (
+      ag.alive &&
+      (ag.species === 'goblin' || ag.species === 'bandit') &&
+      !ag.unconscious &&
+      !ag.inDungeonId &&
+      !ag.captiveInStructureId &&
+      !isNemesisHidden(ag, world) &&
+      Math.hypot(ag.x - zx, ag.y - zy) <= DANGER_ZONE_RADIUS
+    ) {
+      hostiles.push({ kind: 'agent', agent: ag, x: ag.x, y: ag.y });
+    }
+  }
+  return hostiles;
+}
+
+export function findNearestDangerZoneHostile(
+  world: WorldState,
+  quest: Pick<GuildQuest, 'targetX' | 'targetY'>,
+  fromX: number,
+  fromY: number
+): DangerZoneHostile | null {
+  const hostiles = getDangerZoneHostiles(world, quest);
+  if (hostiles.length === 0) return null;
+  let best = hostiles[0];
+  let bestDist = Math.hypot(best.x - fromX, best.y - fromY);
+  for (let i = 1; i < hostiles.length; i++) {
+    const h = hostiles[i];
+    const d = Math.hypot(h.x - fromX, h.y - fromY);
+    if (d < bestDist) {
+      best = h;
+      bestDist = d;
+    }
+  }
+  return best;
+}
+
+/**
+ * v0.40.9 / v0.41.2b: Resolvedor canônico de alvos de contrato.
  */
 export function resolveGuildQuestTarget(
   world: WorldState,
   quest: GuildQuest
 ): ResolvedGuildQuestTarget {
+  // v0.41.2b: Contratos de área de extração (`dz_*`) nunca retornam 'dead'/'missing'
+  // (evita expiração prematura em encontros na estrada ou quando a zona já está limpa antes da chegada).
+  if (isDangerZoneHuntQuest(quest)) {
+    return { status: 'alive', x: quest.targetX, y: quest.targetY };
+  }
+
   const kind =
     quest.targetEntityKind ??
     (quest.kind === 'hunt'
@@ -369,6 +457,7 @@ function settleHuntQuestsOnTargetDeath(
 
   for (const quest of quests) {
     if (quest.kind !== 'hunt' || quest.targetId !== target.id) continue;
+    if (isDangerZoneHuntQuest(quest)) continue;
     const expectedKind = quest.targetEntityKind ?? 'monster';
     if (expectedKind !== target.kind) continue;
     if (quest.status === 'completed' || quest.status === 'expired') continue;
@@ -2794,15 +2883,23 @@ export function stepAdventurerParties(
         const c = (world.goblinCamps ?? []).find((cp) => cp.id === quest.targetId);
         if (!c || c.state !== 'active') missionDone = true;
       } else if (quest.kind === 'hunt') {
-        const cleanTargetId = typeof quest.targetId === 'string' ? quest.targetId.trim() : '';
-        if (cleanTargetId) {
-          const resolved = resolveGuildQuestTarget(world, quest);
-          if (resolved.status === 'alive') {
-            // Atualiza coordenadas em tempo real para chefes móveis e Nêmesis
-            quest.targetX = Math.round(resolved.x);
-            quest.targetY = Math.round(resolved.y);
-            party.targetX = quest.targetX;
-            party.targetY = quest.targetY;
+        if (isDangerZoneHuntQuest(quest)) {
+          const leader = consciousMembers[0];
+          if (leader && Math.hypot(leader.x - quest.targetX, leader.y - quest.targetY) <= 120) {
+            if (getDangerZoneHostiles(world, quest).length === 0) {
+              missionDone = true;
+            }
+          }
+        } else {
+          const cleanTargetId = typeof quest.targetId === 'string' ? quest.targetId.trim() : '';
+          if (cleanTargetId) {
+            const resolved = resolveGuildQuestTarget(world, quest);
+            if (resolved.status === 'alive') {
+              // Atualiza coordenadas em tempo real para chefes móveis e Nêmesis
+              quest.targetX = Math.round(resolved.x);
+              quest.targetY = Math.round(resolved.y);
+              party.targetX = quest.targetX;
+              party.targetY = quest.targetY;
           } else if (resolved.status === 'dead') {
             if (quest.hasDealtDamageToTarget) {
               missionDone = true;
@@ -2840,7 +2937,8 @@ export function stepAdventurerParties(
                 mo.hp > 0 &&
                 Math.hypot(mo.x - quest.targetX, mo.y - quest.targetY) <= 220
             );
-            if (!hostilesNear) missionDone = true;
+              if (!hostilesNear) missionDone = true;
+            }
           }
         }
       } else if (quest.kind === 'rescue_captive') {
@@ -3044,6 +3142,20 @@ export function stepAdventurerParties(
       if (missionDone) {
         quest.status = 'completed';
         party.state = 'returning';
+        if (
+          isDangerZoneHuntQuest(quest) &&
+          Array.isArray(world.dangerZones) &&
+          world.dangerZones.length > 0
+        ) {
+          const zoneId = quest.targetZoneId ?? quest.targetId ?? null;
+          world.dangerZones = world.dangerZones.filter(
+            (z) =>
+              !(
+                (zoneId && z.id === zoneId) ||
+                Math.hypot(z.x - quest.targetX, z.y - quest.targetY) <= 120
+              )
+          );
+        }
         if (guildParty) {
           guildParty.status = 'retreating';
           guildParty.fame += quest.dangerTier >= 3 ? 2 : 1;
@@ -3187,18 +3299,87 @@ export function stepAdventurerParties(
       }
     } else if (consciousMembers.length > 0 && quest) {
       // Avanço e engajamento coordenado em campo (blindado pelo partyId guard de engine.ts)
+      const isDangerZoneHunt = isDangerZoneHuntQuest(quest);
+      const isAgentHunt = quest.kind === 'hunt' && quest.targetEntityKind === 'agent';
       let engagedInCombat = false;
       for (const m of consciousMembers) {
         if (m.id === carrierFetchingDownedId) continue;
-        const nearbyMonster = (world.monsters ?? [])
+        let nearbyMonster = (world.monsters ?? [])
           .filter(
             (mon) =>
               mon.state !== 'dead' &&
               mon.hp > 0 &&
+              (!isDangerZoneHunt || !mon.dungeonId) &&
               (Math.hypot(mon.x - m.x, mon.y - m.y) <= 230 ||
-                (quest.targetId && mon.id === quest.targetId && Math.hypot(mon.x - m.x, mon.y - m.y) <= 320))
+                (!isDangerZoneHunt &&
+                  quest.targetId &&
+                  mon.id === quest.targetId &&
+                  Math.hypot(mon.x - m.x, mon.y - m.y) <= 320))
           )
           .sort((a, b) => Math.hypot(a.x - m.x, a.y - m.y) - Math.hypot(b.x - m.x, b.y - m.y))[0];
+
+        const distToTarget = Math.hypot(quest.targetX - m.x, quest.targetY - m.y);
+        // Em resgate próximo à jaula (<= 160px), prioriza correr até a jaula (só engaja goblin se estiver bloqueando corpo-a-corpo <= 48px ou devorando o cativo)
+        const rescueCageRush = quest.kind === 'rescue_captive' && distToTarget <= 160;
+        const goblinEngageRadius = rescueCageRush ? 48 : 210;
+
+        let nearbyGoblin =
+          !nearbyMonster &&
+          (quest.kind === 'clear_camp' ||
+            quest.kind === 'rescue_captive' ||
+            isAgentHunt ||
+            isDangerZoneHunt)
+            ? world.agents
+                .filter((g) => {
+                  if (!g.alive || g.unconscious || isNemesisHidden(g, world)) return false;
+                  if (isDangerZoneHunt && (g.inDungeonId || g.captiveInStructureId)) return false;
+                  if (
+                    isAgentHunt &&
+                    quest.targetId &&
+                    g.id === quest.targetId &&
+                    Math.hypot(g.x - m.x, g.y - m.y) <= 340
+                  ) {
+                    return true;
+                  }
+                  const isEligibleBandit =
+                    g.species === 'bandit' &&
+                    (isAgentHunt ||
+                      (isDangerZoneHunt &&
+                        Math.hypot(g.x - quest.targetX, g.y - quest.targetY) <=
+                          DANGER_ZONE_RADIUS) ||
+                      g.banditState === 'fighting' ||
+                      g.banditState === 'extorting');
+                  if (g.species !== 'goblin' && !isEligibleBandit) return false;
+                  return (
+                    Math.hypot(g.x - m.x, g.y - m.y) <= goblinEngageRadius ||
+                    (rescueCageRush &&
+                      g.actionLabel === 'Devorando prisioneiro' &&
+                      Math.hypot(g.x - m.x, g.y - m.y) <= 135)
+                  );
+                })
+                .sort((a, b) => {
+                  if (isAgentHunt && quest.targetId) {
+                    if (a.id === quest.targetId && b.id !== quest.targetId) return -1;
+                    if (b.id === quest.targetId && a.id !== quest.targetId) return 1;
+                  }
+                  return Math.hypot(a.x - m.x, a.y - m.y) - Math.hypot(b.x - m.x, b.y - m.y);
+                })[0]
+            : undefined;
+
+        // v0.41.2b: Fecha ponto cego da borda da zona (230/210px vs 260px) quando já perto da zona
+        if (
+          isDangerZoneHunt &&
+          !nearbyMonster &&
+          !nearbyGoblin &&
+          distToTarget <= DANGER_ZONE_RADIUS + 200
+        ) {
+          const zoneHostile = findNearestDangerZoneHostile(world, quest, m.x, m.y);
+          if (zoneHostile?.kind === 'monster') {
+            nearbyMonster = zoneHostile.monster;
+          } else if (zoneHostile?.kind === 'agent') {
+            nearbyGoblin = zoneHostile.agent;
+          }
+        }
 
         if (nearbyMonster) {
           engagedInCombat = true;
@@ -3298,43 +3479,6 @@ export function stepAdventurerParties(
           }
           continue;
         }
-
-        const distToTarget = Math.hypot(quest.targetX - m.x, quest.targetY - m.y);
-        // Em resgate próximo à jaula (<= 160px), prioriza correr até a jaula (só engaja goblin se estiver bloqueando corpo-a-corpo <= 48px ou devorando o cativo)
-        const rescueCageRush = quest.kind === 'rescue_captive' && distToTarget <= 160;
-        const goblinEngageRadius = rescueCageRush ? 48 : 210;
-
-        const isAgentHunt = quest.kind === 'hunt' && quest.targetEntityKind === 'agent';
-        const nearbyGoblin =
-          quest.kind === 'clear_camp' || quest.kind === 'rescue_captive' || isAgentHunt
-            ? world.agents
-                .filter(
-                  (g) =>
-                    g.alive &&
-                    !g.unconscious &&
-                    !isNemesisHidden(g, world) &&
-                    ((isAgentHunt &&
-                      quest.targetId &&
-                      g.id === quest.targetId &&
-                      Math.hypot(g.x - m.x, g.y - m.y) <= 340) ||
-                      ((g.species === 'goblin' ||
-                        (g.species === 'bandit' &&
-                          (isAgentHunt ||
-                            g.banditState === 'fighting' ||
-                            g.banditState === 'extorting'))) &&
-                        (Math.hypot(g.x - m.x, g.y - m.y) <= goblinEngageRadius ||
-                          (rescueCageRush &&
-                            g.actionLabel === 'Devorando prisioneiro' &&
-                            Math.hypot(g.x - m.x, g.y - m.y) <= 135))))
-                )
-                .sort((a, b) => {
-                  if (isAgentHunt && quest.targetId) {
-                    if (a.id === quest.targetId && b.id !== quest.targetId) return -1;
-                    if (b.id === quest.targetId && a.id !== quest.targetId) return 1;
-                  }
-                  return Math.hypot(a.x - m.x, a.y - m.y) - Math.hypot(b.x - m.x, b.y - m.y);
-                })[0]
-            : undefined;
 
         if (nearbyGoblin) {
           engagedInCombat = true;

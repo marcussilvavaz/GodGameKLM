@@ -4057,7 +4057,8 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             q.targetEntityKind === 'camp' ||
             q.targetEntityKind === 'dungeon' ||
             q.targetEntityKind === 'resource' ||
-            q.targetEntityKind === 'caravan'
+            q.targetEntityKind === 'caravan' ||
+            q.targetEntityKind === 'zone'
               ? { targetEntityKind: q.targetEntityKind }
               : {}),
             ...(q.hasDealtDamageToTarget ? { hasDealtDamageToTarget: true } : {}),

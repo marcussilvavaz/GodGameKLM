@@ -292,6 +292,7 @@ import {
   updateBanditCampsDaily,
 } from './bandits';
 import {
+  DANGER_ZONE_RADIUS,
   GUILD_LV1_MIN_POPULATION,
   GUILD_LV1_WOOD_COST,
   GUILD_LV2_MIN_POPULATION,
@@ -3272,7 +3273,7 @@ export function chooseNextAction(world: WorldState, agent: Agent, rng: () => num
 }
 
 export const MAX_DANGER_ZONES = 12;
-export const DANGER_ZONE_RADIUS = 260;
+export { DANGER_ZONE_RADIUS };
 
 export function isCombatProfileForRisk(agent: Agent): boolean {
   return (
@@ -3389,6 +3390,8 @@ export function recordDangerZone(
           targetX: zone.x,
           targetY: zone.y,
           targetId: zone.id,
+          targetZoneId: zone.id,
+          targetEntityKind: 'zone',
           rewardCoins: 14 + tier * 6,
           rewardXp: 28 + tier * 12,
           createdDay: totalDays,

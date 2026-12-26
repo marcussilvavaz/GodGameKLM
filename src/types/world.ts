@@ -906,8 +906,8 @@ export interface GuildQuest {
   villageId?: string;
   /** v0.40.9: Rank visual/funcional da missão (S para chefes locais; sem criar escala paralela de patentes) */
   questRank?: 'C' | 'B' | 'A' | 'S';
-  /** v0.40.9: Tipo de entidade alvo para resolução canônica (prepara Nêmesis v0.41.0) */
-  targetEntityKind?: 'monster' | 'agent' | 'camp' | 'dungeon' | 'resource' | 'caravan';
+  /** v0.40.9 / v0.41.2b: Tipo de entidade alvo para resolução canônica (prepara Nêmesis v0.41.0 e zonas dz_*) */
+  targetEntityKind?: 'monster' | 'agent' | 'camp' | 'dungeon' | 'resource' | 'caravan' | 'zone';
   /** v0.40.9: Persistência real de dano causado ao alvo (elimina WeakMap em RAM) */
   hasDealtDamageToTarget?: boolean;
   /** v0.40.9: Contrato de mobilização global contra ameaça de Lich (fora da trava Rank S) */

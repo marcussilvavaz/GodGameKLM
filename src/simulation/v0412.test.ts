@@ -644,9 +644,32 @@ test('v0.41.2-11 (micro-patch): computeSafeRepelStep evita água e bordas com sa
   assert.ok(escapeBorder.y >= MOUNTAIN_BAND_Y + 32);
   assert.ok(escapeBorder.x >= 64 && escapeBorder.x <= world.map.width - 64);
 
-  // 3) Completamente cercado por água -> retorna null sem mover para terreno proibido
+  // 3) Completamente cercado por água (ponto inicial dentro do lago) -> retorna null sem mover para terreno proibido
   world.map.lakes = [{ x: cx, y: cy, rx: 220, ry: 220, rotation: 0 }];
   const trapped = computeSafeRepelStep(world, cx, cy, cx - 60, cy, 32, { waterMargin: 8 });
   assert.equal(trapped, null);
+
+  // 4) Carona v0.41.2b: Ilha seca cercada por água nas 8 direções -> ponto inicial seco e retorno null
+  world.map.lakes = Array.from({ length: 8 }, (_, idx) => {
+    const angle = (idx * Math.PI) / 4;
+    return {
+      x: cx + Math.cos(angle) * 56,
+      y: cy + Math.sin(angle) * 56,
+      rx: 34,
+      ry: 34,
+      rotation: 0,
+    };
+  });
+  assert.equal(isPointInWater(cx, cy, world.map, 0), false, 'criatura deve começar em solo seco');
+  const posBefore = { x: cx, y: cy };
+  const trappedDry = computeSafeRepelStep(world, posBefore.x, posBefore.y, cx - 60, cy, 32, {
+    waterMargin: 8,
+  });
+  assert.equal(trappedDry, null, 'cercado nas 8 direções a partir de solo seco deve retornar null');
+  assert.equal(
+    isPointInWater(posBefore.x, posBefore.y, world.map, 0),
+    false,
+    'posição original em solo seco deve permanecer intacta'
+  );
 });
 
