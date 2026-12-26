@@ -37,6 +37,12 @@ import {
   tryWarriorGapCloserCharge,
 } from './combat';
 import { resolveAgentVsAgentAttack } from './goblins';
+import {
+  getNemesisSpeedMultiplier,
+  isNemesisHidden,
+  recordNemesisDeed,
+  shouldNemesisRetreatEarly,
+} from './nemesis';
 import { updateVillageProfessions } from './professions';
 import { getAgentVillage } from './villages';
 import { dropNpcPreservedValuablesOnDeath, spawnLootPouch } from './monsters';
@@ -578,8 +584,24 @@ export function updateBanditCampsDaily(
       world.lastBanditRespawnDay = today;
       // Remove tendas abandonadas do acampamento destruído/dissolvido
       world.structures = world.structures.filter((s) => !(s.kind === 'bandit_tent' && s.villageId === camp.id));
+      let shieldedNemesisName: string | null = null;
       for (const lone of alive) {
         clearBanditTransientState(lone);
+        if (lone.nemesis) {
+          // v0.41.0: Nêmesis sobrevivente solitário vira foragido vivo (acampamento ainda dissolve)
+          lone.banditCampId = undefined;
+          lone.villageId = '';
+          lone.homeId = null;
+          lone.banditState = 'patrolling';
+          lone.action = 'wandering';
+          lone.actionLabel = 'Foragido errante';
+          lone.targetPos = null;
+          lone.targetId = null;
+          lone.nemesis.fugitive = true;
+          lone.nemesis.lastCampName = camp.name;
+          shieldedNemesisName = `${lone.name}, ${lone.nemesis.epithet}`;
+          continue;
+        }
         dropNpcPreservedValuablesOnDeath(lone, world);
         lone.alive = false;
         lone.vx = 0;
@@ -587,9 +609,11 @@ export function updateBanditCampsDaily(
       }
       emitEvent?.(
         'raid',
-        alive.length === 1
-          ? `Sem forças para manter o bando, o último sobrevivente do ${camp.name} abandonou o acampamento e fugiu da região.`
-          : `O ${camp.name} foi desmantelado e seus salteadores fugiram da região!`,
+        shieldedNemesisName
+          ? `O ${camp.name} foi dissolvido, mas ${shieldedNemesisName} escapou e vaga como foragido!`
+          : alive.length === 1
+            ? `Sem forças para manter o bando, o último sobrevivente do ${camp.name} abandonou o acampamento e fugiu da região.`
+            : `O ${camp.name} foi desmantelado e seus salteadores fugiram da região!`,
         {
           x: camp.centerX,
           y: camp.centerY,
@@ -601,8 +625,42 @@ export function updateBanditCampsDaily(
       if (camp.initialBandSize > alive.length) {
         camp.initialBandSize = alive.length;
       }
+      // v0.41.0: Sucessão do Líder Bandido (cooldown de 2 dias após morte do líder)
+      const visibleAlive = alive.filter((b) => !isNemesisHidden(b, world));
+      const hasLivingLeader = visibleAlive.some((b) => b.banditRole === 'leader');
+      const leaderCooldownReady =
+        camp.lastLeaderDeathDay == null || today - camp.lastLeaderDeathDay >= 2;
+      if (!hasLivingLeader && leaderCooldownReady && visibleAlive.length >= 2) {
+        const successor = [...visibleAlive].sort((a, b) => {
+          const notDiff = (b.nemesis?.notoriety ?? 0) - (a.nemesis?.notoriety ?? 0);
+          if (notDiff !== 0) return notDiff;
+          const lvlDiff = (b.level ?? 1) - (a.level ?? 1);
+          if (lvlDiff !== 0) return lvlDiff;
+          const xpDiff = (b.xp ?? 0) - (a.xp ?? 0);
+          if (xpDiff !== 0) return xpDiff;
+          return a.id.localeCompare(b.id);
+        })[0];
+        if (successor) {
+          const prevMax = successor.maxHp;
+          successor.banditRole = 'leader';
+          successor.stats = {
+            vig: Math.max(successor.stats.vig, 12),
+            agi: Math.max(successor.stats.agi, 10),
+            ast: Math.max(successor.stats.ast, 10),
+            cor: Math.max(successor.stats.cor, 11),
+          };
+          successor.maxHp = Math.max(prevMax, computeAgentMaxHp(successor) + 4);
+          successor.hp = Math.min(successor.maxHp, successor.hp + Math.max(0, successor.maxHp - prevMax));
+          syncAgentHealthPct(successor);
+          emitEvent?.(
+            'raid',
+            `${successor.name} assumiu o comando do ${camp.name} como novo Líder Bandido!`,
+            { x: successor.x, y: successor.y }
+          );
+        }
+      }
       // Recuperação leve de HP no acampamento durante a virada do dia
-      for (const b of alive) {
+      for (const b of visibleAlive) {
         if (b.hp < b.maxHp) {
           b.hp = Math.min(b.maxHp, b.hp + Math.ceil(b.maxHp * 0.25));
           syncAgentHealthPct(b);
@@ -759,11 +817,10 @@ export function tryMigrateNomadicBanditCamp(
   return true;
 }
 
-const handledDefeatedBanditIdsFallback = new Set<string>();
-
 /**
  * Drop ao derrotar bandido por humano/caravana: gera loot_pouch com moedas e ~15% de chance de Mapa Rasgado.
- * Idempotente por ID persistido no acampamento (sobrevive a save/reload) e limpa o acampamento caso este fosse o último salteador vivo.
+ * Idempotente por flag persistida no agente (`lootDroppedOnDeath`) e no acampamento (sobrevive a save/reload),
+ * sem `Set` em RAM, e limpa o acampamento caso este fosse o último salteador vivo.
  */
 export function handleBanditDefeatedByHuman(
   world: WorldState,
@@ -777,13 +834,15 @@ export function handleBanditDefeatedByHuman(
       ? world.banditCamps.find((c) => c.id === bandit.banditCampId) ?? null
       : null;
   if (!forceTornMap) {
-    if (campForGuard?.defeatedBanditIds?.includes(bandit.id)) {
+    if (bandit.lootDroppedOnDeath) {
       return;
     }
-    if (!campForGuard && handledDefeatedBanditIdsFallback.has(bandit.id)) {
+    if (campForGuard?.defeatedBanditIds?.includes(bandit.id)) {
+      bandit.lootDroppedOnDeath = true;
       return;
     }
   }
+  bandit.lootDroppedOnDeath = true;
   if (campForGuard) {
     if (!Array.isArray(campForGuard.defeatedBanditIds)) {
       campForGuard.defeatedBanditIds = [];
@@ -791,8 +850,9 @@ export function handleBanditDefeatedByHuman(
     if (!campForGuard.defeatedBanditIds.includes(bandit.id)) {
       campForGuard.defeatedBanditIds.push(bandit.id);
     }
-  } else {
-    handledDefeatedBanditIdsFallback.add(bandit.id);
+    if (bandit.banditRole === 'leader') {
+      campForGuard.lastLeaderDeathDay = world.time.totalDays;
+    }
   }
 
   const dropTornMap = forceTornMap || rng() < BANDIT_TORN_MAP_DROP_CHANCE;
@@ -842,6 +902,7 @@ export function revealSectorWithTornMap(world: WorldState, rng: () => number): b
  * Avalia se um bandido deve entrar em recuo tático (perda >= 50% do bando).
  */
 export function shouldBanditRetreat(world: WorldState, bandit: Agent): boolean {
+  if (shouldNemesisRetreatEarly(world, bandit)) return true;
   if (!bandit.banditCampId) return bandit.hp <= bandit.maxHp * 0.25;
   const camp = (world.banditCamps ?? []).find((c) => c.id === bandit.banditCampId);
   const aliveCount = getBanditsOfCamp(world, bandit.banditCampId, true).length;
@@ -980,13 +1041,16 @@ export function tryBanditAmbushCaravan(
     (a) =>
       a.alive &&
       a.species === 'bandit' &&
+      !isNemesisHidden(a, world) &&
       a.banditState !== 'retreating' &&
       Math.hypot(a.x - caravanX, a.y - caravanY) <= 580
   );
   const chosen =
     nearbyBandits.length > 0
       ? nearbyBandits.slice(0, 3)
-      : getBanditsOfCamp(world, activeCamps[0].id, true).slice(0, 2);
+      : getBanditsOfCamp(world, activeCamps[0].id, true)
+          .filter((a) => !isNemesisHidden(a, world))
+          .slice(0, 2);
 
   if (chosen.length === 0) return null;
 
@@ -1035,6 +1099,13 @@ export function tryBanditAmbushCaravan(
       camp.plunder += demandedToll;
       camp.lastExtortDay = world.time.totalDays;
     }
+    recordNemesisDeed(
+      world,
+      chosen[0],
+      'caravan_raid',
+      `Extorquiu ${demandedToll} moedas da Caravana Comercial na estrada`,
+      createRng(world.seed + world.time.totalDays * 41 + world.nextId)
+    );
     for (const b of chosen) {
       b.banditExtortCooldownUntilDay = world.time.totalDays + 1;
       b.banditState = 'retreating';
@@ -1062,7 +1133,14 @@ function moveBanditToward(world: WorldState, bandit: Agent, tx: number, ty: numb
     bandit.vy = 0;
     return;
   }
-  moveEntityTowardWithBridge(bandit, tx, ty, speed, dt, world);
+  moveEntityTowardWithBridge(
+    bandit,
+    tx,
+    ty,
+    speed * getNemesisSpeedMultiplier(bandit),
+    dt,
+    world
+  );
 }
 
 function maybeEmitBanditFlavorSpeech(
@@ -1122,7 +1200,9 @@ export function stepBanditWorld(
   onHumanDamaged?: (victim: Agent, attacker: Agent) => void
 ): void {
   if (!getWorldRules(world).banditsEnabled) return;
-  const activeBandits = world.agents.filter((a) => a.alive && a.species === 'bandit');
+  const activeBandits = world.agents.filter(
+    (a) => a.alive && a.species === 'bandit' && !isNemesisHidden(a, world)
+  );
   if (activeBandits.length === 0) return;
 
   const nowSec = world.elapsedRealSeconds ?? 0;
@@ -1566,6 +1646,15 @@ export function stepBanditWorld(
           bandit.targetId = null;
           bandit.targetPos = null;
           const preservedLabel = preserved.equippedCrafted?.name ?? preserved.equippedRelic?.name;
+          if (preservedLabel) {
+            recordNemesisDeed(
+              world,
+              bandit,
+              'relic_loot',
+              `Saqueou ${preservedLabel} nos caminhos da fronteira`,
+              rng
+            );
+          }
           pushCombatTextCue(world, {
             x: nearestPouch.x,
             y: nearestPouch.y - 20,

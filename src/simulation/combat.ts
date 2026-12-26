@@ -943,11 +943,15 @@ export function reviveOrHealAgent(
     agent.deathSaves = null;
     agent.downedByLabel = null;
     agent.downedByAgentId = null;
+    agent.lastAttackerId = null;
     if (agent.action === 'unconscious') {
       agent.action = options?.reviveAction ?? 'wandering';
       agent.actionLabel = options?.reviveActionLabel ?? 'Recobrando forças';
     }
     return { healed, wokeFromUnconscious: true };
+  }
+  if (!wasUnconscious && !agent.captiveInStructureId && agent.hp >= agent.maxHp * 0.9) {
+    agent.lastAttackerId = null;
   }
   return { healed, wokeFromUnconscious: false };
 }

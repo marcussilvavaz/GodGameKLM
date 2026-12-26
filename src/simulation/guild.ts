@@ -53,6 +53,7 @@ import {
   spawnLootPouch,
 } from './monsters';
 import { resolveAgentVsAgentAttack } from './goblins';
+import { isNemesisHidden } from './nemesis';
 import { ensureAgentEquipment } from './economy';
 import { ensureAgentBag, MAX_AGENT_POTIONS } from './inventory';
 import { syncAgentEquipmentSlots } from './equipmentSets';
@@ -294,9 +295,13 @@ export function resolveGuildQuestTarget(
       y: car.y,
     };
   }
-  if (kind === 'agent' && quest.targetId) {
-    const ag = world.agents.find((a) => a.id === quest.targetId);
-    if (!ag) return { status: 'missing', x: quest.targetX, y: quest.targetY };
+  if (kind === 'agent') {
+    const cleanTargetId = typeof quest.targetId === 'string' ? quest.targetId.trim() : '';
+    if (!cleanTargetId) return { status: 'missing', x: quest.targetX, y: quest.targetY };
+    const ag = world.agents.find((a) => a.id === cleanTargetId);
+    if (!ag || isNemesisHidden(ag, world)) {
+      return { status: 'missing', x: quest.targetX, y: quest.targetY };
+    }
     return { status: ag.alive ? 'alive' : 'dead', x: ag.x, y: ag.y };
   }
   return { status: 'missing', x: quest.targetX, y: quest.targetY };
@@ -330,20 +335,22 @@ function isQuestLockedByLivingReturnParty(world: WorldState, questId: string): b
 }
 
 /**
- * v0.40.9: Liquida contratos hunt/Rank S/crise quando o alvo morre (idempotente, sem WeakMap).
- * Exige dano real (`hasDealtDamageToTarget === true`) para pagar recompensa; sem dano fecha como
- * `expired` sem recompensa e sem penalizar defeatMarks/questsFailed.
+ * v0.40.9 / v0.41.0: Liquida contratos hunt/Rank S/crise/Nêmesis quando o alvo (monstro ou agente)
+ * morre (idempotente, sem WeakMap). Exige dano real (`hasDealtDamageToTarget === true`) para pagar
+ * recompensa; sem dano fecha como `expired` sem recompensa e sem penalizar defeatMarks/questsFailed.
  */
-export function settleHuntQuestsOnMonsterDeath(
+function settleHuntQuestsOnTargetDeath(
   world: WorldState,
-  monster: Monster,
+  target: { id: string; kind: 'monster' | 'agent'; x: number; y: number },
   emitEvent?: GuildEventEmitter
 ): void {
   const quests = world.guildQuests;
   if (!quests || quests.length === 0) return;
 
   for (const quest of quests) {
-    if (quest.kind !== 'hunt' || quest.targetId !== monster.id) continue;
+    if (quest.kind !== 'hunt' || quest.targetId !== target.id) continue;
+    const expectedKind = quest.targetEntityKind ?? 'monster';
+    if (expectedKind !== target.kind) continue;
     if (quest.status === 'completed' || quest.status === 'expired') continue;
 
     if (quest.status === 'open') {
@@ -398,9 +405,9 @@ export function settleHuntQuestsOnMonsterDeath(
         `Contrato "${quest.title}" concluído pelo ${guildParty ? guildParty.name : 'grupo da Guilda'}!`,
         {
           agentId: recipients[0]?.id,
-          monsterId: monster.id,
-          x: monster.x,
-          y: monster.y,
+          ...(target.kind === 'monster' ? { monsterId: target.id } : {}),
+          x: target.x,
+          y: target.y,
         }
       );
     } else {
@@ -420,6 +427,30 @@ export function settleHuntQuestsOnMonsterDeath(
       }
     }
   }
+}
+
+export function settleHuntQuestsOnMonsterDeath(
+  world: WorldState,
+  monster: Monster,
+  emitEvent?: GuildEventEmitter
+): void {
+  settleHuntQuestsOnTargetDeath(
+    world,
+    { id: monster.id, kind: 'monster', x: monster.x, y: monster.y },
+    emitEvent
+  );
+}
+
+export function settleHuntQuestsOnAgentDeath(
+  world: WorldState,
+  agent: Agent,
+  emitEvent?: GuildEventEmitter
+): void {
+  settleHuntQuestsOnTargetDeath(
+    world,
+    { id: agent.id, kind: 'agent', x: agent.x, y: agent.y },
+    emitEvent
+  );
 }
 
 const GUILD_GATHER_TIMEOUT_SEC = 25;
@@ -1144,6 +1175,49 @@ export function refreshGuildQuestBoard(
       world.guildQuests.push(q);
       existingKinds.add('hunt');
       existingTargets.add(boss.id);
+    }
+
+    // v0.41.0: Contratos de recompensa contra Nêmesis vivos e visíveis (escala Rank B -> A -> S; Nêmesis Rank S segue elegibilidade normal)
+    const activeNemeses = world.agents
+      .filter(
+        (a) =>
+          a.alive &&
+          (a.species === 'goblin' || a.species === 'bandit') &&
+          Boolean(a.nemesis) &&
+          !isNemesisHidden(a, world) &&
+          !existingTargets.has(a.id)
+      )
+      .sort((a, b) => (b.nemesis?.notoriety ?? 0) - (a.nemesis?.notoriety ?? 0));
+    for (const nem of activeNemeses) {
+      if (nonPlayerCount() >= maxBoardQuests + 1) break;
+      const np = nem.nemesis!;
+      const isRankS = np.rank >= 3 || np.notoriety >= 6 || Boolean(np.scarred);
+      const isRankA = !isRankS && (np.rank >= 2 || np.notoriety >= 3);
+      const questRank: GuildQuest['questRank'] = isRankS ? 'S' : isRankA ? 'A' : 'B';
+      const dangerTier = isRankS ? 4 : isRankA ? 3 : 2;
+      const scarBonusCoins = np.scarred ? 12 : 0;
+      const scarBonusXp = np.scarred ? 25 : 0;
+      const q: GuildQuest = {
+        id: `quest_${world.nextId++}`,
+        villageId: guildVillageId,
+        kind: 'hunt',
+        title: `${np.scarred ? 'Recompensa (Retornado)' : 'Caçada a Nêmesis'}: ${nem.name}, ${np.epithet}`,
+        dangerTier,
+        questRank,
+        targetEntityKind: 'agent',
+        targetX: Math.round(nem.x),
+        targetY: Math.round(nem.y),
+        targetId: nem.id,
+        rewardCoins: (isRankS ? 48 : isRankA ? 34 : 24) + scarBonusCoins,
+        rewardXp: (isRankS ? 110 : isRankA ? 75 : 52) + scarBonusXp,
+        createdDay: world.time.totalDays,
+        expiresDay: world.time.totalDays + 9,
+        status: 'open',
+        source: 'board',
+      };
+      world.guildQuests.push(q);
+      existingKinds.add('hunt');
+      existingTargets.add(nem.id);
     }
 
     // 1. Contrato prioritário de resgate se houver cativa em cativeiro goblin
@@ -2633,10 +2707,11 @@ export function stepAdventurerParties(
         const c = (world.goblinCamps ?? []).find((cp) => cp.id === quest.targetId);
         if (!c || c.state !== 'active') missionDone = true;
       } else if (quest.kind === 'hunt') {
-        if (quest.targetId) {
+        const cleanTargetId = typeof quest.targetId === 'string' ? quest.targetId.trim() : '';
+        if (cleanTargetId) {
           const resolved = resolveGuildQuestTarget(world, quest);
           if (resolved.status === 'alive') {
-            // Atualiza coordenadas em tempo real para chefes móveis (Dragão, Golem, Rei Slime, Lich)
+            // Atualiza coordenadas em tempo real para chefes móveis e Nêmesis
             quest.targetX = Math.round(resolved.x);
             quest.targetY = Math.round(resolved.y);
             party.targetX = quest.targetX;
@@ -2653,7 +2728,7 @@ export function stepAdventurerParties(
               if (guildParty) guildParty.status = 'retreating';
             }
           } else {
-            // 'missing': fecha como expired sem recompensa e sem penalizar defeatMarks/questsFailed
+            // 'missing' (inclui Nêmesis oculto após Cheated Death): fecha como expired sem recompensa/penalidade
             quest.status = 'expired';
             quest.assignedPartyId = null;
             party.state = 'returning';
@@ -2661,6 +2736,14 @@ export function stepAdventurerParties(
             clearPartyTravelProgress(world, party.id);
             if (guildParty) guildParty.status = 'retreating';
           }
+        } else if (quest.questRank === 'S' || quest.targetEntityKind === 'agent') {
+          // Carona v0.40.9: contrato Rank S ou de agente sem targetId válido nunca cai em caça de área
+          quest.status = 'expired';
+          quest.assignedPartyId = null;
+          party.state = 'returning';
+          party.retreatReason = 'alvo inválido ou desaparecido';
+          clearPartyTravelProgress(world, party.id);
+          if (guildParty) guildParty.status = 'retreating';
         } else {
           const leader = consciousMembers[0];
           if (leader && Math.hypot(leader.x - quest.targetX, leader.y - quest.targetY) <= 105) {
@@ -3134,22 +3217,36 @@ export function stepAdventurerParties(
         const rescueCageRush = quest.kind === 'rescue_captive' && distToTarget <= 160;
         const goblinEngageRadius = rescueCageRush ? 48 : 210;
 
+        const isAgentHunt = quest.kind === 'hunt' && quest.targetEntityKind === 'agent';
         const nearbyGoblin =
-          quest.kind === 'clear_camp' || quest.kind === 'rescue_captive'
+          quest.kind === 'clear_camp' || quest.kind === 'rescue_captive' || isAgentHunt
             ? world.agents
                 .filter(
                   (g) =>
                     g.alive &&
-                    (g.species === 'goblin' ||
-                      (g.species === 'bandit' &&
-                        (g.banditState === 'fighting' || g.banditState === 'extorting'))) &&
                     !g.unconscious &&
-                    (Math.hypot(g.x - m.x, g.y - m.y) <= goblinEngageRadius ||
-                      (rescueCageRush &&
-                        g.actionLabel === 'Devorando prisioneiro' &&
-                        Math.hypot(g.x - m.x, g.y - m.y) <= 135))
+                    !isNemesisHidden(g, world) &&
+                    ((isAgentHunt &&
+                      quest.targetId &&
+                      g.id === quest.targetId &&
+                      Math.hypot(g.x - m.x, g.y - m.y) <= 340) ||
+                      ((g.species === 'goblin' ||
+                        (g.species === 'bandit' &&
+                          (isAgentHunt ||
+                            g.banditState === 'fighting' ||
+                            g.banditState === 'extorting'))) &&
+                        (Math.hypot(g.x - m.x, g.y - m.y) <= goblinEngageRadius ||
+                          (rescueCageRush &&
+                            g.actionLabel === 'Devorando prisioneiro' &&
+                            Math.hypot(g.x - m.x, g.y - m.y) <= 135))))
                 )
-                .sort((a, b) => Math.hypot(a.x - m.x, a.y - m.y) - Math.hypot(b.x - m.x, b.y - m.y))[0]
+                .sort((a, b) => {
+                  if (isAgentHunt && quest.targetId) {
+                    if (a.id === quest.targetId && b.id !== quest.targetId) return -1;
+                    if (b.id === quest.targetId && a.id !== quest.targetId) return 1;
+                  }
+                  return Math.hypot(a.x - m.x, a.y - m.y) - Math.hypot(b.x - m.x, b.y - m.y);
+                })[0]
             : undefined;
 
         if (nearbyGoblin) {

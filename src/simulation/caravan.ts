@@ -38,6 +38,12 @@ import { getAgentVillage } from './villages';
 import { applyCraftedItemToAgent, createMonsterEntity, handleMonsterDefeated } from './monsters';
 import { formAdventurerParty } from './guild';
 import { handleBanditDefeatedByHuman, tryBanditAmbushCaravan } from './bandits';
+import {
+  getNemesisCombatModifiers,
+  isNemesisHidden,
+  recordNemesisDeed,
+  tryTriggerNemesisCheatedDeath,
+} from './nemesis';
 import { getTreasurerCaravanModifiers } from './council';
 import { getWorldRules } from './worldRules';
 
@@ -1670,12 +1676,14 @@ export function stepMerchantCaravan(
         g.alive &&
         g.species === 'goblin' &&
         !g.inDungeonId &&
+        !isNemesisHidden(g, world) &&
         Math.hypot(g.x - caravan.x, g.y - caravan.y) <= 260
     );
     const nearbyBandits = world.agents.filter(
       (b) =>
         b.alive &&
         b.species === 'bandit' &&
+        !isNemesisHidden(b, world) &&
         b.banditState !== 'retreating' &&
         Math.hypot(b.x - caravan.x, b.y - caravan.y) <= 260
     );
@@ -1732,16 +1740,32 @@ export function stepMerchantCaravan(
         );
         if (engagingBandits[0]) {
           const b = engagingBandits[0];
-          applyAgentHpDelta(b, -defenseDmg, hasActiveEscort ? 0 : 1);
+          const nemMods = getNemesisCombatModifiers(null, b, world, {
+            isRanged: true,
+            isMagic: false,
+          });
+          const effectiveDefenseDmg = Math.max(
+            1,
+            defenseDmg + nemMods.extraIncomingDamage - nemMods.flatDamageReductionBonus
+          );
+          applyAgentHpDelta(b, -effectiveDefenseDmg, hasActiveEscort ? 0 : 1);
           caravan.travelerFacing = b.x >= caravan.x ? 1 : -1;
           if (b.hp <= 0) {
-            b.alive = false;
-            b.vx = 0;
-            b.vy = 0;
-            handleBanditDefeatedByHuman(world, b, ambushRng, false, (t, msg, tgt) =>
-              emitEvent?.(t, msg, tgt)
-            );
-            handleAgentLoss(b, world, (t, msg, tgt) => emitEvent?.(t, msg, tgt));
+            const cheated = tryTriggerNemesisCheatedDeath(b, world, ambushRng, {
+              emitEvent: (t, msg, tgt) => emitEvent?.(t, msg, tgt),
+            });
+            if (!cheated) {
+              b.alive = false;
+              b.vx = 0;
+              b.vy = 0;
+              handleBanditDefeatedByHuman(world, b, ambushRng, false, (t, msg, tgt) =>
+                emitEvent?.(t, msg, tgt)
+              );
+              handleAgentLoss(b, world, (t, msg, tgt) => emitEvent?.(t, msg, tgt), {
+                deathCause: 'combat',
+                rng: ambushRng,
+              });
+            }
           }
         } else if (engagingMonsters[0]) {
           const mon = engagingMonsters[0];
@@ -1754,19 +1778,46 @@ export function stepMerchantCaravan(
           }
         } else if (engagingGoblins[0]) {
           const gob = engagingGoblins[0];
-          applyAgentHpDelta(gob, -defenseDmg, hasActiveEscort ? 0 : 1);
+          const nemMods = getNemesisCombatModifiers(null, gob, world, {
+            isRanged: true,
+            isMagic: false,
+          });
+          const effectiveDefenseDmg = Math.max(
+            1,
+            defenseDmg + nemMods.extraIncomingDamage - nemMods.flatDamageReductionBonus
+          );
+          applyAgentHpDelta(gob, -effectiveDefenseDmg, hasActiveEscort ? 0 : 1);
           caravan.travelerFacing = gob.x >= caravan.x ? 1 : -1;
           if (gob.hp <= 0) {
-            gob.alive = false;
-            gob.vx = 0;
-            gob.vy = 0;
-            handleAgentLoss(gob, world, (t, msg, tgt) => emitEvent?.(t, msg, tgt));
+            const cheated = tryTriggerNemesisCheatedDeath(gob, world, ambushRng, {
+              emitEvent: (t, msg, tgt) => emitEvent?.(t, msg, tgt),
+            });
+            if (!cheated) {
+              gob.alive = false;
+              gob.vx = 0;
+              gob.vy = 0;
+              handleAgentLoss(gob, world, (t, msg, tgt) => emitEvent?.(t, msg, tgt), {
+                deathCause: 'combat',
+                rng: ambushRng,
+              });
+            }
           }
         }
         if (caravan.travelerHp <= 0) {
           caravan.travelerAlive = false;
           caravan.ambushActive = false;
           caravanAmbushTimerByRef.delete(caravan);
+          const leadRaider = engagingBandits[0] ?? engagingGoblins[0];
+          if (leadRaider && leadRaider.alive && !isNemesisHidden(leadRaider, world)) {
+            recordNemesisDeed(
+              world,
+              leadRaider,
+              'caravan_raid',
+              `Saqueou a Caravana de ${caravan.merchantName} na Estrada Comercial`,
+              ambushRng,
+              (t, msg, tgt) => emitEvent?.(t, msg, tgt)
+            );
+          }
           emitEvent?.(
             'death',
             `${caravan.merchantName} caiu em uma emboscada na Estrada Comercial! A carroça ficou parada na estrada.`,

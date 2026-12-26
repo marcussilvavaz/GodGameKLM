@@ -33,7 +33,9 @@ import {
   detachAgentFromParty,
   handleGuildPartyMemberLoss,
   resolveEquipmentInheritance,
+  settleHuntQuestsOnAgentDeath,
 } from './guild';
+import { creditNemesisHumanKill } from './nemesis';
 import { recordDeceasedInMemorial } from './settlement6A';
 import { areVillagesAllied, areVillagesAtWar, getOrCreateDiplomaticRelation } from './diplomacy';
 import { getAgentRace } from './races';
@@ -1518,10 +1520,22 @@ export function updateSocialLife(
  * Reação emocional real à perda de um ente querido (parceiro, pai/mãe, filho ou grande amigo):
  * concede o traço adquirido `Luto` e registra no Diário Vivo.
  */
+export type AgentDeathCause =
+  | 'combat'
+  | 'downed'
+  | 'captive'
+  | 'natural'
+  | 'starvation'
+  | 'disease'
+  | 'monster'
+  | 'animal'
+  | 'divine';
+
 export function handleAgentLoss(
   deceased: Agent,
   world: WorldState,
-  emitEvent?: ClanEventEmitter
+  emitEvent?: ClanEventEmitter,
+  options?: { deathCause?: AgentDeathCause; rng?: () => number }
 ): void {
   if (deceased.deathYear === undefined) {
     deceased.deathYear = world.time.year;
@@ -1567,6 +1581,33 @@ export function handleAgentLoss(
   handleClanSuccession(deceased, world, emitEvent);
   handleCouncilMemberDeath(deceased, world, emitEvent);
   if (deceased.species === 'human') {
+    // v0.41.0: Crédito limpo de abate tardio Nêmesis (NUNCA em velhice, fome, doença, monstro, animal ou divino)
+    const cause = options?.deathCause;
+    const isLegitCombatCause =
+      cause === 'combat' ||
+      cause === 'downed' ||
+      cause === 'captive' ||
+      (cause === undefined &&
+        deceased.age < deceased.maxAge &&
+        !(deceased.needs.hunger >= 95 && !deceased.downedByLabel) &&
+        (!deceased.condition || deceased.condition.kind === 'wound_severe'));
+    if (isLegitCombatCause && deceased.lastAttackerId) {
+      const attackerId = deceased.lastAttackerId;
+      deceased.lastAttackerId = null;
+      const killer = world.agents.find((ag) => ag.id === attackerId && ag.alive);
+      if (killer && (killer.species === 'goblin' || killer.species === 'bandit')) {
+        creditNemesisHumanKill(
+          world,
+          killer,
+          deceased,
+          options?.rng ?? Math.random,
+          (type, msg, target) => emitEvent?.(type, msg, target)
+        );
+      }
+    } else {
+      deceased.lastAttackerId = null;
+    }
+
     const lossReason = deceased.downedByLabel
       ? `baixa contra ${deceased.downedByLabel}`
       : 'baixa em serviço';
@@ -1577,6 +1618,13 @@ export function handleAgentLoss(
       protected: wasClanLeader || wasProtagonist,
     });
   } else if (deceased.species === 'goblin' || deceased.species === 'bandit') {
+    if (deceased.nemesis) {
+      if (deceased.nemesis.deathDay == null) {
+        deceased.nemesis.deathDay = world.time.totalDays;
+      }
+      deceased.nemesis.hiddenUntilDay = undefined;
+    }
+    settleHuntQuestsOnAgentDeath(world, deceased, emitEvent);
     dropNpcPreservedValuablesOnDeath(deceased, world);
   }
 

@@ -101,6 +101,11 @@ import {
   stepWildernessWarEncounters,
 } from './warfareEthics';
 import {
+  getProtectedRecentDeadNemesisIds,
+  isNemesisHidden,
+  updateNemesisDaily,
+} from './nemesis';
+import {
   getRaceForgeSpeedMultiplier,
   getRaceGatherBonus,
   resetRelentlessEndurance,
@@ -862,14 +867,15 @@ export function pruneWorldHistoryDaily(world: WorldState): {
     }
   }
 
-  // Poda de agentes mortos em world.agents preservando corpos ativos, Protagonistas e parentes diretos de vivos
+  // Poda de agentes mortos em world.agents preservando corpos ativos, Protagonistas, Nêmesis recentes e parentes diretos de vivos
   const activeCorpseEntityIds = new Set((world.corpses ?? []).map((c) => c.entityId));
+  const protectedDeadNemesisIds = getProtectedRecentDeadNemesisIds(world);
   const beforeAgents = world.agents.length;
   world.agents = world.agents.filter((a) => {
     if (a.alive) return true;
     if (protagonistSet.has(a.id) || a.isProtagonist) return true;
     if (a.species === 'goblin' || a.species === 'bandit') {
-      return activeCorpseEntityIds.has(a.id);
+      return activeCorpseEntityIds.has(a.id) || protectedDeadNemesisIds.has(a.id);
     }
     if (livingKinIds.has(a.id)) return true;
     const yearsDead = world.time.year - (a.deathYear ?? 1);
@@ -2329,7 +2335,14 @@ function findImmediateHostileThreatNear(
   let bestDist = radius;
 
   for (const other of world.agents) {
-    if (!other.alive || other.unconscious || other.isInsideHouse || other.inDungeonId || other.id === agent.id) {
+    if (
+      !other.alive ||
+      other.unconscious ||
+      other.isInsideHouse ||
+      other.inDungeonId ||
+      other.id === agent.id ||
+      isNemesisHidden(other, world)
+    ) {
       continue;
     }
     const isHostileGoblin =
@@ -3768,6 +3781,12 @@ function stepUnsettledAgent(
         x: agent.x,
         y: agent.y,
       });
+      handleAgentLoss(
+        agent,
+        world,
+        (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+        { deathCause: 'downed', rng }
+      );
       pushWorldEvent(world, 'death', `${agent.name} tombou nos ermos sem conseguir se reerguer.`, {
         agentId: agent.id,
         x: agent.x,
@@ -4084,8 +4103,11 @@ function updateAgent(
         'death',
         `${agent.name} sucumbiu aos ferimentos (${cause}).`
       );
-      handleAgentLoss(agent, world, (type, msg, target, crest) =>
-        pushWorldEvent(world, type, msg, target, crest)
+      handleAgentLoss(
+        agent,
+        world,
+        (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+        { deathCause: 'downed', rng }
       );
       handleGuildPartyMemberLoss(world, agent.id, cause, (type, msg, target) =>
         pushWorldEvent(world, type, msg, target)
@@ -4330,8 +4352,11 @@ function updateAgent(
       'death',
       `${agent.name} descansou em paz aos ${Math.floor(agent.age)} anos.`
     );
-    handleAgentLoss(agent, world, (type, msg, target, crest) =>
-      pushWorldEvent(world, type, msg, target, crest)
+    handleAgentLoss(
+      agent,
+      world,
+      (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+      { deathCause: 'natural', rng }
     );
     handleGuildPartyMemberLoss(world, agent.id, 'velhice', (type, msg, target) =>
       pushWorldEvent(world, type, msg, target)
@@ -4397,8 +4422,19 @@ function updateAgent(
       'death',
       `${agent.name} faleceu de ${deathCause} aos ${Math.floor(agent.age)} anos.`
     );
-    handleAgentLoss(agent, world, (type, msg, target, crest) =>
-      pushWorldEvent(world, type, msg, target, crest)
+    handleAgentLoss(
+      agent,
+      world,
+      (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+      {
+        deathCause:
+          condKind === 'wound_severe'
+            ? 'downed'
+            : isStarvation
+              ? 'starvation'
+              : 'disease',
+        rng,
+      }
     );
     handleGuildPartyMemberLoss(world, agent.id, deathCause, (type, msg, target) =>
       pushWorldEvent(world, type, msg, target)
@@ -4438,6 +4474,7 @@ function updateAgent(
         (g) =>
           g.alive &&
           g.species === 'goblin' &&
+          !isNemesisHidden(g, world) &&
           g.goblinRaidState === 'raiding' &&
           Math.hypot(g.x - village.centerX, g.y - village.centerY) <= 580
       );
@@ -6775,8 +6812,12 @@ function applyCombatHitConsequences(
       'death',
       `${target.name} morreu enfrentando um ${speciesLabel}.`
     );
-    handleAgentLoss(target, world, (type, msg, t, crest) =>
-      pushWorldEvent(world, type, msg, t, crest)
+    target.lastAttackerId = null;
+    handleAgentLoss(
+      target,
+      world,
+      (type, msg, t, crest) => pushWorldEvent(world, type, msg, t, crest),
+      { deathCause: 'animal', rng }
     );
     handleGuildPartyMemberLoss(world, target.id, `combate contra ${speciesLabel}`, (type, msg, t) =>
       pushWorldEvent(world, type, msg, t)
@@ -7040,7 +7081,7 @@ export function evaluateCombatDecision(
   }
 
   for (const g of world.agents) {
-    if (!g.alive || (g.species !== 'goblin' && g.species !== 'bandit')) continue;
+    if (!g.alive || (g.species !== 'goblin' && g.species !== 'bandit') || isNemesisHidden(g, world)) continue;
     const isTarget = g.id === attacker.id;
     const dist = Math.hypot(g.x - agent.x, g.y - agent.y);
     if (
@@ -8260,6 +8301,18 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
     rng,
     (type, message, target) => pushWorldEvent(world, type, message, target)
   );
+  updateNemesisDaily(
+    world,
+    rng,
+    (type, message, target, opts) => pushWorldEvent(world, type, message, target, undefined, opts),
+    (dead) =>
+      handleAgentLoss(
+        dead,
+        world,
+        (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+        { deathCause: 'combat', rng }
+      )
+  );
   updateNaturalWeatherDaily(
     world,
     rng,
@@ -8845,7 +8898,7 @@ function updateHumanDefenseVsMonsters(
     const targetingLivingGoblin =
       Boolean(h.targetId) &&
       world.agents.some(
-        (g) => g.alive && g.species === 'goblin' && g.id === h.targetId
+        (g) => g.alive && g.species === 'goblin' && !isNemesisHidden(g, world) && g.id === h.targetId
       );
     if (!targetingLivingGoblin) {
       const ownThreats = threatsByVillageId.get(hVillage.id) ?? [];
@@ -9106,8 +9159,11 @@ export function stepWorld(world: WorldState, rawDt: number): void {
     const deathMsg = `${deadAgent.name} tombou em combate contra ${killerMonster.name} aos ${Math.floor(deadAgent.age)} anos.`;
     addDiaryEntry(deadAgent, world.time, deathMsg, 'loss');
     notifyProtagonistEvent(world, deadAgent, 'death', deathMsg);
-    handleAgentLoss(deadAgent, world, (type, msg, target, crest) =>
-      pushWorldEvent(world, type, msg, target, crest)
+    handleAgentLoss(
+      deadAgent,
+      world,
+      (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+      { deathCause: 'monster', rng }
     );
     handleGuildPartyMemberLoss(world, deadAgent.id, `combate contra ${killerMonster.name}`, (type, msg, target) =>
       pushWorldEvent(world, type, msg, target)

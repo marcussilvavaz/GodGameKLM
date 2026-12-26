@@ -812,6 +812,14 @@ export interface Agent {
   downedByLabel?: string | null;
   /** v0.37.0 (transitório — nunca salvo): id do agente responsável pela queda para atribuir rixa de sangue */
   downedByAgentId?: string | null;
+  /** v0.41.0 (persistido): último agente que causou dano real (creditar abates tardios de Nêmesis com causa legítima) */
+  lastAttackerId?: string | null;
+  /** v0.41.0 (esparso): contagem de aldeões abatidos por goblin/bandido antes da promoção a Nêmesis */
+  nemesisKills?: number;
+  /** v0.41.0 (esparso): guarda idempotente persistida de drop de saque na morte (substitui Set em RAM) */
+  lootDroppedOnDeath?: boolean;
+  /** v0.41.0 (esparso): perfil do Sistema Nêmesis (apenas para goblins/bandidos promovidos por feito real) */
+  nemesis?: NemesisProfile | null;
   toughnessXp?: number;
   guildMember?: boolean;
   guildClass?: GuildClass;
@@ -1661,6 +1669,57 @@ export interface BanditCamp {
   anchorChunkKey?: string;
   /** v0.40.8: Acampamento âncora mínimo criado por invocação divina de 1 bandido (não dissolve com 1 vivo) */
   isDivineAnchor?: boolean;
+  /** v0.41.0: Dia da morte do último Capitão Bandido (cooldown de 2 dias para sucessão) */
+  lastLeaderDeathDay?: number | null;
+}
+
+export type NemesisStrengthId =
+  | 'bloodthirsty'
+  | 'iron_skin'
+  | 'ambusher'
+  | 'war_cry'
+  | 'fleet_footed'
+  | 'relic_hunter';
+
+export type NemesisWeaknessId =
+  | 'weak_to_ranged'
+  | 'weak_to_magic'
+  | 'exposed_flank'
+  | 'cowardly_alone'
+  | 'brittle_guard'
+  | 'reckless';
+
+export interface NemesisDeed {
+  day: number;
+  text: string;
+}
+
+export interface NemesisProfile {
+  /** 1 = Notório, 2 = Temido, 3 = Flagelo */
+  rank: 1 | 2 | 3;
+  epithet: string;
+  strength: NemesisStrengthId;
+  weakness: NemesisWeaknessId;
+  promotedDay: number;
+  notoriety: number;
+  killsCount: number;
+  guildEncountersSurvived: number;
+  /** Trava persistida: Cheated Death pode disparar no máximo 1 vez na vida */
+  cheatedDeathUsed: boolean;
+  /** Ativado quando o vilão reaparece após enganar a morte */
+  scarred?: boolean;
+  /** Enquanto totalDays < hiddenUntilDay, vilão fica em ocultação global pós-Cheated Death */
+  hiddenUntilDay?: number | null;
+  /** Sobrevivente solitário sem acampamento ativo */
+  fugitive?: boolean;
+  /** Cooldown de 4 dias para duelos 1v1 de liderança */
+  lastChallengeDay?: number | null;
+  /** Último nome de bando conhecido (preservado para UI mesmo após dissolução/morte) */
+  lastCampName?: string;
+  /** Dia da morte definitiva (mantido 12 dias em "Mortos recentes") */
+  deathDay?: number | null;
+  /** Histórico compacto (máx. 5 feitos) */
+  deeds: NemesisDeed[];
 }
 
 export interface WorldEventTarget {

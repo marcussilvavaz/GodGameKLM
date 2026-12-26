@@ -11,6 +11,7 @@ import {
   Sun,
   Sunrise,
   Sunset,
+  Swords,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -50,6 +51,8 @@ export interface TopBarProps {
   onOpenPrayerModal?: () => void;
   showGeopoliticsButton?: boolean;
   onOpenGeopolitics?: () => void;
+  rivalsCount?: number;
+  onOpenRivals?: () => void;
 }
 
 const SPEED_OPTIONS: Array<{ value: SimulationSpeed; label: string; aria: string }> = [
@@ -112,6 +115,8 @@ export function TopBar({
   onOpenPrayerModal,
   showGeopoliticsButton = false,
   onOpenGeopolitics,
+  rivalsCount = 0,
+  onOpenRivals,
 }: TopBarProps) {
   const [isMobileExpanded, setIsMobileExpanded] = useState(false);
   const [copiedSeed, setCopiedSeed] = useState(false);
@@ -284,19 +289,44 @@ export function TopBar({
             </div>
           )}
 
-          {showGeopoliticsButton && onOpenGeopolitics && (
-            <button
-              type="button"
-              data-testid="mobile-geopolitics-btn"
-              onClick={() => {
-                setIsMobileExpanded(false);
-                onOpenGeopolitics();
-              }}
-              className="flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-[#C9B390] bg-[#F2E9D6] px-3 py-1.5 text-xs font-semibold text-[#3C2F26] hover:bg-[#E7DBC0] cursor-pointer"
+          {((showGeopoliticsButton && onOpenGeopolitics) || onOpenRivals) && (
+            <div
+              className={`grid gap-1.5 ${
+                showGeopoliticsButton && onOpenGeopolitics && onOpenRivals
+                  ? 'grid-cols-2'
+                  : 'grid-cols-1'
+              }`}
             >
-              <Crown className="h-3.5 w-3.5 text-[#A27228]" aria-hidden="true" />
-              <span>Clãs &amp; Reinos</span>
-            </button>
+              {showGeopoliticsButton && onOpenGeopolitics && (
+                <button
+                  type="button"
+                  data-testid="mobile-geopolitics-btn"
+                  onClick={() => {
+                    setIsMobileExpanded(false);
+                    onOpenGeopolitics();
+                  }}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-[#C9B390] bg-[#F2E9D6] px-2.5 py-1.5 text-xs font-semibold text-[#3C2F26] hover:bg-[#E7DBC0] whitespace-nowrap cursor-pointer"
+                >
+                  <Crown className="h-3.5 w-3.5 shrink-0 text-[#A27228]" aria-hidden="true" />
+                  <span>Reinos</span>
+                </button>
+              )}
+              {onOpenRivals && (
+                <button
+                  type="button"
+                  data-testid="mobile-rivals-btn"
+                  onClick={() => {
+                    setIsMobileExpanded(false);
+                    onOpenRivals();
+                  }}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-[#C9B390] bg-[#F2E9D6] px-2.5 py-1.5 text-xs font-semibold text-[#3C2F26] hover:bg-[#E7DBC0] whitespace-nowrap cursor-pointer"
+                >
+                  <Swords className="h-3.5 w-3.5 shrink-0 text-[#9C3321]" aria-hidden="true" />
+                  <span>Rivais</span>
+                  <span className="tabular-nums font-bold text-[#9C3321]">({rivalsCount})</span>
+                </button>
+              )}
+            </div>
           )}
 
           <div className="flex items-center justify-between pt-1">
@@ -607,6 +637,26 @@ export function TopBar({
           >
             <Crown className="h-3.5 w-3.5 text-[#A27228]" aria-hidden="true" />
             <span>Reinos</span>
+          </button>
+        )}
+
+        {onOpenRivals && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onOpenRivals();
+            }}
+            data-testid="desktop-rivals-btn"
+            aria-label="Abrir painel de Rivais e Nêmesis"
+            title="Rivais Goblins e Bandidos com feitos reais"
+            className="hidden md:flex h-8 items-center gap-1.5 rounded-lg border border-[#C9B390] bg-[#F4ECDC] px-2.5 text-xs font-semibold text-[#3C2F26] transition-colors hover:bg-[#EAE0C8] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C25934]"
+          >
+            <Swords className="h-3.5 w-3.5 text-[#9C3321]" aria-hidden="true" />
+            <span>Rivais</span>
+            {rivalsCount > 0 && (
+              <span className="tabular-nums font-bold text-[#9C3321]">({rivalsCount})</span>
+            )}
           </button>
         )}
 

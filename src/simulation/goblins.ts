@@ -100,6 +100,15 @@ import {
 export { RANGED_KITE_DISTANCE, stepRangedKiting };
 import { areVillagesAllied, getHolyWarCombatBonus } from './diplomacy';
 import { detachAgentFromParty } from './guild';
+import {
+  clampNemesisTargetAc,
+  getNemesisCombatModifiers,
+  getNemesisSpeedMultiplier,
+  isNemesisHidden,
+  recordNemesisDeed,
+  shouldNemesisRetreatEarly,
+  tryTriggerNemesisCheatedDeath,
+} from './nemesis';
 import { createDefaultBag, addDungeonLootToBag } from './inventory';
 import { getDefaultProfessionTool } from './professions';
 import { addDiaryEntry } from './traits';
@@ -284,6 +293,14 @@ export function collectLootPouchByGoblin(
       preserved.equippedCrafted?.name ?? preserved.equippedRelic?.name ?? 'uma relíquia antiga';
     goblin.thought = `Empunho ${artifactName}! Ascendi como Hobgoblin!`;
     goblin.speech = { text: `${artifactName}! Poder supremo!`, timer: 4.5, priority: 3 };
+    recordNemesisDeed(
+      world,
+      goblin,
+      'relic_loot',
+      `Ascendeu como Hobgoblin ao empunhar ${artifactName}`,
+      rng,
+      (type, msg, target) => options?.emitEvent?.(type, msg, target)
+    );
 
     const campName = camp?.name ?? 'as terras selvagens';
     const aliveHumans = world.agents.filter(
@@ -1523,7 +1540,7 @@ export function startGoblinRaid(
       a.lifeStage !== 'youth'
   ).length;
   const candidates = getAliveCampGoblins(world, camp.id).filter(
-    (g) => g.lifeStage !== 'child' && g.needs.health >= 60
+    (g) => g.lifeStage !== 'child' && g.needs.health >= 60 && !isNemesisHidden(g, world)
   );
   if (candidates.length < 2) return null;
 
@@ -1626,6 +1643,8 @@ export function resolveAgentVsAgentAttack(
     sameFactionOnly?: boolean;
     extraAttackBonus?: number;
     extraDamageBonus?: number;
+    isLeadershipDuel?: boolean;
+    isDivineKill?: boolean;
     onHumanDamaged?: (victim: Agent, attacker: Agent) => void;
     onHumanKilled?: (victim: Agent, attacker: Agent) => void;
   },
@@ -1810,7 +1829,7 @@ export function resolveAgentVsAgentAttack(
   const rawTargetAc = computeAgentArmorClass(defender);
   const isArcaneSkill = Boolean(skill && skill.arcaneMagicDamage > 0);
   // Regra D&D uniforme (v0.40.4): Raio Arcano usa Math.max(weaponArmorPiercing, 2) sem empilhar arma + magia
-  const targetAc = computeEffectiveTargetAc({
+  const baseTargetAc = computeEffectiveTargetAc({
     rawTargetAc,
     weaponArmorPiercing: heroMetrics?.armorPiercing ?? 0,
     isArcaneBolt: isArcaneSkill,
@@ -1818,6 +1837,15 @@ export function resolveAgentVsAgentAttack(
     targetArmorBonus: armorBonus,
     capPhysicalPiercingAtAc15: true,
   });
+  const nemesisMods = getNemesisCombatModifiers(attacker, defender, world, {
+    isRanged: effectiveRanged,
+    isMagic: isMagic || isArcaneSkill,
+    isHolySmite: skill?.skillUsed === 'Paladino',
+    flankingAllies,
+    hasHobgoblinAura: hobgoblinAuraBonus > 0,
+  });
+  const targetAc = clampNemesisTargetAc(baseTargetAc, nemesisMods.targetAcDelta);
+  const effectiveAttackBonus = attackBonus + nemesisMods.attackBonusDelta;
 
   if (effectiveRanged || isMagic || isArcaneSkill || skill?.emitArrowShot) {
     triggerRangedShotMovePause(attacker, RANGED_SHOT_MOVE_PAUSE_SEC);
@@ -1849,7 +1877,7 @@ export function resolveAgentVsAgentAttack(
 
   const res = resolveAttackRoll(
     {
-      attackBonus,
+      attackBonus: effectiveAttackBonus,
       damageDie: heroMetrics ? heroMetrics.baseDie : weaponDie,
       damageBonus:
         (heroMetrics
@@ -1858,7 +1886,8 @@ export function resolveAgentVsAgentAttack(
             (sunbladeEquipped ? 2 : 0) +
             raceWeaponDmg) +
         hobgoblinAuraBonus +
-        banditLeaderBonus,
+        banditLeaderBonus +
+        nemesisMods.damageBonusDelta,
       targetAc,
       targetArmorAndShield: armorBonus + shieldBonus,
       targetAgiMod: getStatModifier(defender.stats.agi),
@@ -2121,16 +2150,18 @@ export function resolveAgentVsAgentAttack(
     return true;
   };
 
-  const defenderDr = getAgentDamageReduction(defender);
-  totalDamage = Math.max(1, totalDamage - defenderDr);
+  const defenderDr = getAgentDamageReduction(defender) + nemesisMods.flatDamageReductionBonus;
+  totalDamage = Math.max(1, totalDamage + nemesisMods.extraIncomingDamage - defenderDr);
 
   if (defender.unconscious) {
     if (tryCaptureDefenderInGoblinCage()) {
+      defender.lastAttackerId = attacker.id;
       return { hit: true, damage: totalDamage, died: false };
     }
     if (lowPopProtected || isDuel) {
       return { hit: true, damage: totalDamage, died: false };
     }
+    defender.lastAttackerId = attacker.id;
     const killedWhileDown = applyHitToUnconsciousAgent(defender, res.outcome === 'crit', world);
     if (killedWhileDown) {
       defender.alive = false;
@@ -2139,7 +2170,7 @@ export function resolveAgentVsAgentAttack(
       defender.vx = 0;
       defender.vy = 0;
       defender.speech = null;
-      handleAgentLoss(defender, world, emitEvent);
+      handleAgentLoss(defender, world, emitEvent, { deathCause: 'downed', rng });
       if (defender.species === 'human') {
         options?.onHumanKilled?.(defender, attacker);
       }
@@ -2163,7 +2194,54 @@ export function resolveAgentVsAgentAttack(
 
   applyAgentHpDelta(defender, -totalDamage, minFloor);
   if (totalDamage > 0) {
+    defender.lastAttackerId = attacker.id;
     cancelSquadRallyOnDamage(world, defender.id);
+    // v0.41.0: Marca dano real da Guilda em contratos de caça a Agente/Nêmesis (sem WeakMap)
+    if (
+      attacker.species === 'human' &&
+      (defender.species === 'goblin' || defender.species === 'bandit') &&
+      Array.isArray(world.guildQuests)
+    ) {
+      for (const q of world.guildQuests) {
+        if (
+          q.kind === 'hunt' &&
+          q.targetEntityKind === 'agent' &&
+          q.targetId === defender.id &&
+          q.status === 'active'
+        ) {
+          const sameParty =
+            Boolean(attacker.partyId && q.assignedPartyId && attacker.partyId === q.assignedPartyId);
+          const sameVillage =
+            !q.assignedPartyId &&
+            Boolean(attacker.villageId && q.villageId && attacker.villageId === q.villageId);
+          if (sameParty || sameVillage) {
+            q.hasDealtDamageToTarget = true;
+          }
+        }
+      }
+    }
+    // v0.41.0: Sobreviver a combate contra grupo da Guilda causando dano gera feito Nêmesis (1x/dia)
+    if (
+      (attacker.species === 'goblin' || attacker.species === 'bandit') &&
+      defender.species === 'human' &&
+      Boolean(defender.partyId) &&
+      !isDuel
+    ) {
+      const alreadyRecordedToday = attacker.nemesis?.deeds.some(
+        (d) => d.day === world.time.totalDays && d.text.includes('Guilda')
+      );
+      if (!alreadyRecordedToday) {
+        recordNemesisDeed(
+          world,
+          attacker,
+          'guild_survived',
+          `Resistiu a uma incursão da Guilda contra ${defender.name}`,
+          rng,
+          (type, msg, target) => emitEvent?.(type, msg, target),
+          { isGuildEncounter: true }
+        );
+      }
+    }
   }
 
   pushCombatTextCue(world, {
@@ -2211,6 +2289,18 @@ export function resolveAgentVsAgentAttack(
   }
 
   if (died) {
+    // v0.41.0: Cheated Death intercepta ANTES de alive=false, XP, loot, contrato e sucessão
+    if (defender.species === 'goblin' || defender.species === 'bandit') {
+      const cheated = tryTriggerNemesisCheatedDeath(defender, world, rng, {
+        isLeadershipDuel: options?.isLeadershipDuel,
+        isDivineKill: options?.isDivineKill,
+        emitEvent: (type, msg, target) => emitEvent?.(type, msg, target),
+      });
+      if (cheated) {
+        return { hit: true, damage: totalDamage, died: false };
+      }
+    }
+
     defender.alive = false;
     defender.hp = 0;
     defender.needs.health = 0;
@@ -2257,6 +2347,18 @@ export function resolveAgentVsAgentAttack(
       );
     }
 
+    // Registra queda do líder bandido para sucessão com cooldown de 2 dias
+    if (
+      defender.species === 'bandit' &&
+      defender.banditRole === 'leader' &&
+      defender.banditCampId
+    ) {
+      const fallenBanditCamp = world.banditCamps?.find((c) => c.id === defender.banditCampId);
+      if (fallenBanditCamp) {
+        fallenBanditCamp.lastLeaderDeathDay = world.time.totalDays;
+      }
+    }
+
     // Morte de um Hobgoblin Chefe de Guerra gera desordem/recuo temporário e registra dia para sucessão (cooldown 3 dias)
     // Um Hobgoblin ascendido por relíquia coexiste sem quebrar a sucessão do Chefe de Guerra do acampamento.
     if (
@@ -2292,7 +2394,7 @@ export function resolveAgentVsAgentAttack(
       );
     }
 
-    handleAgentLoss(defender, world, emitEvent);
+    handleAgentLoss(defender, world, emitEvent, { deathCause: 'combat', rng });
     if (defender.species === 'human') {
       options?.onHumanKilled?.(defender, attacker);
     }
@@ -2384,7 +2486,14 @@ function moveGoblinToward(
   dt: number,
   world: WorldState
 ): number {
-  return moveEntityTowardWithBridge(goblin, tx, ty, speed, dt, world);
+  return moveEntityTowardWithBridge(
+    goblin,
+    tx,
+    ty,
+    speed * getNemesisSpeedMultiplier(goblin),
+    dt,
+    world
+  );
 }
 
 function findNearestCombatableHuman(
@@ -2450,7 +2559,7 @@ function stepGoblinRaid(
   const raiders = raid.raiderIds
     .map((id) => world.agents.find((a) => a.id === id))
     .filter((a): a is Agent => Boolean(a));
-  const aliveRaiders = raiders.filter((r) => r.alive);
+  const aliveRaiders = raiders.filter((r) => r.alive && !isNemesisHidden(r, world));
 
   const raidSquadId = `raid_${raid.campId}`;
   if (aliveRaiders.length === 0) {
@@ -2859,6 +2968,19 @@ function stepGoblinRaid(
     if (raid.lootStolen > 0) {
       camp.food += Math.ceil(raid.lootStolen * 0.6);
       camp.plunder += raid.lootStolen;
+      const raidLeader =
+        aliveRaiders.find((r) => r.goblinRole === 'hobgoblin') ??
+        [...aliveRaiders].sort((a, b) => (b.level ?? 1) - (a.level ?? 1))[0];
+      if (raidLeader) {
+        recordNemesisDeed(
+          world,
+          raidLeader,
+          'raid_success',
+          `Liderou saque bem-sucedido contra ${village.name}`,
+          rng,
+          (type, msg, target) => emitEvent?.(type, msg, target)
+        );
+      }
     }
     for (const r of aliveRaiders) {
       r.goblinRaidState = 'idle';
@@ -2954,6 +3076,7 @@ export function updateHumanDefenseVsGoblins(
     (a) =>
       a.alive &&
       !a.isInsideHouse &&
+      !isNemesisHidden(a, world) &&
       (a.species === 'goblin' ||
         a.species === 'bandit' ||
         (a.species === 'human' && a.diplomaticMission?.kind === 'war_raid'))
@@ -3709,9 +3832,9 @@ export function stepGoblinWorld(
 
   const isNight = world.time.dayProgress >= 0.8 || world.time.dayProgress < 0.22;
 
-  // 1. Passo dos cooldowns, falas e necessidades de todos os goblins vivos (incluindo em fuga/retirada)
+  // 1. Passo dos cooldowns, falas e necessidades de todos os goblins vivos e visíveis
   for (const goblin of world.agents) {
-    if (!goblin.alive || goblin.species !== 'goblin') continue;
+    if (!goblin.alive || goblin.species !== 'goblin' || isNemesisHidden(goblin, world)) continue;
     if ((goblin.combatCooldown ?? 0) > 0) {
       goblin.combatCooldown = Math.max(0, (goblin.combatCooldown ?? 0) - simDt);
     }
@@ -3768,7 +3891,16 @@ export function stepGoblinWorld(
     }
   }
 
-  if (camps.length === 0) return;
+  const activeCampIds = new Set(camps.filter((c) => c.state === 'active').map((c) => c.id));
+  const fugitiveGoblins = world.agents.filter(
+    (g) =>
+      g.alive &&
+      g.species === 'goblin' &&
+      !isNemesisHidden(g, world) &&
+      (!g.goblinCampId || !activeCampIds.has(g.goblinCampId))
+  );
+
+  if (camps.length === 0 && fugitiveGoblins.length === 0) return;
 
   // 2. Raid ativo (se houver)
   if (world.activeGoblinRaid) {
@@ -3786,7 +3918,7 @@ export function stepGoblinWorld(
   // 3. Rotina local de acampamento para goblins fora de raid
   for (const camp of camps) {
     if (camp.state !== 'active') continue;
-    const goblins = getAliveCampGoblins(world, camp.id);
+    const goblins = getAliveCampGoblins(world, camp.id).filter((g) => !isNemesisHidden(g, world));
     if (goblins.length === 0) continue;
 
     const tents = getCampTents(world, camp.id);
@@ -3796,6 +3928,14 @@ export function stepGoblinWorld(
     for (const goblin of goblins) {
       if (goblin.goblinRaidState === 'raiding' || goblin.goblinRaidState === 'retreating') {
         goblinDevourChannelMap.delete(goblin);
+        continue;
+      }
+      if (shouldNemesisRetreatEarly(world, goblin) && Math.hypot(goblin.x - camp.centerX, goblin.y - camp.centerY) > 70) {
+        goblinDevourChannelMap.delete(goblin);
+        goblin.isInsideHouse = false;
+        goblin.action = 'retreating';
+        goblin.actionLabel = 'Recuando acuado';
+        moveGoblinToward(goblin, camp.centerX, camp.centerY, 64, simDt, world);
         continue;
       }
 
@@ -4344,7 +4484,7 @@ export function stepGoblinWorld(
                   captive.vy = 0;
                   captive.hp = 0;
                   captive.needs.health = 0;
-                  handleAgentLoss(captive, world, emitEvent);
+                  handleAgentLoss(captive, world, emitEvent, { deathCause: 'captive', rng });
                   onHumanKilled?.(captive, goblin);
                   emitEvent?.(
                     'death',
@@ -4449,6 +4589,90 @@ export function stepGoblinWorld(
       }
       moveGoblinToward(goblin, goblin.targetPos.x, goblin.targetPos.y, 40, simDt, world);
     }
+  }
+
+  // 3b. v0.41.0: Rotina autônoma para Goblins foragidos (sem acampamento ativo — pós-Cheated Death ou pós-dissolução)
+  for (const fug of fugitiveGoblins) {
+    if (fug.goblinRaidState === 'raiding' || fug.goblinRaidState === 'retreating') {
+      fug.goblinRaidState = 'idle';
+    }
+    fug.isInsideHouse = false;
+    fug.heldItem = getGoblinHeldItem(fug);
+
+    // Autodefesa contra inimigos próximos (humanos ou bandidos)
+    const nearbyEnemy = world.agents.find(
+      (other) =>
+        other.alive &&
+        !other.unconscious &&
+        !other.isInsideHouse &&
+        !other.inDungeonId &&
+        !other.captiveInStructureId &&
+        !isNemesisHidden(other, world) &&
+        (other.species === 'human' || other.species === 'bandit') &&
+        Math.hypot(other.x - fug.x, other.y - fug.y) <= 155
+    );
+    if (nearbyEnemy) {
+      if (shouldNemesisRetreatEarly(world, fug) || fug.hp <= fug.maxHp * 0.25) {
+        fug.action = 'fleeing';
+        fug.actionLabel = 'Foragido em fuga';
+        const dx = fug.x - nearbyEnemy.x;
+        const dy = fug.y - nearbyEnemy.y;
+        const dist = Math.max(1, Math.hypot(dx, dy));
+        moveGoblinToward(fug, fug.x + (dx / dist) * 140, fug.y + (dy / dist) * 140, 62, simDt, world);
+        continue;
+      }
+      const dist = Math.hypot(nearbyEnemy.x - fug.x, nearbyEnemy.y - fug.y);
+      const isRanged = fug.goblinRole === 'archer' || fug.goblinRole === 'shaman';
+      const atkRange = isRanged ? 140 : 34;
+      fug.action = 'defending';
+      fug.actionLabel = `Emboscando ${nearbyEnemy.name}`;
+      fug.facing = nearbyEnemy.x >= fug.x ? 1 : -1;
+      if (dist > atkRange) {
+        moveGoblinToward(fug, nearbyEnemy.x, nearbyEnemy.y, 56, simDt, world);
+      } else if ((fug.combatCooldown ?? 0) <= 0) {
+        resolveAgentVsAgentAttack(
+          fug,
+          nearbyEnemy,
+          world,
+          rng,
+          {
+            isRanged: fug.goblinRole === 'archer',
+            isMagic: fug.goblinRole === 'shaman',
+            onHumanDamaged,
+            onHumanKilled,
+          },
+          emitEvent
+        );
+        fug.combatCooldown = 1.45;
+      }
+      continue;
+    }
+
+    // Forrageio básico para não estagnar com fome extrema
+    if (fug.needs.hunger >= 75) {
+      fug.needs.hunger = Math.max(35, fug.needs.hunger - simDt * 6);
+    }
+
+    // Patrulha errante em terra seca
+    fug.action = 'wandering';
+    fug.actionLabel = 'Foragido na fronteira';
+    if (!fug.targetPos || Math.hypot(fug.targetPos.x - fug.x, fug.targetPos.y - fug.y) < 18) {
+      let chosenX = fug.x;
+      let chosenY = fug.y;
+      for (let tries = 0; tries < 8; tries++) {
+        const angle = rng() * Math.PI * 2;
+        const radius = 80 + rng() * 140;
+        const tx = Math.max(180, Math.min(world.map.width - 180, fug.x + Math.cos(angle) * radius));
+        const ty = Math.max(MOUNTAIN_BAND_Y + 110, Math.min(world.map.height - 180, fug.y + Math.sin(angle) * radius));
+        if (!isPointInWater(tx, ty, world.map, 18) && !isPointInAnyVillageChunk(world, tx, ty, 60)) {
+          chosenX = Math.round(tx);
+          chosenY = Math.round(ty);
+          break;
+        }
+      }
+      fug.targetPos = { x: chosenX, y: chosenY };
+    }
+    moveGoblinToward(fug, fug.targetPos.x, fug.targetPos.y, 38, simDt, world);
   }
 
   // 4. Defesa humana reativa a invasões ou encontros em expedição
@@ -4611,7 +4835,7 @@ export function updateGoblinCampsDaily(
           captive.vy = 0;
           captive.hp = 0;
           captive.needs.health = 0;
-          handleAgentLoss(captive, world, emitEvent);
+          handleAgentLoss(captive, world, emitEvent, { deathCause: 'captive', rng });
           emitEvent?.(
             'death',
             `Sem resgate após ${daysCaptive} dias na jaula do ${camp.name}, ${captive.name} foi perdida nas terras bárbaras.`,

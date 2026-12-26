@@ -10,6 +10,7 @@ import type {
 } from '../types/world';
 import { createRng, isPointInWater } from './mapGenerator';
 import {
+  EMERGENCY_MAX_ALIVE_AGENTS,
   castMapControlledStorm,
   castMapFertileRain,
   summonDivineCreature,
@@ -50,7 +51,13 @@ import {
   triggerCropBlightEvent,
   triggerWinterFeverOutbreakEvent,
 } from './worldEvents';
-import { startGoblinRaid } from './goblins';
+import {
+  createGoblinAgent,
+  foundGoblinCamp,
+  getAliveCampGoblins,
+  startGoblinRaid,
+} from './goblins';
+import { isNemesisHidden } from './nemesis';
 import { MAX_BANDIT_CAMPS, foundBanditCamp, getActiveBanditCamps } from './bandits';
 import { ensureVillageMaterials } from './inventory';
 import { reviveOrHealAgent } from './combat';
@@ -1284,25 +1291,82 @@ function prepareActionAgainstWorld(
       if (world.activeGoblinRaid) {
         return { ok: false, reason: 'Já existe uma invasão goblin em andamento.' };
       }
-      const activeCamp = (world.goblinCamps ?? []).find((c) => c.state === 'active');
-      if (!activeCamp) {
-        return { ok: false, reason: 'Não há acampamento goblin ativo para lançar invasão.' };
-      }
       return {
         ok: true,
         prepared: {
           action,
           run: () => {
+            let activeCamp =
+              (world.goblinCamps ?? []).find((c) => c.state === 'active') ?? null;
+            let createdCamp = false;
+            if (!activeCamp) {
+              const aliveCount = world.agents.filter((a) => a.alive).length;
+              if (aliveCount + 2 > EMERGENCY_MAX_ALIVE_AGENTS) {
+                return {
+                  ok: false,
+                  message: `Limite de segurança atingido (${aliveCount}/${EMERGENCY_MAX_ALIVE_AGENTS} agentes vivos) para erguer um acampamento goblin.`,
+                };
+              }
+              activeCamp = foundGoblinCamp(world, subRng);
+              if (!activeCamp) {
+                return {
+                  ok: false,
+                  message: 'Não há terreno seco livre na fronteira para erguer um acampamento goblin.',
+                };
+              }
+              createdCamp = true;
+            }
+
+            // Garante ao menos 2 guerreiros saudáveis no acampamento (respeitando teto de segurança)
+            let healthyAdults = getAliveCampGoblins(world, activeCamp.id).filter(
+              (g) =>
+                g.lifeStage !== 'child' &&
+                g.needs.health >= 60 &&
+                !isNemesisHidden(g, world)
+            ).length;
+            while (healthyAdults < 2) {
+              if (world.agents.filter((a) => a.alive).length >= EMERGENCY_MAX_ALIVE_AGENTS) {
+                break;
+              }
+              const offsetX = healthyAdults === 0 ? -18 : 18;
+              const warrior = createGoblinAgent(
+                world,
+                activeCamp,
+                'warrior',
+                Math.round(activeCamp.centerX + offsetX),
+                Math.round(activeCamp.centerY + 14),
+                null,
+                subRng,
+                'adult'
+              );
+              world.agents.push(warrior);
+              healthyAdults += 1;
+            }
+
+            // Modo Gênesis (sem nenhuma vila fundada): cria o acampamento e informa claramente
+            if (world.villages.length === 0) {
+              return {
+                ok: true,
+                message: createdCamp
+                  ? `Acampamento "${activeCamp.name}" erguido na fronteira, mas a invasão não pôde partir sem nenhuma vila fundada.`
+                  : `Guerreiros reunidos em "${activeCamp.name}", mas a invasão não pôde partir sem nenhuma vila fundada.`,
+                target: { x: activeCamp.centerX, y: activeCamp.centerY },
+              };
+            }
+
             const raid = startGoblinRaid(world, activeCamp, subRng, undefined, { force: true });
             return raid
               ? {
                   ok: true,
-                  message: `Invasão goblin lançada (${raid.raiderIds.length} saqueadores).`,
+                  message: createdCamp
+                    ? `Acampamento "${activeCamp.name}" erguido e invasão goblin lançada (${raid.raiderIds.length} saqueadores).`
+                    : `Invasão goblin lançada (${raid.raiderIds.length} saqueadores).`,
                   target: { x: activeCamp.centerX, y: activeCamp.centerY },
                 }
               : {
                   ok: false,
-                  message: 'O acampamento goblin não possui ao menos 2 guerreiros saudáveis.',
+                  message:
+                    'Não foi possível reunir 2 guerreiros goblins saudáveis (limite de segurança atingido).',
                 };
           },
         },

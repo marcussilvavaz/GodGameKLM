@@ -25,6 +25,7 @@ import {
   type VisualEffectCue,
   type WorldState,
 } from '../types/world';
+import { isNemesisHidden } from '../simulation/nemesis';
 import {
   clearCorpses,
   getBloodColorForEntity,
@@ -1144,7 +1145,7 @@ export function pickEntityAtWorldPos(
   let bestAgentDistSq = (30 + extraHitRadius) * (30 + extraHitRadius);
   for (let i = 0; i < world.agents.length; i++) {
     const a = world.agents[i];
-    if (!a.alive || a.isInsideHouse || a.activeCamp || a.inDungeonId) continue;
+    if (!a.alive || a.isInsideHouse || a.activeCamp || a.inDungeonId || isNemesisHidden(a, world)) continue;
     if (
       (a.species === 'goblin' || a.species === 'bandit' || Boolean(a.captiveInStructureId)) &&
       !isVisiblePos(a.x, a.y)
@@ -2885,7 +2886,7 @@ export function renderWorld(
   }
   for (let i = 0; i < world.agents.length; i++) {
     const ag = world.agents[i];
-    if (!ag.alive || ag.isInsideHouse || ag.inDungeonId) continue;
+    if (!ag.alive || ag.isInsideHouse || ag.inDungeonId || isNemesisHidden(ag, world)) continue;
     if (ag.captiveInStructureId && renderedCageIds.has(ag.captiveInStructureId)) {
       captiveByCageId.set(ag.captiveInStructureId, ag);
       continue;
@@ -3671,7 +3672,7 @@ export function renderWorld(
 
     for (let i = 0; i < world.agents.length; i++) {
       const ag = world.agents[i];
-      if (!ag.alive || ag.isInsideHouse || ag.inDungeonId) continue;
+      if (!ag.alive || ag.isInsideHouse || ag.inDungeonId || isNemesisHidden(ag, world)) continue;
       if (ag.activeCamp) {
         const fx = ag.activeCamp.x + 30;
         const fy = ag.activeCamp.y + 8;

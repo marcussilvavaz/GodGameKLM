@@ -53,6 +53,11 @@ import type {
   WorldState,
 } from '../types/world';
 import { isSacredProphet, LOST_GOD_STATUE_CATALOG } from '../simulation/lostGod';
+import {
+  NEMESIS_STRENGTH_CATALOG,
+  NEMESIS_WEAKNESS_CATALOG,
+  isNemesisHidden,
+} from '../simulation/nemesis';
 import type { WhisperPowerId } from '../simulation/divinePowers';
 import {
   getLoadedSpriteUrl,
@@ -991,6 +996,57 @@ export function InspectorPanel({
               aria-label="Ficha do habitante"
             >
               <div className="space-y-2.5 min-w-0">
+              {agent.nemesis && (!world || !isNemesisHidden(agent, world)) && (
+                <div
+                  data-testid="inspector-nemesis-card"
+                  className="rounded-lg border border-[#D4B19C] bg-[#FBF1E8] p-2.5 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-xs font-bold text-[#7D2415]">
+                      Nêmesis · {agent.nemesis.epithet}
+                    </span>
+                    <span className="shrink-0 rounded border border-[#CFA089] bg-[#F6DFD7] px-1.5 py-0.5 text-[10px] font-bold text-[#7D2415]">
+                      {!agent.alive
+                        ? 'Morto'
+                        : agent.nemesis.scarred
+                          ? 'Retornado'
+                          : agent.nemesis.fugitive
+                            ? 'Foragido'
+                            : agent.nemesis.rank === 3
+                              ? 'Flagelo'
+                              : agent.nemesis.rank === 2
+                                ? 'Temido'
+                                : 'Notório'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1 text-[10.5px]">
+                    <div className="rounded border border-[#C8D8BE] bg-[#EEF5E9] px-2 py-1 text-[#2E5436]">
+                      <span className="font-bold">
+                        Forte ({NEMESIS_STRENGTH_CATALOG[agent.nemesis.strength].label}):
+                      </span>{' '}
+                      {NEMESIS_STRENGTH_CATALOG[agent.nemesis.strength].shortDesc}
+                    </div>
+                    <div className="rounded border border-[#E1C2BA] bg-[#FAECE8] px-2 py-1 text-[#7D2415]">
+                      <span className="font-bold">
+                        Fraqueza ({NEMESIS_WEAKNESS_CATALOG[agent.nemesis.weakness].label}):
+                      </span>{' '}
+                      {NEMESIS_WEAKNESS_CATALOG[agent.nemesis.weakness].shortDesc}
+                    </div>
+                  </div>
+                  {agent.nemesis.deeds.length > 0 && (
+                    <div className="border-t border-[#E6D3C3] pt-1 space-y-0.5">
+                      {agent.nemesis.deeds
+                        .slice(-5)
+                        .reverse()
+                        .map((d, idx) => (
+                          <div key={`ins_nem_deed_${idx}`} className="text-[10.5px] leading-snug text-[#4F3E32]">
+                            <span className="font-semibold text-[#7A6252]">Dia {d.day}:</span> {d.text}
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              )}
               {/* Ação e Pensamento Vivo */}
               <div className="border-y border-[#E4D7BE] py-2">
                 <div

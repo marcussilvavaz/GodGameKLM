@@ -127,6 +127,8 @@ import { DungeonWatchModal } from './ui/DungeonWatchModal';
 import { PrayerModal } from './ui/PrayerModal';
 import { WordOfGodModal } from './ui/WordOfGodModal';
 import { GeopoliticsModal } from './ui/GeopoliticsModal';
+import { RivalsModal } from './ui/RivalsModal';
+import { getRivalsSnapshot } from './simulation/nemesis';
 import { ClanSheet } from './ui/ClanSheet';
 import { applyPrayerReply } from './simulation/prayers';
 import { requestPrayerReplyAsync } from './services/prayerService';
@@ -829,6 +831,7 @@ export default function App() {
     campfires: Array<{ x: number; y: number }>;
   }>({ structuresRef: null, structuresLen: -1, campfires: [] });
   const [geopoliticsOpen, setGeopoliticsOpen] = useState(false);
+  const [rivalsOpen, setRivalsOpen] = useState(false);
   const [geoClanSheet, setGeoClanSheet] = useState<Clan | null>(null);
   const macroInFlightRef = useRef(false);
   const chatterInFlightRef = useRef(false);
@@ -3105,6 +3108,10 @@ export default function App() {
                   hud.villages.length > 1
                 }
                 onOpenGeopolitics={() => setGeopoliticsOpen(true)}
+                rivalsCount={
+                  worldRef.current ? getRivalsSnapshot(worldRef.current).active.length : 0
+                }
+                onOpenRivals={() => setRivalsOpen(true)}
               />
               <ProtagonistsBar
                 protagonists={hud.protagonists}
@@ -3399,6 +3406,17 @@ export default function App() {
         }}
         onSelectAgent={handleSelectAgentById}
         onFocusPos={handleFocusStructure}
+      />
+
+      <RivalsModal
+        isOpen={rivalsOpen}
+        world={worldRef.current}
+        onClose={() => setRivalsOpen(false)}
+        onSelectRival={(agentId, x, y) => {
+          setRivalsOpen(false);
+          handleFocusStructure(x, y);
+          handleSelectAgentById(agentId);
+        }}
       />
 
       {geoClanSheet && worldRef.current && (

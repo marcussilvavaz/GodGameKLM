@@ -36,6 +36,12 @@ import {
 import { syncAgentEquipmentSlots } from './equipmentSets';
 import { isSacredProphet } from './lostGod';
 import {
+  clampNemesisTargetAc,
+  getNemesisCombatModifiers,
+  isNemesisHidden,
+  tryTriggerNemesisCheatedDeath,
+} from './nemesis';
+import {
   arePointsSameSideOfRiver,
   createRng,
   getBridgeCrossingAxis,
@@ -3455,7 +3461,17 @@ export function resolveMonsterAttackAgent(
     });
   }
 
-  const targetAc = Math.max(8, computeAgentArmorClass(defender) - (spec.ignoresAc ?? 0));
+  const isMonsterRanged =
+    spec.archetypes.includes('ranged_backline') || monsterHasTag(monster.species, 'ranged');
+  const nemMods = getNemesisCombatModifiers(null, defender, world, {
+    isRanged: isMonsterRanged && !usedMagicBolt && !usedFireBreath,
+    isMagic: usedMagicBolt || usedFireBreath,
+  });
+  const baseTargetAc = Math.max(8, computeAgentArmorClass(defender) - (spec.ignoresAc ?? 0));
+  const targetAc =
+    nemMods.targetAcDelta !== 0
+      ? clampNemesisTargetAc(baseTargetAc, nemMods.targetAcDelta)
+      : baseTargetAc;
   const { armorBonus, shieldBonus } = getAgentEquipmentDefense(defender);
   const agiMod = getStatModifier(defender.stats.agi);
 
@@ -3528,9 +3544,10 @@ export function resolveMonsterAttackAgent(
     if (spec.lifestealAmount && monster.hp < monster.maxHp) {
       monster.hp = Math.min(monster.maxHp, monster.hp + spec.lifestealAmount);
     }
-    // Redução fixa de dano de armaduras/escudos forjados + desgaste suave (data-driven armor_shred)
-    const dr = getAgentDamageReduction(defender);
-    damage = Math.max(1, damage - dr);
+    // Redução fixa de dano de armaduras/escudos forjados + traços Nêmesis + desgaste suave
+    const dr = getAgentDamageReduction(defender) + nemMods.flatDamageReductionBonus;
+    damage = Math.max(1, damage + nemMods.extraIncomingDamage - dr);
+    defender.lastAttackerId = null;
     const armorWear = spec.archetypes.includes('armor_shred')
       ? spec.lightArmorShred
         ? 2
@@ -3673,6 +3690,17 @@ export function resolveMonsterAttackAgent(
 
   let died = false;
   if (!lowPopProtected && defender.hp <= 0) {
+    if (defender.species === 'goblin' || defender.species === 'bandit') {
+      const cheated = tryTriggerNemesisCheatedDeath(defender, world, rng);
+      if (cheated) {
+        return {
+          resolution: { ...baseRes, damage },
+          preventedDeath: false,
+          died: false,
+          usedFireBreath,
+        };
+      }
+    }
     if (isMassiveBossLethalHit(defender, damage, monster.isBoss)) {
       died = true;
     } else if (tryTriggerRelentlessEndurance(defender, world, lowPopProtected)) {
@@ -4150,6 +4178,7 @@ export function stepMonsters(
             a.alive &&
             !a.unconscious &&
             !a.captiveInStructureId &&
+            !isNemesisHidden(a, world) &&
             a.species === 'human' &&
             !a.isInsideHouse &&
             !a.inDungeonId &&
@@ -4197,6 +4226,7 @@ export function stepMonsters(
           a.unconscious ||
           a.captiveInStructureId ||
           a.inDungeonId ||
+          isNemesisHidden(a, world) ||
           a.species !== 'human' ||
           a.isInsideHouse ||
           a.activeCamp ||
