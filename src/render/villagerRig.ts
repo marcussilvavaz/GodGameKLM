@@ -14,6 +14,7 @@ import { inferArmorCategory, isWeaponTwoHanded } from '../simulation/economyTabl
 import { resolveAgentEquipmentSlots } from '../simulation/equipmentSets';
 import { getLoadedSprite, type ProcessedSprite } from './spriteAssets';
 import { getClanShieldSprite, getTintedAgentSprite, tintRigSkinBuffer } from './spriteTintCache';
+import { getNemesisRankVisualTheme } from './nemesisVisuals';
 import {
   drawToolAtHandOrigin,
   getHairAnchor,
@@ -437,11 +438,13 @@ export function resolveHumanoidRigSheets(
     };
   }
   if (agent?.species === 'bandit') {
+    const canWearBanditArmor = !agent.lifeStage || agent.lifeStage === 'adult' || agent.lifeStage === 'elder';
+    const lootedArmorKey = canWearBanditArmor ? resolveArmorRigSheetKey(agent.equipment) : null;
     return {
-      bodySheetKey: 'monster_bandit_rigsheet',
+      bodySheetKey: lootedArmorKey ?? 'monster_bandit_rigsheet',
       headSheetKey: 'monster_bandit_rigsheet',
       femaleHeadKey: null,
-      armorSheetKey: null,
+      armorSheetKey: lootedArmorKey,
     };
   }
   const headSheetKey = getRaceRigSheetKey(agent?.race);
@@ -653,14 +656,23 @@ function getTintedRigPartCanvas(
   part: VillagerRigPartDef,
   tintHex: string | undefined,
   hasClanTint: boolean,
-  uniformMonsterTint = false
+  uniformMonsterTint = false,
+  nemesisClothTint = false
 ): HTMLCanvasElement | null {
   if (!tintHex || typeof document === 'undefined') return null;
   if (!uniformMonsterTint && !part.tintSlot) return null;
 
+  const isNemesisTintableSheet =
+    nemesisClothTint &&
+    (sheetKey === 'villager_goblin_rigsheet' ||
+      sheetKey === 'armor_hobgoblin_rigsheet' ||
+      sheetKey === 'monster_bandit_rigsheet');
+
   // Goblin, Bandido, Hobgoblin, Manto Élfico, Peles de Orc, Vestes Sacerdotais e monstros humanoides preservam suas cores originais pintadas à mão
+  // (exceto Nêmesis de Goblin/Bandido, que recebem tingimento seletivo de tecido no micro-cache offscreen)
   if (
     !uniformMonsterTint &&
+    !isNemesisTintableSheet &&
     (sheetKey === 'villager_goblin_rigsheet' ||
       sheetKey === 'armor_hobgoblin_rigsheet' ||
       sheetKey === 'armor_elven_cloak_rigsheet' ||
@@ -688,6 +700,7 @@ function getTintedRigPartCanvas(
   if ((isSteel || isIron || isChainmail) && part.tintSlot === 'trousers') return null;
   if (isSteel && !hasClanTint && part.id !== 'torso') return null;
 
+  const cacheTintKey = isNemesisTintableSheet ? `nem:${tintHex}` : tintHex;
   let sheetMap = tintedRigPartCache.get(sheetKey);
   if (!sheetMap) {
     sheetMap = new Map<VillagerRigPartId, Map<string, HTMLCanvasElement>>();
@@ -695,7 +708,7 @@ function getTintedRigPartCanvas(
   }
   let partMap = sheetMap.get(part.id);
   if (partMap) {
-    const existing = partMap.get(tintHex);
+    const existing = partMap.get(cacheTintKey);
     if (existing) return existing;
   } else {
     partMap = new Map<string, HTMLCanvasElement>();
@@ -742,6 +755,24 @@ function getTintedRigPartCanvas(
         data[i] = Math.round(r * (1 - mix) + targetR * mix);
         data[i + 1] = Math.round(g * (1 - mix) + targetG * mix);
         data[i + 2] = Math.round(b * (1 - mix) + targetB * mix);
+        continue;
+      }
+
+      if (isNemesisTintableSheet) {
+        const chromaNem = Math.max(r, g, b) - Math.min(r, g, b);
+        const isGoblinSheet =
+          sheetKey === 'villager_goblin_rigsheet' || sheetKey === 'armor_hobgoblin_rigsheet';
+        // Protege pele verde de Goblin, pele humana de Bandido e metal/osso frio claro
+        if (isGoblinSheet && g > r + 4 && g > b + 6) continue;
+        if (!isGoblinSheet && r > g + 14 && g > b + 8 && lum > 0.54) continue;
+        if (chromaNem < 14 && lum > 0.62) continue;
+        const nemBlend = 0.45;
+        const targetR = Math.min(255, Math.round(tr * (0.46 + lum * 0.74)));
+        const targetG = Math.min(255, Math.round(tg * (0.46 + lum * 0.74)));
+        const targetB = Math.min(255, Math.round(tb * (0.46 + lum * 0.74)));
+        data[i] = Math.round(r * (1 - nemBlend) + targetR * nemBlend);
+        data[i + 1] = Math.round(g * (1 - nemBlend) + targetG * nemBlend);
+        data[i + 2] = Math.round(b * (1 - nemBlend) + targetB * nemBlend);
         continue;
       }
 
@@ -817,7 +848,7 @@ function getTintedRigPartCanvas(
       if (evicted) break;
     }
   }
-  partMap.set(tintHex, cv);
+  partMap.set(cacheTintKey, cv);
   rigTintCacheCount += 1;
   return cv;
 }
@@ -974,7 +1005,8 @@ function drawPartAtOrigin(
   hasClanTint: boolean,
   pxScale: number,
   uniformMonsterTint = false,
-  skinTone?: string
+  skinTone?: string,
+  nemesisClothTint = false
 ): void {
   const dw = part.sw * pxScale;
   const dh = part.sh * pxScale;
@@ -993,7 +1025,8 @@ function drawPartAtOrigin(
     part,
     tintHex,
     hasClanTint,
-    uniformMonsterTint
+    uniformMonsterTint,
+    nemesisClothTint
   );
   if (cached) {
     ctx.drawImage(cached, ox, oy, dw, dh);
@@ -1121,13 +1154,20 @@ function drawHeadAccessoriesInSocket(
 
   // Goblins são carecas e usam chapéus calibrados (Xamã / Hobgoblin) direto no HEAD_SOCKET
   if (agent.species === 'goblin') {
+    const nemDye = agent.nemesis ? getNemesisRankVisualTheme(agent.nemesis.rank).clothTintHex : null;
     if (agent.goblinRole === 'hobgoblin') {
-      const hobHelm = getLoadedSprite('hat_hobgoblin_helm');
+      const hobHelm = nemDye
+        ? (getTintedAgentSprite('hat_hobgoblin_helm', 'nemesis_headgear', nemDye) ??
+          getLoadedSprite('hat_hobgoblin_helm'))
+        : getLoadedSprite('hat_hobgoblin_helm');
       if (hobHelm) {
         drawCalibratedHeadgearInSocket(ctx, 'hat_hobgoblin_helm', hobHelm, pxScale, centerX, centerY);
       }
     } else if (agent.goblinRole === 'shaman') {
-      const shamanHat = getLoadedSprite('hat_shaman');
+      const shamanHat = nemDye
+        ? (getTintedAgentSprite('hat_shaman', 'nemesis_headgear', nemDye) ??
+          getLoadedSprite('hat_shaman'))
+        : getLoadedSprite('hat_shaman');
       if (shamanHat) {
         drawCalibratedHeadgearInSocket(ctx, 'hat_shaman', shamanHat, pxScale, centerX, centerY);
       }
@@ -1137,7 +1177,11 @@ function drawHeadAccessoriesInSocket(
 
   // Bandidos usam base careca (`monster_bandit_rigsheet`) pronta para receber `hat_bandit_hood` no HEAD_SOCKET
   if (agent.species === 'bandit') {
-    const hood = getLoadedSprite('hat_bandit_hood');
+    const nemDye = agent.nemesis ? getNemesisRankVisualTheme(agent.nemesis.rank).clothTintHex : null;
+    const hood = nemDye
+      ? (getTintedAgentSprite('hat_bandit_hood', 'nemesis_headgear', nemDye) ??
+        getLoadedSprite('hat_bandit_hood'))
+      : getLoadedSprite('hat_bandit_hood');
     if (hood) {
       drawCalibratedHeadgearInSocket(ctx, 'hat_bandit_hood', hood, pxScale, centerX, centerY);
     }
@@ -2102,13 +2146,21 @@ export function drawVillagerRig(
     : { heightScale: 1, widthScale: 1 };
 
   const isProphetBody = Boolean(prophetSheetKey);
-  const hasClanTint = !isProphetBody && Boolean(clanCrest?.primaryColor);
+  const nemesisTheme =
+    agent?.nemesis && (agent.species === 'goblin' || agent.species === 'bandit')
+      ? getNemesisRankVisualTheme(agent.nemesis.rank)
+      : null;
+  const hasClanTint = !isProphetBody && Boolean(clanCrest?.primaryColor || nemesisTheme);
   const isCasterBody = !isProphetBody && activeChestKey === 'robe_caster_rigsheet';
   const casterRobeTint =
     agent?.profession === 'Curandeiro' ? '#2F7A54' : '#4E4694';
-  const effectiveTunicColor = isCasterBody
-    ? casterRobeTint
-    : (clanCrest?.primaryColor ?? tunicColor);
+  const effectiveTunicColor = nemesisTheme
+    ? nemesisTheme.clothTintHex
+    : isCasterBody
+      ? casterRobeTint
+      : (clanCrest?.primaryColor ?? tunicColor);
+  const effectiveTrouserColor = nemesisTheme ? nemesisTheme.clothTintHex : trouserColor;
+  const useNemesisClothTint = Boolean(nemesisTheme);
   const pxScale = bodyH / RIG_TEMPLATE_HUMANOID.assembledHeightPx;
   const parts = RIG_TEMPLATE_HUMANOID.parts;
   const sockets = RIG_TEMPLATE_HUMANOID.sockets;
@@ -2216,7 +2268,18 @@ export function drawVillagerRig(
     targetCtx.save();
     targetCtx.translate(hipBackOff.x + torsoLungeX * 0.35, hipY + hipBackOff.y);
     targetCtx.rotate(hipSwingBack);
-    drawPartAtOrigin(targetCtx, activeBootsKey, bootsSprite, parts.thighBack, trouserColor, hasClanTint, pxScale);
+    drawPartAtOrigin(
+      targetCtx,
+      activeBootsKey,
+      bootsSprite,
+      parts.thighBack,
+      effectiveTrouserColor,
+      hasClanTint,
+      pxScale,
+      false,
+      undefined,
+      useNemesisClothTint
+    );
     targetCtx.translate(kneeBackOff.x, kneeBackOff.y);
     targetCtx.rotate(kneeBendBack);
     drawPartAtOrigin(targetCtx, activeBootsKey, bootsSprite, parts.bootBack, undefined, false, pxScale);
@@ -2226,7 +2289,18 @@ export function drawVillagerRig(
     targetCtx.save();
     targetCtx.translate(hipFrontOff.x + torsoLungeX * 0.45, hipY + hipFrontOff.y);
     targetCtx.rotate(hipSwingFront);
-    drawPartAtOrigin(targetCtx, activeBootsKey, bootsSprite, parts.thighFront, trouserColor, hasClanTint, pxScale);
+    drawPartAtOrigin(
+      targetCtx,
+      activeBootsKey,
+      bootsSprite,
+      parts.thighFront,
+      effectiveTrouserColor,
+      hasClanTint,
+      pxScale,
+      false,
+      undefined,
+      useNemesisClothTint
+    );
     targetCtx.translate(kneeFrontOff.x, kneeFrontOff.y);
     targetCtx.rotate(kneeBendFront);
     drawPartAtOrigin(targetCtx, activeBootsKey, bootsSprite, parts.bootFront, undefined, false, pxScale);
@@ -2262,7 +2336,10 @@ export function drawVillagerRig(
       parts.upperArmFront,
       effectiveTunicColor,
       hasClanTint,
-      pxScale
+      pxScale,
+      false,
+      undefined,
+      useNemesisClothTint
     );
     targetCtx.restore();
 
@@ -2274,7 +2351,10 @@ export function drawVillagerRig(
       parts.torso,
       effectiveTunicColor,
       hasClanTint,
-      pxScale
+      pxScale,
+      false,
+      undefined,
+      useNemesisClothTint
     );
 
     // 3C. Cabeça Racial (ou Cabeça Feminina Careca por raça) + HEAD_SOCKET
@@ -2333,7 +2413,10 @@ export function drawVillagerRig(
       parts.upperArmBack,
       effectiveTunicColor,
       hasClanTint,
-      pxScale
+      pxScale,
+      false,
+      undefined,
+      useNemesisClothTint
     );
     targetCtx.translate(elbowBackOff.x, elbowBackOff.y);
     targetCtx.rotate(forearmBackAngle);
@@ -2414,7 +2497,12 @@ export function drawVillagerRig(
       if (handRot) {
         targetCtx.rotate(handRot);
       }
-      const isGoblinShaman = Boolean(agent?.species === 'goblin' && agent.goblinRole === 'shaman');
+      const isGoblinShaman = Boolean(
+        agent?.species === 'goblin' &&
+          agent.goblinRole === 'shaman' &&
+          !agent.equippedValuableItems?.weapon &&
+          effectiveItem === 'staff'
+      );
       drawToolAtHandOrigin(
         targetCtx,
         hasHeldItem ? effectiveItem : 'none',

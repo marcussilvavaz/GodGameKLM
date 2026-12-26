@@ -1,11 +1,15 @@
 import {
   type Agent,
   type BanditCamp,
+  type CraftedItem,
   type GoblinCamp,
+  type ItemRarity,
+  type LootPouch,
   type NemesisDeed,
   type NemesisProfile,
   type NemesisStrengthId,
   type NemesisWeaknessId,
+  type SpecialItem,
   type WorldEvent,
   type WorldEventTarget,
   type WorldState,
@@ -22,10 +26,15 @@ import {
   getAgentDamageReduction,
   getAgentEquipmentDefense,
   getStatModifier,
+  grantCharacterXp,
   isEquipmentSlotIntact,
   resolveAttackRoll,
   syncAgentHealthPct,
 } from './combat';
+import { FORGE_RECIPES } from './economyTable';
+import { buildCraftedItemFromRecipe } from './economy';
+import { addMoodMemory } from './mood';
+import { addDiaryEntry } from './traits';
 
 export const NEMESIS_MAX_PER_SPECIES = 4;
 export const NEMESIS_MAX_PER_CAMP = 2;
@@ -162,6 +171,16 @@ export function isNemesisHidden(
 export function getNemesisDisplayName(agent: Pick<Agent, 'name' | 'nemesis'>): string {
   if (!agent.nemesis?.epithet) return agent.name;
   return `${agent.name}, ${agent.nemesis.epithet}`;
+}
+
+/**
+ * Mapeamento canônico entre Rank do Nêmesis e Rank do Contrato/Badge:
+ * Rank 1 (Notório) -> B | Rank 2 (Temido) -> A | Rank 3 (Flagelo) -> S
+ */
+export function getNemesisContractRank(rank: 1 | 2 | 3): 'B' | 'A' | 'S' {
+  if (rank >= 3) return 'S';
+  if (rank === 2) return 'A';
+  return 'B';
 }
 
 export function getNemesisSpeedMultiplier(agent: Pick<Agent, 'nemesis'>): number {
@@ -1421,4 +1440,342 @@ export function resolveInspectableAgentSelection(
   if (!found.alive && !(world.protagonistIds ?? []).includes(found.id)) return null;
   return found;
 }
+
+function isRareOrBetterCrafted(item?: CraftedItem | null): boolean {
+  if (!item) return false;
+  return item.rarity === 'Raro' || item.rarity === 'Lendário' || item.rarity === 'Único';
+}
+
+function isRealRelic(relic?: SpecialItem | null): boolean {
+  return Boolean(relic && !relic.id.startsWith('eff_'));
+}
+
+/**
+ * Inspeciona TODOS os slots que o Nêmesis pode carregar (equipados, guardados e mochila)
+ * para saber se ele já carrega algum item Raro, Lendário ou Único/Relíquia.
+ */
+export function hasNemesisRareOrBetterCarriedItem(agent: Agent): boolean {
+  if (
+    isRareOrBetterCrafted(agent.equippedValuableItems?.weapon) ||
+    isRareOrBetterCrafted(agent.equippedValuableItems?.armor) ||
+    isRareOrBetterCrafted(agent.equippedValuableItems?.shield)
+  ) {
+    return true;
+  }
+  if (Array.isArray(agent.storedValuableItems)) {
+    if (agent.storedValuableItems.some((item) => isRareOrBetterCrafted(item))) {
+      return true;
+    }
+  }
+  if (isRareOrBetterCrafted(agent.bag?.spareCraftedItem)) {
+    return true;
+  }
+  if (isRealRelic(agent.equipment?.specialItem)) {
+    return true;
+  }
+  if (Array.isArray(agent.storedRelics) && agent.storedRelics.some((r) => isRealRelic(r))) {
+    return true;
+  }
+  if (isRealRelic(agent.bag?.spareRelic)) {
+    return true;
+  }
+  return false;
+}
+
+export interface NemesisKillRewardSummary {
+  granted: boolean;
+  coinsAwarded: number;
+  xpAwarded: number;
+  fameTopUpTotal: number;
+  extraLootRarity: 'Raro' | 'Lendário' | null;
+  moodBoostedCount: number;
+  chronicleHighlighted: boolean;
+}
+
+export interface NemesisKillRewardOptions {
+  isCombatDeath?: boolean;
+  alreadyCarriedRareOrBetter?: boolean;
+  contractFameByPartyId?: ReadonlyMap<string, number>;
+  involvedPartyIds?: readonly string[];
+  emitEvent?: NemesisEventEmitter;
+  spawnPouch?: (
+    world: WorldState,
+    params: {
+      x: number;
+      y: number;
+      coins: number;
+      dungeonLoot?: number;
+      craftedItem?: CraftedItem | null;
+      rarity?: ItemRarity;
+      isHighRarity?: boolean;
+      sourceName?: string;
+    }
+  ) => LootPouch;
+}
+
+const EMPTY_NEMESIS_REWARD: NemesisKillRewardSummary = {
+  granted: false,
+  coinsAwarded: 0,
+  xpAwarded: 0,
+  fameTopUpTotal: 0,
+  extraLootRarity: null,
+  moodBoostedCount: 0,
+  chronicleHighlighted: false,
+};
+
+/**
+ * v0.41.1: Recompensas por abate definitivo de um Nêmesis em combate.
+ * - Estritamente idempotente via `nemesis.rewardGranted` (persistido em save/load).
+ * - NUNCA dispara em Cheated Death (oculto/vivo) nem em morte natural/fome/doença/divina.
+ * - Moedas + XP pagos 1x ao algoz humano confirmado; teto de Fama da Guilda (+1/+2/+4)
+ *   descontando Fama já paga em contrato concluído; loot Raro/Lendário extra apenas se o
+ *   Nêmesis não carregar nenhum item Raro/Lendário/Único/Relíquia; diário "Algoz de [Nome]";
+ *   leve boost de humor/moral (Ranks 2 e 3) e destaque na Crônica (Rank 3).
+ */
+export function grantNemesisKillRewards(
+  world: WorldState,
+  deadNemesis: Agent,
+  slayer: Agent | null | undefined,
+  rng: () => number,
+  options?: NemesisKillRewardOptions
+): NemesisKillRewardSummary {
+  const profile = deadNemesis.nemesis;
+  if (!profile) return EMPTY_NEMESIS_REWARD;
+  if (deadNemesis.alive || isNemesisHidden(deadNemesis, world)) return EMPTY_NEMESIS_REWARD;
+  if (options?.isCombatDeath === false) return EMPTY_NEMESIS_REWARD;
+  if (profile.rewardGranted) return EMPTY_NEMESIS_REWARD;
+
+  profile.rewardGranted = true;
+
+  const rank = profile.rank;
+  const rankCfg =
+    rank >= 3
+      ? { minCoins: 45, maxCoins: 60, xp: 100, fameCap: 4 }
+      : rank === 2
+        ? { minCoins: 24, maxCoins: 35, xp: 60, fameCap: 2 }
+        : { minCoins: 12, maxCoins: 18, xp: 30, fameCap: 1 };
+
+  const validSlayer =
+    slayer && slayer.alive && slayer.species === 'human' ? slayer : null;
+
+  let coinsAwarded = 0;
+  let xpAwarded = 0;
+  if (validSlayer) {
+    coinsAwarded =
+      rankCfg.minCoins +
+      Math.floor(rng() * (rankCfg.maxCoins - rankCfg.minCoins + 1));
+    xpAwarded = rankCfg.xp;
+    validSlayer.coins += coinsAwarded;
+    grantCharacterXp(
+      validSlayer,
+      xpAwarded,
+      world,
+      options?.emitEvent
+        ? (type, msg, target) => options.emitEvent?.(type, msg, target)
+        : undefined
+    );
+    addDiaryEntry(
+      validSlayer,
+      world.time,
+      `Algoz de ${getNemesisDisplayName(deadNemesis)}: pôs fim definitivo à ameaça em combate.`,
+      'milestone'
+    );
+  }
+
+  // Fama da Guilda respeitando teto por rank (+1 / +2 / +4) apenas quando grupo da Guilda participou
+  const involvedPartySet = new Set<string>(options?.involvedPartyIds ?? []);
+  if (validSlayer) {
+    const slayerParty = (world.guildParties ?? []).find(
+      (gp) =>
+        (validSlayer.partyId && gp.id === validSlayer.partyId) ||
+        gp.leaderId === validSlayer.id ||
+        gp.viceLeaderId === validSlayer.id ||
+        gp.contractorIds.includes(validSlayer.id)
+    );
+    if (slayerParty) {
+      involvedPartySet.add(slayerParty.id);
+    }
+  }
+
+  let fameTopUpTotal = 0;
+  for (const gpId of involvedPartySet) {
+    const gp = (world.guildParties ?? []).find((p) => p.id === gpId);
+    if (!gp) continue;
+    const alreadyGrantedByContract = options?.contractFameByPartyId?.get(gp.id) ?? 0;
+    const topUp = Math.max(0, rankCfg.fameCap - alreadyGrantedByContract);
+    if (topUp > 0) {
+      gp.fame += topUp;
+      fameTopUpTotal += topUp;
+      gp.history = [
+        ...(gp.history ?? []).slice(-11),
+        `Dia ${world.time.totalDays}: Abate do Nêmesis ${getNemesisDisplayName(deadNemesis)} (+${topUp} Fama).`,
+      ];
+    }
+  }
+
+  // Loot Raro/Lendário extra em bolsinha normal apenas se o Nêmesis não carregar nenhum item Raro/Lendário/Único/Relíquia
+  const alreadyHasRare =
+    options?.alreadyCarriedRareOrBetter ?? hasNemesisRareOrBetterCarriedItem(deadNemesis);
+  let extraLootRarity: 'Raro' | 'Lendário' | null = null;
+  if (!alreadyHasRare && rank >= 2) {
+    if (rank >= 3) {
+      extraLootRarity = rng() < 0.15 ? 'Lendário' : 'Raro';
+    } else if (rng() < 0.4) {
+      extraLootRarity = 'Raro';
+    }
+  }
+
+  if (extraLootRarity) {
+    const preferredTier = rank >= 3 ? 2 : 1;
+    let eligibleRecipes = FORGE_RECIPES.filter(
+      (r) => r.stage === '5A' && r.forgeLevelRequired === preferredTier
+    );
+    if (eligibleRecipes.length === 0) {
+      eligibleRecipes = FORGE_RECIPES.filter((r) => r.stage === '5A');
+    }
+    const chosenRecipe =
+      eligibleRecipes[Math.floor(rng() * eligibleRecipes.length)] ?? FORGE_RECIPES[0];
+    if (chosenRecipe) {
+      const baseCrafted = buildCraftedItemFromRecipe(
+        world,
+        chosenRecipe,
+        extraLootRarity,
+        undefined,
+        () => 0
+      );
+      const droppedItem: CraftedItem = {
+        ...baseCrafted,
+        id: `nemdrop_${world.nextId++}`,
+        name:
+          extraLootRarity === 'Lendário'
+            ? `${chosenRecipe.name} Ancestral`
+            : `${chosenRecipe.name} Fina`,
+      };
+      const pouchParams = {
+        x: deadNemesis.x,
+        y: deadNemesis.y,
+        coins: 0,
+        dungeonLoot: 0,
+        craftedItem: droppedItem,
+        rarity: extraLootRarity as ItemRarity,
+        isHighRarity: extraLootRarity === 'Lendário',
+        sourceName: getNemesisDisplayName(deadNemesis),
+      };
+      if (options?.spawnPouch) {
+        options.spawnPouch(world, pouchParams);
+      } else {
+        if (!Array.isArray(world.lootPouches)) {
+          world.lootPouches = [];
+        }
+        world.lootPouches.push({
+          id: `pouch_${world.nextId++}`,
+          x: Math.round(pouchParams.x),
+          y: Math.round(pouchParams.y),
+          coins: 0,
+          dungeonLoot: 0,
+          craftedItem: droppedItem,
+          rarity: extraLootRarity,
+          isHighRarity: extraLootRarity === 'Lendário',
+          createdDay: world.time.totalDays,
+          expiresDay: world.time.totalDays + 5,
+          claimed: false,
+          sourceName: pouchParams.sourceName,
+        });
+      }
+    }
+  }
+
+  // Boost leve e direto de humor/moral para Ranks 2 e 3 (abatedor + aldeões próximos/parentes de vítimas)
+  let moodBoostedCount = 0;
+  if (rank >= 2) {
+    const today = world.time.totalDays;
+    if (validSlayer) {
+      addMoodMemory(validSlayer, 'combat_victory', today, {
+        label: `Algoz de ${deadNemesis.name}`,
+        delta: rank >= 3 ? 14 : 10,
+        durationDays: rank >= 3 ? 4 : 3,
+      });
+      moodBoostedCount++;
+    }
+
+    // Identifica vítimas conhecidas para beneficiar parentes vivos + aldeões próximos ao abate
+    const victimIds = new Set<string>();
+    for (const ag of world.agents) {
+      if (!ag.alive && ag.species === 'human') {
+        if (
+          ag.downedByAgentId === deadNemesis.id ||
+          (ag.downedByLabel && ag.downedByLabel.includes(deadNemesis.name))
+        ) {
+          victimIds.add(ag.id);
+        }
+      }
+    }
+
+    for (const other of world.agents) {
+      if (!other.alive || other.species !== 'human') continue;
+      if (validSlayer && other.id === validSlayer.id) continue;
+
+      const isNearby = Math.hypot(other.x - deadNemesis.x, other.y - deadNemesis.y) <= 280;
+      const isVictimRelative =
+        (other.partnerId != null && victimIds.has(other.partnerId)) ||
+        other.childrenIds.some((cid) => victimIds.has(cid)) ||
+        (other.parents != null &&
+          (victimIds.has(other.parents[0]) || victimIds.has(other.parents[1])));
+      const isSlayerVillageMourner =
+        Boolean(validSlayer?.villageId && other.villageId === validSlayer.villageId) &&
+        other.acquiredTraits.includes('Luto');
+
+      if (isNearby || isVictimRelative || isSlayerVillageMourner) {
+        addMoodMemory(other, 'vengeance_settled', today, {
+          label: `Queda de ${deadNemesis.name}`,
+          delta: rank >= 3 ? 8 : 6,
+          durationDays: rank >= 3 ? 3 : 2,
+        });
+        moodBoostedCount++;
+      }
+    }
+  }
+
+  // Evento destacado na Crônica para abate de Rank 3 (Flagelo)
+  let chronicleHighlighted = false;
+  if (rank >= 3) {
+    const msg = `Feito Lendário: ${
+      validSlayer ? validSlayer.name : 'a defesa do vale'
+    } abateu definitivamente o Flagelo ${getNemesisDisplayName(deadNemesis)}!`;
+    if (options?.emitEvent) {
+      options.emitEvent(
+        'raid',
+        msg,
+        { agentId: validSlayer?.id ?? deadNemesis.id, x: deadNemesis.x, y: deadNemesis.y },
+        { isMilestone: true }
+      );
+      if (world.events[0] && world.events[0].message === msg) {
+        world.events[0].isMilestone = true;
+      }
+    } else {
+      world.events.unshift({
+        id: `evt_${world.nextId++}`,
+        day: world.time.dayOfSeason,
+        year: world.time.year,
+        season: world.time.season,
+        type: 'raid',
+        message: msg,
+        isMilestone: true,
+        target: { agentId: validSlayer?.id ?? deadNemesis.id, x: deadNemesis.x, y: deadNemesis.y },
+      });
+    }
+    chronicleHighlighted = true;
+  }
+
+  return {
+    granted: true,
+    coinsAwarded,
+    xpAwarded,
+    fameTopUpTotal,
+    extraLootRarity,
+    moodBoostedCount,
+    chronicleHighlighted,
+  };
+}
+
 

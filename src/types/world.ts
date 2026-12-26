@@ -1718,6 +1718,8 @@ export interface NemesisProfile {
   lastCampName?: string;
   /** Dia da morte definitiva (mantido 12 dias em "Mortos recentes") */
   deathDay?: number | null;
+  /** Trava persistida de idempotência: recompensas de abate real disparam no máximo 1 vez */
+  rewardGranted?: boolean;
   /** Histórico compacto (máx. 5 feitos) */
   deeds: NemesisDeed[];
 }

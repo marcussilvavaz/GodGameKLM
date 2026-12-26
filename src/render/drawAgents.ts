@@ -25,6 +25,7 @@ import {
   resolveHumanoidRigProfile,
 } from './villagerRig';
 import { drawAnimalQuadrupedRig } from './quadrupedRig';
+import { getNemesisRankVisualTheme, getNemesisVisualScale } from './nemesisVisuals';
 
 const INK = '#3b2f24';
 
@@ -227,6 +228,10 @@ export function drawAgent(
   const expression = getAgentExpression(agent, isMoving);
 
   const isGoblin = agent.species === 'goblin';
+  const isBandit = agent.species === 'bandit';
+  const isNemesisUnit = Boolean(agent.nemesis && (isGoblin || isBandit));
+  const nemesisScale = getNemesisVisualScale(agent);
+  const nemesisTheme = isNemesisUnit ? getNemesisRankVisualTheme(agent.nemesis!.rank) : null;
   const baseScale = isGoblin ? 1.16 : 1.48;
   const ageScale =
     lifeStage === 'child'
@@ -236,7 +241,7 @@ export function drawAgent(
         : lifeStage === 'elder'
           ? 0.93
           : 1.0;
-  const scale = baseScale * ageScale;
+  const scale = baseScale * ageScale * nemesisScale;
 
   const headRadius = lifeStage === 'child' ? 8.6 : lifeStage === 'youth' ? 8.1 : 7.6;
   const elderStoop = lifeStage === 'elder' ? 2.6 * facing : 0;
@@ -248,7 +253,11 @@ export function drawAgent(
         : lifeStage === 'elder'
           ? 15.5
           : 17.2;
-  const tunicColor = isGoblin ? '#6E5035' : getSeasonalTunicColor(appearance.tunicColor, season);
+  const tunicColor = nemesisTheme
+    ? nemesisTheme.clothTintHex
+    : isGoblin
+      ? '#6E5035'
+      : getSeasonalTunicColor(appearance.tunicColor, season);
 
   const raceHeightFactor =
     agent.species === 'human'
@@ -289,17 +298,27 @@ export function drawAgent(
     agent.species === 'human' || agent.species === 'goblin' || agent.species === 'bandit';
   const hasArticulatedRig = canUseArticulatedRig && isHumanoidRigReadyForAgent(agent);
 
-  // Ferramenta sempre visível na mão (ação ativa tem prioridade; senão usa ferramenta do ofício/papel)
+  // Ferramenta sempre visível na mão (armas saqueadas em Goblins/Bandidos têm prioridade visual)
+  const lootedNpcWeapon: HeldItem | null =
+    (isGoblin || isBandit) &&
+    action !== 'resting' &&
+    lifeStage !== 'child' &&
+    agent.equipment?.weaponKind &&
+    (Boolean(agent.equippedValuableItems?.weapon) || (isBandit && agent.heldItem === 'none'))
+      ? agent.equipment.weaponKind
+      : null;
   const effectiveItem: HeldItem =
-    agent.heldItem !== 'none'
-      ? agent.heldItem
-      : action === 'resting' || (!isGoblin && (lifeStage === 'child' || lifeStage === 'youth'))
-        ? 'none'
-        : isGoblin
-          ? lifeStage === 'child'
-            ? 'dagger'
-            : getGoblinHeldItem(agent)
-          : getDefaultProfessionTool(agent.profession, agent);
+    lootedNpcWeapon !== null
+      ? lootedNpcWeapon
+      : agent.heldItem !== 'none'
+        ? agent.heldItem
+        : action === 'resting' || (!isGoblin && (lifeStage === 'child' || lifeStage === 'youth'))
+          ? 'none'
+          : isGoblin
+            ? lifeStage === 'child'
+              ? 'dagger'
+              : getGoblinHeldItem(agent)
+            : getDefaultProfessionTool(agent.profession, agent);
 
   ctx.save();
   ctx.translate(x, y);
@@ -315,7 +334,7 @@ export function drawAgent(
       : `rgba(244, 193, 78, ${pulse.toFixed(2)})`;
     ctx.lineWidth = 2.8;
     ctx.beginPath();
-    ctx.ellipse(0, 2, 22, 11.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 2, 22 * nemesisScale, 11.5 * nemesisScale, 0, 0, Math.PI * 2);
     ctx.stroke();
 
     ctx.fillStyle = inDanger ? 'rgba(214, 82, 62, 0.16)' : 'rgba(244, 193, 78, 0.16)';
@@ -333,8 +352,8 @@ export function drawAgent(
 
     // Sombra elíptica sincronizada com a escala real do personagem (desenhada sobre o terreno, abaixo dos pés)
     const speciesShadowFactor = isGoblin ? 0.72 : 1.0;
-    const shadowRx = 11.8 * ageScale * speciesShadowFactor * 1.18 * motion.shadowScale;
-    const shadowRy = 5.3 * ageScale * speciesShadowFactor * 1.15 * motion.shadowScale;
+    const shadowRx = 11.8 * ageScale * speciesShadowFactor * 1.18 * motion.shadowScale * nemesisScale;
+    const shadowRy = 5.3 * ageScale * speciesShadowFactor * 1.15 * motion.shadowScale * nemesisScale;
     ctx.fillStyle = 'rgba(38, 30, 20, 0.27)';
     ctx.beginPath();
     ctx.ellipse((motion.swayX + recoilX) * 0.35, 2.4, shadowRx, shadowRy, 0, 0, Math.PI * 2);
@@ -353,8 +372,9 @@ export function drawAgent(
             : 1;
       const rigTx = recoilX;
       const rigTy = recoilY;
-      const rigSx = 1 + recoilSquash;
-      const rigSy = Math.max(0.76, 1 - recoilSquash * 0.7);
+      // Escala Nêmesis ancorada nos pés (0, 0): corpo, arma e escudo crescem juntos
+      const rigSx = (1 + recoilSquash) * nemesisScale;
+      const rigSy = Math.max(0.76, 1 - recoilSquash * 0.7) * nemesisScale;
       const recoilMag = Math.hypot(recoilX, recoilY);
       const hitFlashAlpha =
         recoilMag > 0.35 ? Math.min(0.68, (recoilMag / 5.5) * 0.65) : 0;
@@ -423,7 +443,7 @@ export function drawAgent(
         }
       }
 
-      const effectiveCharHeight = hasArticulatedRig
+      const effectiveCharHeight = (hasArticulatedRig
         ? 56.0 *
           resolveHumanoidRigProfile(
             agent.lifeStage,
@@ -433,7 +453,7 @@ export function drawAgent(
             agent.goblinRole
           ).bodyScaleY *
           computeIndividualBodyScale(agent.id).heightScale
-        : paperDollHeight;
+        : paperDollHeight) * nemesisScale;
       const hatHeadroom =
         (isGoblin && agent.goblinRole === 'shaman') ||
         isClanLeader ||
@@ -466,7 +486,8 @@ export function drawAgent(
         drawProtagonistStar(ctx, 0, starY, animTime, inDanger);
       }
 
-      if (isSelected) {
+      // Nêmesis usam placa única unificada na camada superior (canvasRenderer.ts) — nunca duplicar
+      if (isSelected && !isNemesisUnit) {
         drawSelectedNameplate(ctx, agent.name, isProtagonist, inDanger, animTime);
       }
 
@@ -825,8 +846,8 @@ export function drawAgent(
     drawProtagonistStar(ctx, 0, starY, animTime, inDanger);
   }
 
-  // Nome discreto abaixo do personagem quando selecionado
-  if (isSelected) {
+  // Nome discreto abaixo do personagem quando selecionado (suprimido para Nêmesis: placa unificada na camada superior)
+  if (isSelected && !isNemesisUnit) {
     drawSelectedNameplate(ctx, agent.name, isProtagonist, inDanger, animTime);
   }
 
@@ -1742,8 +1763,9 @@ export function drawAgentSpeechOverlays(
     const bob = isMoving
       ? Math.abs(Math.sin(agent.walkPhase)) * 4.2
       : Math.sin(animTime * 2.2 + agent.x) * 0.45;
+    const nemScale = getNemesisVisualScale(agent);
     const paperDollHeight =
-      agent.species === 'goblin'
+      (agent.species === 'goblin'
         ? agent.goblinRole === 'hobgoblin'
           ? 50.0
           : agent.lifeStage === 'child'
@@ -1755,7 +1777,7 @@ export function drawAgentSpeechOverlays(
             ? 49.0
             : agent.lifeStage === 'elder'
               ? 52.0
-              : 56.0;
+              : 56.0) * nemScale;
     const isCombatBubble =
       agent.action === 'defending' ||
       agent.action === 'raiding' ||

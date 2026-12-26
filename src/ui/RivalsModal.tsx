@@ -1,7 +1,11 @@
 import { memo, useEffect, useMemo, useState } from 'react';
 import { Crosshair, Flame, ShieldAlert, Skull, Swords, X } from 'lucide-react';
 import type { WorldState } from '../types/world';
-import { getRivalsSnapshot, type RivalListEntry } from '../simulation/nemesis';
+import {
+  getNemesisContractRank,
+  getRivalsSnapshot,
+  type RivalListEntry,
+} from '../simulation/nemesis';
 
 export interface RivalsModalProps {
   isOpen: boolean;
@@ -11,17 +15,14 @@ export interface RivalsModalProps {
 }
 
 function getRankBadge(entry: RivalListEntry): { label: string; className: string } {
-  const nem = entry.agent.nemesis;
-  const rank = nem?.rank ?? 1;
-  const notoriety = nem?.notoriety ?? 0;
-  const scarred = Boolean(nem?.scarred) && entry.status !== 'presumed_dead';
-  if (rank >= 3 || notoriety >= 6 || scarred) {
+  const contractRank = getNemesisContractRank(entry.agent.nemesis?.rank ?? 1);
+  if (contractRank === 'S') {
     return {
       label: 'Rank S',
       className: 'border-[#B96448] bg-[#F6DFD7] text-[#7D2415]',
     };
   }
-  if (rank >= 2 || notoriety >= 3) {
+  if (contractRank === 'A') {
     return {
       label: 'Rank A',
       className: 'border-[#C6994B] bg-[#F5E8C8] text-[#6B4A14]',

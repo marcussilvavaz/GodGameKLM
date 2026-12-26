@@ -15,7 +15,8 @@ export type TintMode =
   | 'slime_elemental'
   | 'rig_skin'
   | 'chicken_plumage'
-  | 'pet_coat';
+  | 'pet_coat'
+  | 'nemesis_headgear';
 
 interface Rgb {
   r: number;
@@ -186,6 +187,38 @@ function tintHairPixels(data: Uint8ClampedArray, target: Rgb): void {
     data[p] = clampByte(r * inkWeight + tr * (1 - inkWeight));
     data[p + 1] = clampByte(g * inkWeight + tg * (1 - inkWeight));
     data[p + 2] = clampByte(b * inkWeight + tb * (1 - inkWeight));
+  }
+}
+
+/**
+ * Aplica tingimento de tecido por Rank de Nêmesis em chapéus/capuzes (`hat_bandit_hood`,
+ * `hat_hobgoblin_helm`, `hat_shaman`), preservando contornos `#3b2f24`, ossos/crânio claro
+ * e destaques metálicos frios. Zero `ctx.filter` por frame; cache offscreen isolado.
+ */
+function tintNemesisHeadgearPixels(data: Uint8ClampedArray, target: Rgb): void {
+  for (let p = 0; p < data.length; p += 4) {
+    const a = data[p + 3];
+    if (a < 24) continue;
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+
+    // Preserva contorno nanquim escuro
+    if (lum < 0.20) continue;
+    // Preserva ossos/crânio/dentes brancos do xamã e reflexos claros de metal frio
+    if (lum >= 0.76 && chroma < 26) continue;
+    if (lum >= 0.56 && chroma < 14 && b >= r - 2) continue;
+
+    const shade = Math.max(0.45, Math.min(1.18, 0.42 + lum * 0.78));
+    const mix = 0.46;
+    const tr = clampByte(target.r * shade);
+    const tg = clampByte(target.g * shade);
+    const tb = clampByte(target.b * shade);
+    data[p] = clampByte(r * (1 - mix) + tr * mix);
+    data[p + 1] = clampByte(g * (1 - mix) + tg * mix);
+    data[p + 2] = clampByte(b * (1 - mix) + tb * mix);
   }
 }
 
@@ -745,6 +778,8 @@ export function getTintedAgentSprite(
       tintChickenPlumagePixels(raw, target);
     } else if (mode === 'pet_coat') {
       tintPetCoatPixels(raw, target);
+    } else if (mode === 'nemesis_headgear') {
+      tintNemesisHeadgearPixels(raw, target);
     }
 
     ctx.putImageData(imgData, 0, 0);

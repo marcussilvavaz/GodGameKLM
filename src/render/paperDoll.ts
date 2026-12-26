@@ -2150,7 +2150,7 @@ export function drawPaperDollLayers(
   let specialBodySprite: ProcessedSprite | null = null;
   let specialBodyAnchor: LayerAnchor | null = null;
   const isBandit = agent.species === 'bandit';
-  if (isBandit) {
+  if (isBandit && armorTier === 'none') {
     specialBodySprite = getLoadedSprite('outfit_bandit');
     specialBodyAnchor = PAPER_DOLL_ANCHORS.outfit_bandit;
   } else if (isProphet && agent.prophet) {

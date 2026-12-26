@@ -53,7 +53,7 @@ import {
   spawnLootPouch,
 } from './monsters';
 import { resolveAgentVsAgentAttack } from './goblins';
-import { isNemesisHidden } from './nemesis';
+import { getNemesisContractRank, isNemesisHidden } from './nemesis';
 import { ensureAgentEquipment } from './economy';
 import { ensureAgentBag, MAX_AGENT_POTIONS } from './inventory';
 import { syncAgentEquipmentSlots } from './equipmentSets';
@@ -334,18 +334,31 @@ function isQuestLockedByLivingReturnParty(world: WorldState, questId: string): b
   );
 }
 
+export interface SettleHuntQuestsResult {
+  contractFameByPartyId: Map<string, number>;
+  involvedPartyIds: string[];
+}
+
 /**
- * v0.40.9 / v0.41.0: Liquida contratos hunt/Rank S/crise/Nêmesis quando o alvo (monstro ou agente)
- * morre (idempotente, sem WeakMap). Exige dano real (`hasDealtDamageToTarget === true`) para pagar
- * recompensa; sem dano fecha como `expired` sem recompensa e sem penalizar defeatMarks/questsFailed.
+ * v0.40.9 / v0.41.0 / v0.41.1: Liquida contratos hunt/Rank S/crise/Nêmesis quando o alvo
+ * (monstro ou agente) morre (idempotente, sem WeakMap).
+ * - Exige dano real (`hasDealtDamageToTarget === true`) E morte em combate (`isCombatDeath !== false`)
+ *   para pagar recompensa.
+ * - Se o alvo morrer por causas naturais (idade, fome, doença), expira sem pagamento mesmo com dano prévio.
  */
 function settleHuntQuestsOnTargetDeath(
   world: WorldState,
   target: { id: string; kind: 'monster' | 'agent'; x: number; y: number },
-  emitEvent?: GuildEventEmitter
-): void {
+  emitEvent?: GuildEventEmitter,
+  options?: { isCombatDeath?: boolean }
+): SettleHuntQuestsResult {
+  const result: SettleHuntQuestsResult = {
+    contractFameByPartyId: new Map<string, number>(),
+    involvedPartyIds: [],
+  };
   const quests = world.guildQuests;
-  if (!quests || quests.length === 0) return;
+  if (!quests || quests.length === 0) return result;
+  const isCombatDeath = options?.isCombatDeath !== false;
 
   for (const quest of quests) {
     if (quest.kind !== 'hunt' || quest.targetId !== target.id) continue;
@@ -366,7 +379,7 @@ function settleHuntQuestsOnTargetDeath(
       (gp) => gp.activeQuestId === quest.id || (party && gp.id === party.id)
     );
 
-    if (quest.hasDealtDamageToTarget) {
+    if (isCombatDeath && quest.hasDealtDamageToTarget) {
       quest.status = 'completed';
       if (party) {
         party.state = 'returning';
@@ -376,6 +389,13 @@ function settleHuntQuestsOnTargetDeath(
         const fameGain = quest.questRank === 'S' || quest.isGlobalCrisis ? 4 : quest.dangerTier >= 3 ? 2 : 1;
         guildParty.fame += fameGain;
         guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
+        result.contractFameByPartyId.set(
+          guildParty.id,
+          (result.contractFameByPartyId.get(guildParty.id) ?? 0) + fameGain
+        );
+        if (!result.involvedPartyIds.includes(guildParty.id)) {
+          result.involvedPartyIds.push(guildParty.id);
+        }
         appendGuildPartyHistory(
           guildParty,
           `Dia ${world.time.totalDays}: Concluiu "${quest.title}" (+${fameGain} Fama).`
@@ -411,45 +431,55 @@ function settleHuntQuestsOnTargetDeath(
         }
       );
     } else {
-      // Zero dano real causado por esta vila: encerra como 'expired' sem recompensa e sem penalidade
+      // Sem dano real causado por esta vila OU morte não-combate (idade/fome/doença):
+      // encerra como 'expired' sem recompensa e sem penalidade.
       quest.status = 'expired';
       quest.assignedPartyId = null;
+      const reason = !isCombatDeath
+        ? 'alvo faleceu por causas naturais'
+        : 'alvo abatido antes do engajamento';
       if (party && party.state !== 'returning' && party.state !== 'retreating') {
         party.state = 'returning';
-        party.retreatReason = 'alvo abatido antes do engajamento';
+        party.retreatReason = reason;
       }
       if (guildParty && guildParty.activeQuestId === quest.id) {
         guildParty.status = 'retreating';
         appendGuildPartyHistory(
           guildParty,
-          `Dia ${world.time.totalDays}: "${quest.title}" encerrado (alvo abatido por terceiros).`
+          `Dia ${world.time.totalDays}: "${quest.title}" encerrado (${reason}).`
         );
       }
     }
   }
+
+  return result;
 }
 
 export function settleHuntQuestsOnMonsterDeath(
   world: WorldState,
   monster: Monster,
-  emitEvent?: GuildEventEmitter
-): void {
-  settleHuntQuestsOnTargetDeath(
+  emitEvent?: GuildEventEmitter,
+  options?: { isCombatDeath?: boolean }
+): SettleHuntQuestsResult {
+  return settleHuntQuestsOnTargetDeath(
     world,
     { id: monster.id, kind: 'monster', x: monster.x, y: monster.y },
-    emitEvent
+    emitEvent,
+    options
   );
 }
 
 export function settleHuntQuestsOnAgentDeath(
   world: WorldState,
   agent: Agent,
-  emitEvent?: GuildEventEmitter
-): void {
-  settleHuntQuestsOnTargetDeath(
+  emitEvent?: GuildEventEmitter,
+  options?: { isCombatDeath?: boolean }
+): SettleHuntQuestsResult {
+  return settleHuntQuestsOnTargetDeath(
     world,
     { id: agent.id, kind: 'agent', x: agent.x, y: agent.y },
-    emitEvent
+    emitEvent,
+    options
   );
 }
 
@@ -1191,9 +1221,10 @@ export function refreshGuildQuestBoard(
     for (const nem of activeNemeses) {
       if (nonPlayerCount() >= maxBoardQuests + 1) break;
       const np = nem.nemesis!;
-      const isRankS = np.rank >= 3 || np.notoriety >= 6 || Boolean(np.scarred);
-      const isRankA = !isRankS && (np.rank >= 2 || np.notoriety >= 3);
-      const questRank: GuildQuest['questRank'] = isRankS ? 'S' : isRankA ? 'A' : 'B';
+      // v0.41.1: Alinhamento estrito ao nemesis.rank (1 -> B, 2 -> A, 3 -> S)
+      const questRank: GuildQuest['questRank'] = getNemesisContractRank(np.rank);
+      const isRankS = questRank === 'S';
+      const isRankA = questRank === 'A';
       const dangerTier = isRankS ? 4 : isRankA ? 3 : 2;
       const scarBonusCoins = np.scarred ? 12 : 0;
       const scarBonusXp = np.scarred ? 25 : 0;

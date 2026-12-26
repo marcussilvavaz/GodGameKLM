@@ -26,6 +26,7 @@ import {
   type WorldState,
 } from '../types/world';
 import { isNemesisHidden } from '../simulation/nemesis';
+import { drawNemesisWorldOverlays } from './nemesisVisuals';
 import {
   clearCorpses,
   getBloodColorForEntity,
@@ -3332,6 +3333,18 @@ export function renderWorld(
   if (!world.divineEyeActive && world.fogOfWar) {
     drawParchmentFog(ctx, renderer, world);
   }
+
+  // 3b2. Camada superior limpa de Nêmesis (letreiro unificado abaixo dos pés + insígnia discreta acima da cabeça)
+  drawNemesisWorldOverlays(
+    ctx,
+    world,
+    selection?.type === 'agent' ? selection.id : null,
+    camera.zoom,
+    activeTextSpeechIds,
+    viewBounds,
+    isPointRevealed,
+    renderer.animTime
+  );
 
   // 3c. Camada superior limpa para os balões de fala em texto (máx. 2, sem sobreposição e presos dentro da tela)
   if (activeTextSpeechIds.size > 0 && world.showActionBubbles !== false) {

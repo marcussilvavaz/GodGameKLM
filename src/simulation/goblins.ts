@@ -105,6 +105,7 @@ import {
   getNemesisCombatModifiers,
   getNemesisSpeedMultiplier,
   isNemesisHidden,
+  NEMESIS_MAX_PER_CAMP,
   recordNemesisDeed,
   shouldNemesisRetreatEarly,
   tryTriggerNemesisCheatedDeath,
@@ -144,6 +145,9 @@ import { syncAgentEquipmentSlots } from './equipmentSets';
 export const GOBLIN_ADULT_HEIGHT = 44;
 export const GOBLIN_CAMP_INITIAL_COUNT = 5;
 export const GOBLIN_CAMP_MAX_POP = 12;
+export const GOBLIN_CAMP_SPLIT_POP_THRESHOLD = 10;
+export const GOBLIN_CAMP_MAX_ACTIVE_NATURAL = 3;
+export const GOBLIN_CAMP_SPLIT_MIN_CAMP_DIST = 800;
 export const GOBLIN_CAMP_MAX_TENTS = 5;
 export const GOBLIN_TENT_WOOD_COST = 10;
 export const GOBLIN_TENT_CAPACITY = 3;
@@ -526,7 +530,8 @@ function pickUniqueGoblinName(world: WorldState, rng: () => number): string {
 export function findDryGoblinCampSite(
   world: WorldState,
   rng: () => number,
-  avoidChunk?: { col: number; row: number } | null
+  avoidChunk?: { col: number; row: number } | null,
+  minCampDistance = 600
 ): { x: number; y: number; col: number; row: number; biomeTheme: ChunkBiomeRegion['theme'] } | null {
   const { cols, rows } = getMapGridDims(world.map);
   const centerChunk = getCenterChunk(world.map);
@@ -581,7 +586,7 @@ export function findDryGoblinCampSite(
     if ((world.dungeons ?? []).some((d) => Math.hypot(d.x - x, d.y - y) < 340)) return false;
     if (
       (world.goblinCamps ?? []).some(
-        (c) => c.state === 'active' && Math.hypot(c.centerX - x, c.centerY - y) < 600
+        (c) => c.state === 'active' && Math.hypot(c.centerX - x, c.centerY - y) < minCampDistance
       )
     ) {
       return false;
@@ -1040,6 +1045,247 @@ export function foundGoblinCamp(
   );
 
   return camp;
+}
+
+/**
+ * v0.41.1: Expansão natural de acampamento goblin (`10 -> 5 + 5`).
+ * Divide um acampamento ativo com `>= 10` goblins vivos quando o total de acampamentos
+ * ativos no mapa for `< 3`, respeitando distância mínima de `800 px` entre centros.
+ * Transfere 5 goblins existentes e metade de `food`/`wood` sem spawnar nenhum goblin novo,
+ * preservando vínculos internos e o teto local de no máximo 2 Nêmesis por acampamento ativo.
+ */
+export function trySplitGoblinCamp(
+  world: WorldState,
+  sourceCamp: GoblinCamp,
+  rng: () => number,
+  emitEvent?: GoblinEventEmitter
+): GoblinCamp | null {
+  if (sourceCamp.state !== 'active') return null;
+  if (!Array.isArray(world.goblinCamps)) {
+    world.goblinCamps = [];
+  }
+  const activeCampsCount = world.goblinCamps.filter((c) => c.state === 'active').length;
+  if (activeCampsCount >= GOBLIN_CAMP_MAX_ACTIVE_NATURAL) return null;
+
+  const alive = getAliveCampGoblins(world, sourceCamp.id);
+  if (alive.length < GOBLIN_CAMP_SPLIT_POP_THRESHOLD) return null;
+
+  const site = findDryGoblinCampSite(
+    world,
+    rng,
+    { col: sourceCamp.chunkCol, row: sourceCamp.chunkRow },
+    GOBLIN_CAMP_SPLIT_MIN_CAMP_DIST
+  );
+  if (!site) return null;
+
+  const transferCount = Math.floor(alive.length / 2); // 10 -> 5 + 5
+  const activeRaiderIds = new Set(
+    world.activeGoblinRaid?.campId === sourceCamp.id ? world.activeGoblinRaid.raiderIds : []
+  );
+
+  const isWarChief = (g: Agent): boolean =>
+    g.goblinRole === 'hobgoblin' && !g.goblinRelicAscended;
+
+  const nemeses = alive.filter((g) => Boolean(g.nemesis));
+  const regulars = alive.filter((g) => !g.nemesis);
+
+  // Equilibra Nêmesis entre os dois acampamentos para nenhum ultrapassar NEMESIS_MAX_PER_CAMP (2)
+  const desiredNemesisMove =
+    nemeses.length >= 2
+      ? Math.min(
+          NEMESIS_MAX_PER_CAMP,
+          Math.max(nemeses.length - NEMESIS_MAX_PER_CAMP, Math.floor(nemeses.length / 2))
+        )
+      : 0;
+
+  const sortForTransfer = (list: Agent[]): Agent[] =>
+    [...list].sort((a, b) => {
+      // Mantém Chefe de Guerra oficial e invasores em marcha no acampamento de origem
+      const aKeep = (isWarChief(a) ? 4 : 0) + (activeRaiderIds.has(a.id) ? 2 : 0);
+      const bKeep = (isWarChief(b) ? 4 : 0) + (activeRaiderIds.has(b.id) ? 2 : 0);
+      if (aKeep !== bKeep) return aKeep - bKeep;
+      const aChild = a.lifeStage === 'child' ? 1 : 0;
+      const bChild = b.lifeStage === 'child' ? 1 : 0;
+      if (aChild !== bChild) return aChild - bChild;
+      return a.level - b.level;
+    });
+
+  const moved: Agent[] = [];
+  const movedSet = new Set<string>();
+  const pickMoved = (agent: Agent): void => {
+    if (movedSet.has(agent.id) || moved.length >= transferCount) return;
+    moved.push(agent);
+    movedSet.add(agent.id);
+  };
+
+  const sortedNemeses = sortForTransfer(nemeses);
+  for (let i = 0; i < desiredNemesisMove && i < sortedNemeses.length; i++) {
+    pickMoved(sortedNemeses[i]);
+  }
+
+  // Equilibra combatentes e civis entre origem e novo acampamento
+  const regularCombatants = sortForTransfer(
+    regulars.filter((g) => isGoblinCombatantRole(g.goblinRole))
+  );
+  const regularCivilians = sortForTransfer(
+    regulars.filter((g) => !isGoblinCombatantRole(g.goblinRole))
+  );
+  const targetCombatantMoves = Math.floor(
+    alive.filter((g) => isGoblinCombatantRole(g.goblinRole)).length / 2
+  );
+  let movedCombatants = moved.filter((g) => isGoblinCombatantRole(g.goblinRole)).length;
+
+  for (const cand of regularCombatants) {
+    if (moved.length >= transferCount || movedCombatants >= targetCombatantMoves) break;
+    pickMoved(cand);
+    movedCombatants++;
+  }
+  for (const cand of regularCivilians) {
+    if (moved.length >= transferCount) break;
+    pickMoved(cand);
+  }
+  for (const cand of regularCombatants) {
+    if (moved.length >= transferCount) break;
+    pickMoved(cand);
+  }
+  // Fallback defensivo caso quase todos fossem Nêmesis (mantendo teto <= 2 no novo acampamento)
+  for (const cand of sortedNemeses) {
+    if (moved.length >= transferCount) break;
+    const nemesisCountInMoved = moved.filter((g) => Boolean(g.nemesis)).length;
+    if (nemesisCountInMoved >= NEMESIS_MAX_PER_CAMP) break;
+    pickMoved(cand);
+  }
+
+  if (moved.length === 0) return null;
+
+  const campId = `gcamp_${world.nextId++}`;
+  const usedNames = new Set(world.goblinCamps.map((c) => c.name));
+  const availableNames = GOBLIN_CAMP_NAMES.filter((n) => !usedNames.has(n));
+  const name =
+    availableNames.length > 0
+      ? availableNames[Math.floor(rng() * availableNames.length)]
+      : GOBLIN_CAMP_NAMES[world.goblinCamps.length % GOBLIN_CAMP_NAMES.length];
+
+  const transferredFood = Math.floor(Math.max(0, sourceCamp.food) / 2);
+  const transferredWood = Math.floor(Math.max(0, sourceCamp.wood) / 2);
+  sourceCamp.food = Math.max(0, sourceCamp.food - transferredFood);
+  sourceCamp.wood = Math.max(0, sourceCamp.wood - transferredWood);
+
+  const newCamp: GoblinCamp = {
+    id: campId,
+    name,
+    chunkCol: site.col,
+    chunkRow: site.row,
+    biomeTheme: site.biomeTheme,
+    centerX: site.x,
+    centerY: site.y,
+    bannerId: null,
+    food: transferredFood,
+    wood: transferredWood,
+    plunder: 0,
+    foundedDay: world.time.totalDays,
+    nextTentNumber: 1,
+    state: 'active',
+    destroyedDay: null,
+    respawnAfterDays:
+      GOBLIN_CAMP_RESPAWN_MIN_DAYS +
+      Math.floor(rng() * (GOBLIN_CAMP_RESPAWN_MAX_DAYS - GOBLIN_CAMP_RESPAWN_MIN_DAYS + 1)),
+    lastRaidDay: world.time.totalDays,
+    lastSpawnDay: world.time.totalDays,
+  };
+
+  clearNaturalObstaclesInFootprint(world, newCamp.centerX, newCamp.centerY, 'goblin_banner');
+  const banner: Structure = {
+    id: `str_${world.nextId++}`,
+    kind: 'goblin_banner',
+    name: `Estandarte — ${newCamp.name}`,
+    villageId: newCamp.id,
+    x: newCamp.centerX,
+    y: newCamp.centerY,
+    buildProgress: 100,
+    complete: true,
+    level: 1,
+    targetLevel: 1,
+    upgrading: false,
+    capacity: 0,
+    roofColor: '#9E3428',
+    woodTone: '#5C402B',
+    variant: 0,
+  };
+  newCamp.bannerId = banner.id;
+  world.structures.push(banner);
+
+  ensureCampTotem(world, newCamp);
+  ensureCampCage(world, newCamp);
+
+  const newTents: Structure[] = [];
+  for (let t = 0; t < 2; t++) {
+    const tSite = findGoblinTentSite(newCamp, world, rng);
+    if (!tSite) continue;
+    clearNaturalObstaclesInFootprint(world, tSite.x, tSite.y, 'goblin_tent');
+    const tent: Structure = {
+      id: `str_${world.nextId++}`,
+      kind: 'goblin_tent',
+      name: `Tenda Goblin #${newCamp.nextTentNumber++}`,
+      villageId: newCamp.id,
+      x: tSite.x,
+      y: tSite.y,
+      buildProgress: 100,
+      complete: true,
+      level: 1,
+      targetLevel: 1,
+      upgrading: false,
+      capacity: GOBLIN_TENT_CAPACITY,
+      roofColor: '#7B603F',
+      woodTone: '#5A3E29',
+      variant: t,
+    };
+    world.structures.push(tent);
+    newTents.push(tent);
+  }
+
+  // Transfere os goblins existentes preservando vínculos, equipamentos e perfil Nêmesis
+  for (let idx = 0; idx < moved.length; idx++) {
+    const g = moved[idx];
+    const angle = (idx / Math.max(1, moved.length)) * Math.PI * 2 + 0.35;
+    g.goblinCampId = newCamp.id;
+    g.villageId = newCamp.id;
+    g.homeId = newTents.length > 0 ? newTents[idx % newTents.length].id : null;
+    g.isInsideHouse = false;
+    g.x = Math.round(newCamp.centerX + Math.cos(angle) * 64);
+    g.y = Math.round(newCamp.centerY + Math.sin(angle) * 46);
+    g.vx = 0;
+    g.vy = 0;
+    g.targetId = null;
+    g.targetPos = null;
+    g.goblinRaidState = 'idle';
+    g.action = 'wandering';
+    g.actionLabel = 'Fundando novo acampamento';
+    g.thought = `Ajudando a erguer o ${newCamp.name}.`;
+    if (g.nemesis) {
+      g.nemesis.lastCampName = newCamp.name;
+      g.nemesis.fugitive = false;
+    }
+    if (world.activeGoblinRaid?.campId === sourceCamp.id) {
+      world.activeGoblinRaid.raiderIds = world.activeGoblinRaid.raiderIds.filter(
+        (id) => id !== g.id
+      );
+    }
+    addDiaryEntry(
+      g,
+      world.time,
+      `Partiu do ${sourceCamp.name} com seu bando para fundar o ${newCamp.name}.`,
+      'milestone'
+    );
+  }
+
+  world.goblinCamps.push(newCamp);
+  emitEvent?.(
+    'raid',
+    `Superlotado, o ${sourceCamp.name} se dividiu: ${moved.length} goblins marcharam e fundaram o ${newCamp.name}!`,
+    { structureId: banner.id, x: newCamp.centerX, y: newCamp.centerY }
+  );
+  return newCamp;
 }
 
 /**
@@ -1562,13 +1808,19 @@ export function startGoblinRaid(
     scavenger: 2,
     tent_builder: 1,
   };
+  // v0.41.1: Combatentes reais (warrior/archer/shaman/hobgoblin) têm prioridade estrita
+  // sobre civis (scavenger/tent_builder), mesmo quando civis possuem nível mais alto.
   candidates.sort((a, b) => {
+    const aComb = isGoblinCombatantRole(a.goblinRole) ? 1 : 0;
+    const bComb = isGoblinCombatantRole(b.goblinRole) ? 1 : 0;
+    if (aComb !== bComb) return bComb - aComb;
     const pa = rolePriority[a.goblinRole ?? 'scavenger'] + (a.level - 1) * 0.6;
     const pb = rolePriority[b.goblinRole ?? 'scavenger'] + (b.level - 1) * 0.6;
     return pb - pa;
   });
 
-  // Garante diversidade de classes (Hobgoblin + Guerreiro + Arqueiro + Xamã se disponíveis)
+  // Garante diversidade de classes de combate (Hobgoblin + Guerreiro + Arqueiro + Xamã)
+  // e preenche o restante com todos os combatentes saudáveis antes de recorrer a civis.
   const picked: Agent[] = [];
   const wantedOrder: GoblinRole[] = ['hobgoblin', 'warrior', 'archer', 'shaman'];
   for (const wanted of wantedOrder) {
@@ -2402,7 +2654,11 @@ export function resolveAgentVsAgentAttack(
       );
     }
 
-    handleAgentLoss(defender, world, emitEvent, { deathCause: 'combat', rng });
+    handleAgentLoss(defender, world, emitEvent, {
+      deathCause: 'combat',
+      killerAgent: attacker,
+      rng,
+    });
     if (defender.species === 'human') {
       options?.onHumanKilled?.(defender, attacker);
     }
@@ -4733,9 +4989,11 @@ export function updateGoblinCampsDaily(
     return;
   }
   const camps = world.goblinCamps ?? [];
+  const initialCampIds = new Set(camps.map((c) => c.id));
 
   for (let i = 0; i < camps.length; i++) {
     const camp = camps[i];
+    if (!initialCampIds.has(camp.id)) continue;
 
     if (camp.state === 'active') {
       const alive = getAliveCampGoblins(world, camp.id);
@@ -4989,6 +5247,12 @@ export function updateGoblinCampsDaily(
           spawnAsChild ? 'child' : 'adult'
         );
         world.agents.push(newcomer);
+      }
+
+      // 2b. Expansão natural de acampamentos goblins (v0.41.1): ao atingir >= 10 vivos e total ativo < 3
+      const postRecruitAlive = getAliveCampGoblins(world, camp.id);
+      if (postRecruitAlive.length >= GOBLIN_CAMP_SPLIT_POP_THRESHOLD) {
+        trySplitGoblinCamp(world, camp, rng, emitEvent);
       }
 
       // 3. Gatilho de Invasão Periódica (respeitando travas, 2× em Entardecer/Noite e Narrador)

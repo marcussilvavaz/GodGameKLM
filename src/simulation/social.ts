@@ -35,7 +35,11 @@ import {
   resolveEquipmentInheritance,
   settleHuntQuestsOnAgentDeath,
 } from './guild';
-import { creditNemesisHumanKill } from './nemesis';
+import {
+  creditNemesisHumanKill,
+  grantNemesisKillRewards,
+  hasNemesisRareOrBetterCarriedItem,
+} from './nemesis';
 import { recordDeceasedInMemorial } from './settlement6A';
 import { areVillagesAllied, areVillagesAtWar, getOrCreateDiplomaticRelation } from './diplomacy';
 import { getAgentRace } from './races';
@@ -49,7 +53,7 @@ import {
   getBanditsOfCamp,
 } from './bandits';
 import { handleProphetLoss, isSacredProphet } from './lostGod';
-import { dropNpcPreservedValuablesOnDeath } from './monsters';
+import { dropNpcPreservedValuablesOnDeath, spawnLootPouch } from './monsters';
 
 export const FRIEND_AFFINITY_THRESHOLD = 28;
 export const PARTNER_AFFINITY_THRESHOLD = 44;
@@ -1535,7 +1539,7 @@ export function handleAgentLoss(
   deceased: Agent,
   world: WorldState,
   emitEvent?: ClanEventEmitter,
-  options?: { deathCause?: AgentDeathCause; rng?: () => number }
+  options?: { deathCause?: AgentDeathCause; killerAgent?: Agent | null; rng?: () => number }
 ): void {
   if (deceased.deathYear === undefined) {
     deceased.deathYear = world.time.year;
@@ -1619,13 +1623,50 @@ export function handleAgentLoss(
       protected: wasClanLeader || wasProtagonist,
     });
   } else if (deceased.species === 'goblin' || deceased.species === 'bandit') {
+    const cause = options?.deathCause;
+    const isNonCombatDeath =
+      cause === 'natural' ||
+      cause === 'starvation' ||
+      cause === 'disease' ||
+      cause === 'divine' ||
+      (cause === undefined &&
+        (deceased.age >= deceased.maxAge || deceased.needs.hunger >= 95));
+    const isCombatDeath = !isNonCombatDeath;
+
     if (deceased.nemesis) {
       if (deceased.nemesis.deathDay == null) {
         deceased.nemesis.deathDay = world.time.totalDays;
       }
       deceased.nemesis.hiddenUntilDay = undefined;
     }
-    settleHuntQuestsOnAgentDeath(world, deceased, emitEvent);
+
+    // Inspeciona itens valiosos carregados ANTES de dropNpcPreservedValuablesOnDeath limpar os slots
+    const alreadyCarriedRareOrBetter = deceased.nemesis
+      ? hasNemesisRareOrBetterCarriedItem(deceased)
+      : false;
+
+    const huntResult = settleHuntQuestsOnAgentDeath(world, deceased, emitEvent, {
+      isCombatDeath,
+    });
+
+    if (isCombatDeath && deceased.nemesis && !deceased.nemesis.rewardGranted) {
+      const slayer =
+        options?.killerAgent ??
+        (deceased.lastAttackerId
+          ? world.agents.find((ag) => ag.id === deceased.lastAttackerId && ag.alive) ?? null
+          : null);
+      grantNemesisKillRewards(world, deceased, slayer, options?.rng ?? Math.random, {
+        isCombatDeath,
+        alreadyCarriedRareOrBetter,
+        contractFameByPartyId: huntResult.contractFameByPartyId,
+        involvedPartyIds: huntResult.involvedPartyIds,
+        emitEvent: emitEvent
+          ? (type, msg, target) => emitEvent(type, msg, target)
+          : undefined,
+        spawnPouch: spawnLootPouch,
+      });
+    }
+
     dropNpcPreservedValuablesOnDeath(deceased, world);
   }
 

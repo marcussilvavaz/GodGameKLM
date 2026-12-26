@@ -1171,7 +1171,7 @@ function sanitizeNemesisProfile(raw: unknown): NemesisProfile | undefined {
       : 'o Infame';
   const rank: 1 | 2 | 3 = raw.rank === 3 ? 3 : raw.rank === 2 ? 2 : 1;
   const notoriety = isFiniteNumber(raw.notoriety)
-    ? Math.max(1, Math.min(20, Math.floor(raw.notoriety)))
+    ? Math.max(1, Math.min(200, Math.floor(raw.notoriety)))
     : 1;
   const promotedDay = isFiniteNumber(raw.promotedDay) ? Math.max(1, Math.floor(raw.promotedDay)) : 1;
   const killsCount = isFiniteNumber(raw.killsCount) ? Math.max(0, Math.floor(raw.killsCount)) : 0;
@@ -1206,6 +1206,7 @@ function sanitizeNemesisProfile(raw: unknown): NemesisProfile | undefined {
     ...(raw.scarred === true ? { scarred: true } : {}),
     ...(isFiniteNumber(raw.hiddenUntilDay) ? { hiddenUntilDay: Math.floor(raw.hiddenUntilDay) } : {}),
     ...(isFiniteNumber(raw.deathDay) ? { deathDay: Math.floor(raw.deathDay) } : {}),
+    ...(raw.rewardGranted === true ? { rewardGranted: true } : {}),
     ...(raw.fugitive === true ? { fugitive: true } : {}),
     ...(isFiniteNumber(raw.lastChallengeDay) ? { lastChallengeDay: Math.floor(raw.lastChallengeDay) } : {}),
     ...(typeof raw.lastCampName === 'string' && raw.lastCampName.trim().length > 0
