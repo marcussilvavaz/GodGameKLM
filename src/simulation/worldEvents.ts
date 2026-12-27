@@ -25,6 +25,7 @@ import {
 } from './storytellers';
 import { tryTriggerCaravanAmbush } from './caravan';
 import { getWorldRules } from './worldRules';
+import { markResourceSpatialIndexDirty } from './placement';
 
 export type WorldEventEmitter = (
   type: WorldEventType,
@@ -154,6 +155,7 @@ export function triggerMeteorFallEvent(
     shakeTimer: 0,
   };
   world.resources.push(node);
+  markResourceSpatialIndexDirty(world.resources);
   world.lastWorldEventDay = world.time.totalDays;
 
   pushVisualEffectCue(world, { kind: 'storm_bolt', x: spot.x, y: spot.y });
@@ -649,6 +651,7 @@ export function updateWorldEventsDaily(
       (typeof r.expiresDay === 'number' && world.time.totalDays >= r.expiresDay)
     ) {
       world.resources.splice(i, 1);
+      markResourceSpatialIndexDirty(world.resources);
     }
   }
 

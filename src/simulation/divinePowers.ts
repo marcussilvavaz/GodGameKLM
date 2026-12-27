@@ -14,6 +14,7 @@ import type {
 import { CHUNK_HEIGHT, CHUNK_WIDTH } from '../types/world';
 import { createRng, isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
 import { updateOrganicDiscoveries } from './discoveries';
+import { markResourceSpatialIndexDirty } from './placement';
 import { assignOrSwitchProfession, grantMasteryXp } from './professions';
 import { adjustAffinity, areCloseKin, FRIEND_AFFINITY_THRESHOLD } from './social';
 import {
@@ -923,6 +924,7 @@ export function castMapEarthBounty(
       r.growthProgress = Math.min(1, r.growthProgress + 0.4);
       if (r.growthProgress >= 1) {
         r.treeStage = 'adult';
+        markResourceSpatialIndexDirty(world.resources);
         r.amount = r.maxAmount;
       }
       renewedCount++;

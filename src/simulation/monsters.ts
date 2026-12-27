@@ -68,7 +68,7 @@ import {
   populatePeripheralBiomeDecorForChunk,
 } from './mapGenerator';
 import { isNearCompletedOutpost } from './settlement6A';
-import { isPointInsideHill } from './placement';
+import { isPointInsideHill, markResourceSpatialIndexDirty } from './placement';
 import {
   applyAgentHpDelta,
   applyHitToUnconsciousAgent,
@@ -1317,6 +1317,7 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
           world.resources.push(
             makeTreeNode(`res_${world.nextId++}`, variant, x, y, 0.88 + rng() * 0.34, rng)
           );
+          markResourceSpatialIndexDirty(world.resources);
           added++;
         }
 
@@ -1328,6 +1329,7 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
           world.resources.push(
             makeBerryBushNode(`res_${world.nextId++}`, bx, by, 0.9 + rng() * 0.25, 4, rng)
           );
+          markResourceSpatialIndexDirty(world.resources);
         }
 
         const rockGoal =
@@ -1892,6 +1894,7 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
       world.resources.push(
         makeOreVeinNode(`vein_${world.nextId++}`, vs.kind, spot.x, spot.y, 0.94 + rng() * 0.16, rng)
       );
+      markResourceSpatialIndexDirty(world.resources);
       mutated = true;
     }
   }
@@ -5751,6 +5754,7 @@ export function ensureSlimeFields(
 
   for (const village of activeVillages) {
     let field: SlimeFieldState | undefined = world.slimeFields[village.id];
+    const isNewField = !field;
     if (!field) {
       const picked = pickNeighborChunkForSlimeField(world, village, usedChunkKeys, rng);
       if (!picked) continue;
@@ -5767,7 +5771,7 @@ export function ensureSlimeFields(
       usedChunkKeys.add(`${picked.col},${picked.row}`);
     }
 
-    if (!populate) continue;
+    if (!populate || !isNewField) continue;
 
     let aliveInField = world.monsters.filter(
       (m) =>

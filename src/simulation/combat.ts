@@ -65,8 +65,8 @@ import {
 } from './mapGenerator';
 import {
   getSolidCollisionRadiusForDecor,
-  getSolidCollisionRadiusForResource,
   getSolidCollisionRadiusForStructure,
+  hasBlockingSolidResourceAt,
 } from './placement';
 
 export const MIN_STAT = 1;
@@ -1976,15 +1976,7 @@ function isPointBlockedForCharge(
     const dy = y - (s.y - 4);
     if (dx * dx + dy * dy < minDist * minDist) return true;
   }
-  for (let i = 0; i < resources.length; i++) {
-    const res = resources[i];
-    const r = getSolidCollisionRadiusForResource(res);
-    if (r <= 0) continue;
-    const minDist = r + entityRadius;
-    const dx = x - res.x;
-    const dy = y - res.y;
-    if (dx * dx + dy * dy < minDist * minDist) return true;
-  }
+  if (hasBlockingSolidResourceAt(resources, x, y, entityRadius)) return true;
   if (map.decor) {
     for (let i = 0; i < map.decor.length; i++) {
       const d = map.decor[i];

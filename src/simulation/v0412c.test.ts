@@ -148,25 +148,33 @@ test('v0.41.2c: ensureFoundingTentBuilder promove com 2 goblins priorizando scav
   commonWarrior.goblinRole = 'tent_builder';
   assert.equal(ensureFoundingTentBuilder(world, camp, [shaman, nemesisWarrior, commonWarrior]), null);
 
-  // Já existe tenda (mesmo incompleta) → não promove
+  // v0.41.2d: Tenda incompleta sem tent_builder vivo → promove sucessor para concluir a obra
   commonWarrior.goblinRole = 'warrior';
-  world.structures.push({
+  const incompleteTent = {
     id: `str_t_${world.nextId++}`,
-    kind: 'goblin_tent',
+    kind: 'goblin_tent' as const,
     name: 'Tenda #1',
     villageId: camp.id,
     x: camp.centerX + 55,
     y: camp.centerY,
     buildProgress: 20,
     complete: false,
-    level: 1,
-    targetLevel: 1,
+    level: 1 as const,
+    targetLevel: 1 as const,
     upgrading: false,
     capacity: 3,
     roofColor: '#7B603F',
     woodTone: '#5A3E29',
     variant: 0,
-  });
+  };
+  world.structures.push(incompleteTent);
+  const successor = ensureFoundingTentBuilder(world, camp, [shaman, nemesisWarrior, commonWarrior]);
+  assert.equal(successor?.id, commonWarrior.id);
+  assert.equal(commonWarrior.goblinRole, 'tent_builder');
+
+  // Todas as tendas completas → não promove
+  commonWarrior.goblinRole = 'warrior';
+  incompleteTent.complete = true;
   assert.equal(ensureFoundingTentBuilder(world, camp, [shaman, nemesisWarrior, commonWarrior]), null);
 });
 

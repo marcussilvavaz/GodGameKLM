@@ -12,6 +12,7 @@ import { addMoodMemory } from './mood';
 import {
   clearNaturalObstaclesInFootprint,
   evaluateNaturalObstacles,
+  markResourceSpatialIndexDirty,
   overlapsBuiltObjects,
 } from './placement';
 import { isBridgeActive, isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
@@ -227,6 +228,7 @@ export function ensureWildHerbPatches(world: WorldState, rng: () => number): num
       growthProgress: 1,
       shakeTimer: 0,
     });
+    markResourceSpatialIndexDirty(world.resources);
     added++;
   }
 

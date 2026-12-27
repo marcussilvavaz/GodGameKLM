@@ -298,6 +298,7 @@ export function clearNaturalObstaclesInFootprint(
 
     removedIds.add(r.id);
     world.resources.splice(i, 1);
+    markResourceSpatialIndexDirty(world.resources);
     removedResources++;
 
     if (r.kind === 'tree') {
@@ -574,6 +575,163 @@ export function getSolidCollisionRadiusForResource(
   return 0;
 }
 
+export const RESOURCE_SPATIAL_CELL_SIZE = 128;
+
+export interface ResourceSpatialIndex {
+  length: number;
+  dirty: boolean;
+  maxSolidRadius: number;
+  solidIndices: number[];
+  solidRadii: number[];
+  buckets: Map<number, number[]>;
+}
+
+const resourceSpatialIndexMap = new WeakMap<ResourceNode[], ResourceSpatialIndex>();
+// Buffers reutilizáveis para zero alocações no loop quente de movimento/colisão
+const candidatePosBuf: number[] = [];
+
+function getResourceCellKey(cx: number, cy: number): number {
+  return (cx + 512) * 2048 + (cy + 512);
+}
+
+/**
+ * v0.41.2d: Marca o índice espacial de recursos como sujo (O(1)).
+ * Deve ser chamado em mutações de `world.resources` (push/splice/treeStage).
+ */
+export function markResourceSpatialIndexDirty(resources: ResourceNode[]): void {
+  const existing = resourceSpatialIndexMap.get(resources);
+  if (existing) {
+    existing.dirty = true;
+  }
+}
+
+function rebuildResourceSpatialIndex(
+  resources: ResourceNode[],
+  target?: ResourceSpatialIndex
+): ResourceSpatialIndex {
+  const idx: ResourceSpatialIndex = target ?? {
+    length: 0,
+    dirty: false,
+    maxSolidRadius: 0,
+    solidIndices: [],
+    solidRadii: [],
+    buckets: new Map<number, number[]>(),
+  };
+
+  idx.solidIndices.length = 0;
+  idx.solidRadii.length = 0;
+  idx.buckets.clear();
+  idx.maxSolidRadius = 0;
+  idx.length = resources.length;
+  idx.dirty = false;
+
+  for (let i = 0; i < resources.length; i++) {
+    const r = resources[i];
+    const solidR = getSolidCollisionRadiusForResource(r);
+    if (solidR <= 0) continue;
+
+    const solidPos = idx.solidIndices.length;
+    idx.solidIndices.push(i);
+    idx.solidRadii.push(solidR);
+    if (solidR > idx.maxSolidRadius) {
+      idx.maxSolidRadius = solidR;
+    }
+
+    const cx = Math.floor(r.x / RESOURCE_SPATIAL_CELL_SIZE);
+    const cy = Math.floor(r.y / RESOURCE_SPATIAL_CELL_SIZE);
+    const key = getResourceCellKey(cx, cy);
+    let bucket = idx.buckets.get(key);
+    if (!bucket) {
+      bucket = [];
+      idx.buckets.set(key, bucket);
+    }
+    bucket.push(solidPos);
+  }
+
+  resourceSpatialIndexMap.set(resources, idx);
+  return idx;
+}
+
+/**
+ * Obtém o índice espacial e cache de raios de recursos sólidos para `resources`.
+ * Reconstrói automaticamente se a referência mudar, se `length` divergir ou se `dirty` for true.
+ */
+export function getResourceSpatialIndex(resources: ResourceNode[]): ResourceSpatialIndex {
+  const existing = resourceSpatialIndexMap.get(resources);
+  if (!existing) {
+    return rebuildResourceSpatialIndex(resources);
+  }
+  if (existing.dirty || existing.length !== resources.length) {
+    return rebuildResourceSpatialIndex(resources, existing);
+  }
+  return existing;
+}
+
+function fillCandidatePositions(
+  index: ResourceSpatialIndex,
+  minCx: number,
+  maxCx: number,
+  minCy: number,
+  maxCy: number,
+  outBuf: number[]
+): void {
+  outBuf.length = 0;
+  for (let cx = minCx; cx <= maxCx; cx++) {
+    for (let cy = minCy; cy <= maxCy; cy++) {
+      const bucket = index.buckets.get(getResourceCellKey(cx, cy));
+      if (!bucket) continue;
+      for (let b = 0; b < bucket.length; b++) {
+        outBuf.push(bucket[b]);
+      }
+    }
+  }
+  // Insertion sort in-place para manter a ordem estrita crescente de índice original
+  const n = outBuf.length;
+  for (let i = 1; i < n; i++) {
+    const val = outBuf[i];
+    let j = i - 1;
+    while (j >= 0 && outBuf[j] > val) {
+      outBuf[j + 1] = outBuf[j];
+      j--;
+    }
+    outBuf[j + 1] = val;
+  }
+}
+
+/**
+ * Checa se `(x, y)` colide com algum recurso sólido usando o índice espacial (zero alocações).
+ */
+export function hasBlockingSolidResourceAt(
+  resources: ResourceNode[],
+  x: number,
+  y: number,
+  entityRadius: number
+): boolean {
+  if (resources.length === 0) return false;
+  const index = getResourceSpatialIndex(resources);
+  if (index.solidIndices.length === 0) return false;
+  const reach = index.maxSolidRadius + entityRadius;
+  const minCx = Math.floor((x - reach) / RESOURCE_SPATIAL_CELL_SIZE);
+  const maxCx = Math.floor((x + reach) / RESOURCE_SPATIAL_CELL_SIZE);
+  const minCy = Math.floor((y - reach) / RESOURCE_SPATIAL_CELL_SIZE);
+  const maxCy = Math.floor((y + reach) / RESOURCE_SPATIAL_CELL_SIZE);
+  for (let cx = minCx; cx <= maxCx; cx++) {
+    for (let cy = minCy; cy <= maxCy; cy++) {
+      const bucket = index.buckets.get(getResourceCellKey(cx, cy));
+      if (!bucket) continue;
+      for (let b = 0; b < bucket.length; b++) {
+        const solidPos = bucket[b];
+        const res = resources[index.solidIndices[solidPos]];
+        const minDist = index.solidRadii[solidPos] + entityRadius;
+        const dx = x - res.x;
+        const dy = y - res.y;
+        if (dx * dx + dy * dy < minDist * minDist) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function getSolidCollisionRadiusForDecor(
   d: Pick<DecorProp, 'kind' | 'scale'>
 ): number {
@@ -673,14 +831,63 @@ export function resolveSolidObstacleSlide(
     testObstacle(s.x, coreY, solidR, solidR + 42);
   }
 
-  for (let i = 0; i < resources.length; i++) {
-    const r = resources[i];
-    const solidR = getSolidCollisionRadiusForResource(r);
-    if (solidR <= 0) continue;
-    if (Math.abs(outX - r.x) > solidR + entityRadius + 32 || Math.abs(outY - r.y) > solidR + entityRadius + 32) {
-      continue;
+  if (resources.length > 0) {
+    const resIndex = getResourceSpatialIndex(resources);
+    if (resIndex.solidIndices.length > 0) {
+      const baseReach = resIndex.maxSolidRadius + entityRadius + 32;
+      const initialPad = baseReach + Math.max(step, 32);
+      let minCx = Math.floor((outX - initialPad) / RESOURCE_SPATIAL_CELL_SIZE);
+      let maxCx = Math.floor((outX + initialPad) / RESOURCE_SPATIAL_CELL_SIZE);
+      let minCy = Math.floor((outY - initialPad) / RESOURCE_SPATIAL_CELL_SIZE);
+      let maxCy = Math.floor((outY + initialPad) / RESOURCE_SPATIAL_CELL_SIZE);
+
+      fillCandidatePositions(resIndex, minCx, maxCx, minCy, maxCy, candidatePosBuf);
+
+      let k = 0;
+      while (k < candidatePosBuf.length) {
+        const solidPos = candidatePosBuf[k];
+        const r = resources[resIndex.solidIndices[solidPos]];
+        const solidR = resIndex.solidRadii[solidPos];
+        k++;
+
+        if (
+          Math.abs(outX - r.x) > solidR + entityRadius + 32 ||
+          Math.abs(outY - r.y) > solidR + entityRadius + 32
+        ) {
+          continue;
+        }
+        const prevSlid = slid;
+        const prevX = outX;
+        const prevY = outY;
+        testObstacle(r.x, r.y, solidR, solidR + 28);
+
+        // Em deslizamento em cadeia dentro de agrupamentos densos, reconsulta apenas se
+        // o novo (outX, outY) +/- baseReach ultrapassar a janela de células já coletada.
+        if (slid && (!prevSlid || outX !== prevX || outY !== prevY)) {
+          const reqMinCx = Math.floor((outX - baseReach) / RESOURCE_SPATIAL_CELL_SIZE);
+          const reqMaxCx = Math.floor((outX + baseReach) / RESOURCE_SPATIAL_CELL_SIZE);
+          const reqMinCy = Math.floor((outY - baseReach) / RESOURCE_SPATIAL_CELL_SIZE);
+          const reqMaxCy = Math.floor((outY + baseReach) / RESOURCE_SPATIAL_CELL_SIZE);
+          if (
+            reqMinCx < minCx ||
+            reqMaxCx > maxCx ||
+            reqMinCy < minCy ||
+            reqMaxCy > maxCy
+          ) {
+            minCx = Math.min(minCx, Math.floor((outX - initialPad) / RESOURCE_SPATIAL_CELL_SIZE));
+            maxCx = Math.max(maxCx, Math.floor((outX + initialPad) / RESOURCE_SPATIAL_CELL_SIZE));
+            minCy = Math.min(minCy, Math.floor((outY - initialPad) / RESOURCE_SPATIAL_CELL_SIZE));
+            maxCy = Math.max(maxCy, Math.floor((outY + initialPad) / RESOURCE_SPATIAL_CELL_SIZE));
+            fillCandidatePositions(resIndex, minCx, maxCx, minCy, maxCy, candidatePosBuf);
+            let nextK = 0;
+            while (nextK < candidatePosBuf.length && candidatePosBuf[nextK] <= solidPos) {
+              nextK++;
+            }
+            k = nextK;
+          }
+        }
+      }
     }
-    testObstacle(r.x, r.y, solidR, solidR + 28);
   }
 
   const decor = map.decor;

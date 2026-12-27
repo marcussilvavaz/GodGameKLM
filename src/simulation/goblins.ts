@@ -4152,9 +4152,11 @@ export function shouldTentBuilderPauseForHunger(camp: GoblinCamp, goblin: Agent)
 }
 
 /**
- * v0.41.2c: Paridade de 2 goblins — quando um acampamento ativo possui >= 2 goblins vivos,
- * 0 tendas e nenhum `tent_builder` vivo, promove 1 adulto (scavenger comum → warrior comum
- * → fallback comum, evitando sobrescrever shaman ou Nêmesis se houver comum disponível).
+ * v0.41.2c / v0.41.2d: Paridade de 2 goblins e sucessão de construtor para tendas incompletas.
+ * - Promove 1 adulto quando o acampamento ativo tem >= 2 goblins vivos, sem tendas ou com alguma
+ *   tenda incompleta, e sem nenhum `tent_builder` vivo (inclusive em raid/retirada, evitando duplicar o papel).
+ * - Prioriza candidatos livres no acampamento (fora de raid/retirada) na ordem:
+ *   scavenger comum → warrior comum → fallback comum (protegendo shaman e Nêmesis se houver comum).
  */
 export function ensureFoundingTentBuilder(
   world: WorldState,
@@ -4162,19 +4164,26 @@ export function ensureFoundingTentBuilder(
   alive: Agent[]
 ): Agent | null {
   if (camp.state !== 'active' || alive.length < 2) return null;
-  if (getCampTents(world, camp.id).length > 0) return null;
+  const tents = getCampTents(world, camp.id);
+  if (tents.length > 0 && tents.every((t) => t.complete)) return null;
+  // Qualquer tent_builder vivo (mesmo em raid/retirada) já ocupa o papel e não deve ser duplicado
   if (alive.some((g) => g.goblinRole === 'tent_builder')) return null;
+
+  const pickCandidate = (pool: Agent[]): Agent | null =>
+    pool.find((g) => !g.nemesis && g.goblinRole === 'scavenger') ??
+    pool.find((g) => !g.nemesis && g.goblinRole === 'warrior') ??
+    pool.find((g) => !g.nemesis && g.goblinRole !== 'shaman' && g.goblinRole !== 'hobgoblin') ??
+    pool.find((g) => !g.nemesis && g.goblinRole !== 'shaman') ??
+    pool.find((g) => g.goblinRole !== 'shaman') ??
+    null;
 
   const adults = alive.filter((g) => g.lifeStage !== 'child');
   if (adults.length === 0) return null;
 
-  const candidate =
-    adults.find((g) => !g.nemesis && g.goblinRole === 'scavenger') ??
-    adults.find((g) => !g.nemesis && g.goblinRole === 'warrior') ??
-    adults.find((g) => !g.nemesis && g.goblinRole !== 'shaman' && g.goblinRole !== 'hobgoblin') ??
-    adults.find((g) => !g.nemesis && g.goblinRole !== 'shaman') ??
-    adults.find((g) => g.goblinRole !== 'shaman') ??
-    null;
+  const availableAtCamp = adults.filter(
+    (g) => g.goblinRaidState !== 'raiding' && g.goblinRaidState !== 'retreating'
+  );
+  const candidate = pickCandidate(availableAtCamp) ?? pickCandidate(adults);
 
   if (!candidate) return null;
   candidate.goblinRole = 'tent_builder';

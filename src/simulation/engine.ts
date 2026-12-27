@@ -64,11 +64,12 @@ import {
   clearNaturalObstaclesInFootprint,
   getDecorFootprintRadius,
   getResourceFootprintRadius,
+  getResourceSpatialIndex,
   getSolidCollisionRadiusForDecor,
-  getSolidCollisionRadiusForResource,
   getSolidCollisionRadiusForStructure,
   getStructureFootprintRadius,
   isBlockedForTreeRegrowth,
+  markResourceSpatialIndexDirty,
 } from './placement';
 import { updateClansDaily } from './clans';
 import {
@@ -5436,6 +5437,7 @@ function updateAgent(
 
           if (tree.amount === 0) {
             tree.treeStage = 'falling';
+            markResourceSpatialIndexDirty(world.resources);
             tree.fallProgress = 0;
             tree.fallDirection = agent.x <= tree.x ? 1 : -1;
             tree.regenTimer = 0;
@@ -7841,22 +7843,26 @@ function updateResources(world: WorldState, simDt: number): void {
         r.fallProgress = Math.min(1, r.fallProgress + simDt * 1.15);
         if (r.fallProgress >= 1) {
           r.treeStage = 'stump';
+          markResourceSpatialIndexDirty(world.resources);
           r.regenTimer = 0;
         }
       } else if (r.treeStage === 'stump') {
         if (isBlockedForTreeRegrowth(r.x, r.y, world.structures, world.farmPlots)) {
           world.resources.splice(i, 1);
+          markResourceSpatialIndexDirty(world.resources);
           continue;
         }
         r.regenTimer += simDt * treeWinterFactor;
         if (r.regenTimer >= TREE_STUMP_DURATION) {
           r.treeStage = 'sapling';
+          markResourceSpatialIndexDirty(world.resources);
           r.growthProgress = 0.14;
           r.regenTimer = 0;
         }
       } else if (r.treeStage === 'sapling') {
         if (isBlockedForTreeRegrowth(r.x, r.y, world.structures, world.farmPlots)) {
           world.resources.splice(i, 1);
+          markResourceSpatialIndexDirty(world.resources);
           continue;
         }
         r.growthProgress = Math.min(
@@ -7865,6 +7871,7 @@ function updateResources(world: WorldState, simDt: number): void {
         );
         if (r.growthProgress >= 1) {
           r.treeStage = 'adult';
+          markResourceSpatialIndexDirty(world.resources);
           r.growthProgress = 1;
           r.amount = r.maxAmount;
         }
@@ -8191,10 +8198,10 @@ function applyGentleSeparation(world: WorldState, simDt: number): void {
 
   // 6. Afastamento suave de troncos de árvores adultas, veios de minério e rochas grandes
   const resources = world.resources;
-  for (let i = 0; i < resources.length; i++) {
-    const r = resources[i];
-    const solidR = getSolidCollisionRadiusForResource(r);
-    if (solidR <= 0) continue;
+  const resIndex = getResourceSpatialIndex(resources);
+  for (let p = 0; p < resIndex.solidIndices.length; p++) {
+    const r = resources[resIndex.solidIndices[p]];
+    const solidR = resIndex.solidRadii[p];
     const cx = Math.floor(r.x / SEPARATION_CELL_SIZE) + 512;
     const cy = Math.floor(r.y / SEPARATION_CELL_SIZE) + 512;
     for (let ox = -1; ox <= 1; ox++) {
