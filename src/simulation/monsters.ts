@@ -445,6 +445,9 @@ export function createMonsterEntity(
     regenTimer: 0,
     fireSuppressedTimer: 0,
     fadeTimer: 0,
+    feedingCorpseId: null,
+    feedingTimer: 0,
+    summonedById: null,
     ...(PREDATOR_HUNGER_SPECIES.has(species)
       ? { hunger: Math.round(18 + rng() * 24) }
       : {}),
@@ -1676,7 +1679,7 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
         ),
         ...(bp.theme ? { theme: bp.theme } : {}),
         isInfinitePortal: Boolean(bp.isInfinitePortal),
-        ...(bp.isInfinitePortal ? { activeRunId: null } : {}),
+        activeRunId: null,
       };
 
       world.dungeons.push(dungeon);

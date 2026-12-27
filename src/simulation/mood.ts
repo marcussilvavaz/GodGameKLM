@@ -309,7 +309,7 @@ export function stepAgentMoodAndMentalBreak(
     agent.lowMoodSustainedSec = Math.max(0, (agent.lowMoodSustainedSec ?? 0) - simDt * 1.5);
   }
 
-  const lastBreakDay = agent.lastMentalBreakDay ?? -99;
+  const lastBreakDay = agent.lastMentalBreakDay ?? -999;
   if (
     (agent.lowMoodSustainedSec ?? 0) >= MENTAL_BREAK_SUSTAINED_SEC &&
     world.time.totalDays - lastBreakDay >= MENTAL_BREAK_COOLDOWN_DAYS

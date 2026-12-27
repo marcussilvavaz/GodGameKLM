@@ -59,6 +59,53 @@ export function createDefaultBag(): AgentBag {
   };
 }
 
+export function createDefaultAgentPersistenceFields(): Pick<
+  Agent,
+  | 'activeCamp'
+  | 'captiveInStructureId'
+  | 'carryingHerbs'
+  | 'condition'
+  | 'guildMember'
+  | 'guildQuestsCompleted'
+  | 'inDungeonId'
+  | 'inspiration'
+  | 'lastAmbushDay'
+  | 'lastDangerAlertDay'
+  | 'lastMentalBreakDay'
+  | 'lowMoodSustainedSec'
+  | 'magicHealCooldown'
+  | 'mentalBreak'
+  | 'moodMemories'
+  | 'moodScore'
+  | 'partyId'
+  | 'toughnessXp'
+  | 'unconscious'
+  | 'unconsciousTimer'
+> {
+  return {
+    activeCamp: null,
+    captiveInStructureId: null,
+    carryingHerbs: 0,
+    condition: null,
+    guildMember: false,
+    guildQuestsCompleted: 0,
+    inDungeonId: null,
+    inspiration: null,
+    lastAmbushDay: -99,
+    lastDangerAlertDay: -999,
+    lastMentalBreakDay: -999,
+    lowMoodSustainedSec: 0,
+    magicHealCooldown: 0,
+    mentalBreak: null,
+    moodMemories: [],
+    moodScore: 60,
+    partyId: null,
+    toughnessXp: 0,
+    unconscious: false,
+    unconsciousTimer: 0,
+  };
+}
+
 export function sanitizeMaterialsRecord(
   raw: Partial<Record<BiomeMaterialId, number>> | undefined
 ): Partial<Record<BiomeMaterialId, number>> {
@@ -67,7 +114,10 @@ export function sanitizeMaterialsRecord(
   for (const key of ALL_BIOME_MATERIAL_IDS) {
     const val = raw[key];
     if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-      clean[key] = Math.floor(val);
+      const floored = Math.floor(val);
+      if (floored > 0) {
+        clean[key] = floored;
+      }
     }
   }
   return clean;

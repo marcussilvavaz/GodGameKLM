@@ -21,7 +21,7 @@ import {
   moveEntityTowardWithBridge,
 } from './mapGenerator';
 import { clearNaturalObstaclesInFootprint, overlapsBuiltObjects } from './placement';
-import { createDefaultBag } from './inventory';
+import { createDefaultAgentPersistenceFields, createDefaultBag } from './inventory';
 import {
   computeSafeRepelStep,
   getActiveWhisperOverride,
@@ -264,10 +264,12 @@ export function createBanditAgent(
   const isArcher = role === 'archer';
 
   const weaponKind = isArcher ? 'bow' : isLeader ? 'sword' : rng() < 0.5 ? 'dagger' : 'mace';
+  const gender = rng() > 0.25 ? 'male' : 'female';
   const draft: Agent = {
+    ...createDefaultAgentPersistenceFields(),
     id,
     name,
-    gender: rng() > 0.25 ? 'male' : 'female',
+    gender,
     species: 'bandit',
     banditCampId: camp.id,
     banditRole: role,
@@ -308,6 +310,7 @@ export function createBanditAgent(
     coins: isLeader ? 12 + Math.floor(rng() * 10) : 4 + Math.floor(rng() * 8),
     equipment: {
       weaponKind,
+      ...(isArcher ? { weaponTwoHanded: true } : {}),
       weaponTier: isLeader ? 'iron' : rng() < 0.55 ? 'stone' : 'wood',
       armorTier: isLeader ? 'stone' : 'wood',
       hasShield: !isArcher && isLeader,
@@ -337,7 +340,7 @@ export function createBanditAgent(
       originalHairColor: '#2B221D',
       tunicColor: '#4A3A33',
       tunicAccent: '#8F2D2D',
-      hairStyle: 'short',
+      hairStyle: gender === 'female' ? 'female_bob' : 'short',
       beardStyle: isLeader ? 'short' : 'none',
       outfitDetail: 'belt',
     },

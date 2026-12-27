@@ -473,6 +473,13 @@ export function sanitizeWorldForSave(
         text: d.text,
         ...(d.aiRefined === true ? { aiRefined: true } : {}),
       }));
+    const sanitizedBag =
+      cleanAgent.bag && typeof cleanAgent.bag === 'object'
+        ? {
+            ...cleanAgent.bag,
+            materials: sanitizeMaterialsRecord(cleanAgent.bag.materials),
+          }
+        : cleanAgent.bag;
     if (!cleanAgent.alive) {
       const compactDead = compactDeadDiaries && !protagonistSet.has(cleanAgent.id);
       const trimmedDiary =
@@ -481,6 +488,7 @@ export function sanitizeWorldForSave(
           : cleanAgent.diary;
       return {
         ...cleanAgent,
+        ...(sanitizedBag !== undefined ? { bag: sanitizedBag } : {}),
         ...(compactDead ? { relationships: {} } : {}),
         diary: sanitizeDiaryList(trimmedDiary),
         diplomaticMission: undefined,
@@ -601,6 +609,7 @@ export function sanitizeWorldForSave(
     const validStoredRelics = sanitizeStoredRelicsArray(cleanAgent.storedRelics);
     const savedAgent: Agent = {
       ...cleanAgent,
+      ...(sanitizedBag !== undefined ? { bag: sanitizedBag } : {}),
       diplomaticMission: validDiplomaticMission,
       vendettaMission: validVendettaMission,
       relationships: sanitizeRelationships(
@@ -972,9 +981,10 @@ export function sanitizeWorldForSave(
     ? world.villages.map((v) => {
         const cleanHistory = sanitizeHistoryLines(v.history, MAX_VILLAGE_HISTORY);
         const { history: _discardHistory, ...restVillage } = v;
+        const cleanMaterials = sanitizeMaterialsRecord(v.materials);
         return cleanHistory.length > 0
-          ? { ...restVillage, history: cleanHistory }
-          : restVillage;
+          ? { ...restVillage, materials: cleanMaterials, history: cleanHistory }
+          : { ...restVillage, materials: cleanMaterials };
       })
     : world.villages;
 

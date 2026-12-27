@@ -114,7 +114,11 @@ import {
   shouldNemesisRetreatEarly,
   tryTriggerNemesisCheatedDeath,
 } from './nemesis';
-import { createDefaultBag, addDungeonLootToBag } from './inventory';
+import {
+  createDefaultAgentPersistenceFields,
+  createDefaultBag,
+  addDungeonLootToBag,
+} from './inventory';
 import { getDefaultProfessionTool } from './professions';
 import { addDiaryEntry } from './traits';
 import { notifyProtagonistEvent } from './protagonists';
@@ -740,6 +744,7 @@ function buildGoblinRoleStatsAndGear(
       stats: { vig: roll(3, 5), agi: roll(6, 8), ast: roll(3, 5), cor: roll(4, 6) },
       equipment: {
         weaponKind: 'bow',
+        weaponTwoHanded: true,
         weaponTier: rng() < 0.45 ? 'stone' : 'wood',
         armorTier: 'none',
         hasShield: false,
@@ -818,6 +823,7 @@ export function createGoblinAgent(
   const id = `gob_${world.nextId++}`;
 
   const draft: Agent = {
+    ...createDefaultAgentPersistenceFields(),
     id,
     name,
     gender,
@@ -893,7 +899,7 @@ export function createGoblinAgent(
       originalHairColor: '#2B241E',
       tunicColor: '#7A4F33',
       tunicAccent: '#A6462F',
-      hairStyle: 'short',
+      hairStyle: gender === 'female' ? 'female_bob' : 'short',
       beardStyle: 'none',
       outfitDetail: 'belt',
     },
@@ -980,6 +986,8 @@ export function foundGoblinCamp(
       Math.floor(rng() * (GOBLIN_CAMP_RESPAWN_MAX_DAYS - GOBLIN_CAMP_RESPAWN_MIN_DAYS + 1)),
     lastRaidDay: world.time.totalDays,
     lastSpawnDay: world.time.totalDays,
+    lastHobgoblinDeathDay: null,
+    lastHobgoblinDeathTime: null,
   };
 
   // Estandarte tribal central
@@ -1201,6 +1209,8 @@ export function trySplitGoblinCamp(
       Math.floor(rng() * (GOBLIN_CAMP_RESPAWN_MAX_DAYS - GOBLIN_CAMP_RESPAWN_MIN_DAYS + 1)),
     lastRaidDay: world.time.totalDays,
     lastSpawnDay: world.time.totalDays,
+    lastHobgoblinDeathDay: null,
+    lastHobgoblinDeathTime: null,
   };
 
   clearNaturalObstaclesInFootprint(world, newCamp.centerX, newCamp.centerY, 'goblin_banner');
@@ -1363,6 +1373,8 @@ export function summonSingleDivineGoblin(
         Math.floor(rng() * (GOBLIN_CAMP_RESPAWN_MAX_DAYS - GOBLIN_CAMP_RESPAWN_MIN_DAYS + 1)),
       lastRaidDay: world.time.totalDays,
       lastSpawnDay: world.time.totalDays,
+      lastHobgoblinDeathDay: null,
+      lastHobgoblinDeathTime: null,
       isDivineAnchor: true,
     };
     world.goblinCamps.push(targetCamp);

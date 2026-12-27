@@ -62,6 +62,7 @@ import {
   pickRivalStatueForRaid,
   tryDesecrateNearbyRivalStatue,
 } from './warfareEthics';
+import { createDefaultAgentPersistenceFields, createDefaultBag } from './inventory';
 
 export { RACE_PROFILES, type RaceProfile };
 
@@ -1030,6 +1031,7 @@ export function spawnRacialSettlement(
     nextHouseNumber: 1,
     race: raceToSpawn,
     settlementOrigin: 'racial',
+    parentVillageId: null,
     foundedYear: world.time.year,
     foundedDay: world.time.totalDays,
     influence: 15,
@@ -1180,6 +1182,7 @@ export function spawnRacialSettlement(
     const agentY = site.y + Math.sin(angle) * 30;
 
     const agent: Agent = {
+      ...createDefaultAgentPersistenceFields(),
       id: `agt_${world.nextId++}`,
       name: agentName,
       gender,
@@ -1193,9 +1196,11 @@ export function spawnRacialSettlement(
       profession: idx % 2 === 0 ? 'Caçador' : 'Construtor',
       mastery: 'Aprendiz',
       masteryXp: 15,
+      professionMastery: { [idx % 2 === 0 ? 'Caçador' : 'Construtor']: 15 },
       careerHistory: [idx % 2 === 0 ? 'Caçador' : 'Construtor'],
       tasksCompleted: 4,
       villageId: village.id,
+      councilRole: null,
       homeId: houseIds[idx % houseIds.length] ?? null,
       isInsideHouse: false,
       age: founderAges[idx],
@@ -1231,9 +1236,11 @@ export function spawnRacialSettlement(
         weaponTier: 'stone',
         armorTier: 'none',
         weaponKind: idx % 2 === 0 ? 'bow' : 'spear',
+        ...(idx % 2 === 0 ? { weaponTwoHanded: true } : {}),
         hasShield: false,
         specialItem: null,
       },
+      bag: createDefaultBag(),
       needs: {
         hunger: 15,
         energy: 90,

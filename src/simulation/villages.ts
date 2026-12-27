@@ -22,7 +22,7 @@ import {
   evaluateNaturalObstacles,
   overlapsBuiltObjects,
 } from './placement';
-import { createDefaultBag } from './inventory';
+import { createDefaultAgentPersistenceFields, createDefaultBag } from './inventory';
 import {
   buildVisibleTraits,
   ELDER_HAIR_COLORS,
@@ -412,6 +412,7 @@ export function createInitialVillage(
     const hp = (initialHealthPct / 100) * maxHp;
 
     agents.push({
+      ...createDefaultAgentPersistenceFields(),
       id: agentId,
       name,
       gender,
@@ -428,6 +429,7 @@ export function createInitialVillage(
       careerHistory: ['Sobrevivente'],
       tasksCompleted: 0,
       villageId,
+      councilRole: null,
       homeId: null,
       isInsideHouse: false,
       age,
@@ -475,6 +477,7 @@ export function createInitialVillage(
       coins: lifeStage === 'child' || lifeStage === 'youth' ? 0 : FOUNDER_STARTING_COINS,
       carryingPelts: 0,
       equipment: createDefaultEquipment('Sobrevivente', lifeStage),
+      bag: createDefaultBag(),
 
       needs: {
         hunger: 16 + rng() * 20,
@@ -583,6 +586,7 @@ export function createNewbornAgent(
   const maxHp = computeAgentMaxHp({ stats, level: 1, innateTraits, lifeStage: 'child', race });
 
   return {
+    ...createDefaultAgentPersistenceFields(),
     id,
     name,
     gender,
@@ -599,6 +603,7 @@ export function createNewbornAgent(
     careerHistory: ['Sobrevivente'],
     tasksCompleted: 0,
     villageId,
+    councilRole: null,
     homeId,
     isInsideHouse: false,
     age: 3,
@@ -644,6 +649,7 @@ export function createNewbornAgent(
     coins: 0,
     carryingPelts: 0,
     equipment: createDefaultEquipment('Sobrevivente', 'child'),
+    bag: createDefaultBag(),
     needs: {
       hunger: 15,
       energy: 95,
@@ -837,6 +843,7 @@ export function createSummonedCivilizedAgent(
   const age = 20 + Math.floor(rng() * 12);
 
   return {
+    ...createDefaultAgentPersistenceFields(),
     id,
     name,
     gender,
@@ -854,6 +861,7 @@ export function createSummonedCivilizedAgent(
     careerHistory: ['Sobrevivente'],
     tasksCompleted: 0,
     villageId: isUnsettled ? '' : villageId,
+    councilRole: null,
     homeId: null,
     isInsideHouse: false,
     age,
@@ -965,6 +973,7 @@ export function foundVillageFromCouple(
     nextHouseNumber: 1,
     race,
     settlementOrigin: origin,
+    parentVillageId: null,
     foundedYear: world.time.year,
     foundedDay: world.time.totalDays,
     influence: 10,
