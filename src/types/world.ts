@@ -2458,6 +2458,8 @@ export interface WorldState {
   /** v0.40.8: Modo inicial do mundo ('single_village' | 'four_kingdoms' | 'genesis') e alternância de sexo por raça */
   startingMode?: StartingMode;
   lastSummonedGenderByRace?: Partial<Record<CivilizedRace, AgentGender>>;
+  /** v0.41.2e: Indica que a hidratação periférica única já foi concluída (impede repovoamento em reloads) */
+  peripheralHydrated?: boolean;
 }
 
 export type LostGodAspect = 'light' | 'flame' | 'nature' | 'shadow';

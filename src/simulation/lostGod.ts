@@ -176,7 +176,8 @@ export function getVillageAnchoredFaith(
   return null;
 }
 
-export function syncVillageDiscoveredStatues(world: WorldState): void {
+export function syncVillageDiscoveredStatues(world: WorldState): boolean {
+  let changed = false;
   const statues = world.lostGodStatues ?? [];
   for (let i = 0; i < world.villages.length; i++) {
     const v = world.villages[i];
@@ -187,18 +188,32 @@ export function syncVillageDiscoveredStatues(world: WorldState): void {
         aspects.push(s.aspect);
       }
     }
-    v.discoveredStatues = aspects.length > 0 ? aspects : undefined;
+    const nextDiscovered = aspects.length > 0 ? aspects : undefined;
+    const prevDiscovered = v.discoveredStatues;
+    const discoveredChanged =
+      (nextDiscovered === undefined && prevDiscovered !== undefined) ||
+      (nextDiscovered !== undefined &&
+        (!Array.isArray(prevDiscovered) ||
+          prevDiscovered.length !== nextDiscovered.length ||
+          nextDiscovered.some((asp, idx) => prevDiscovered[idx] !== asp)));
+    if (discoveredChanged) {
+      v.discoveredStatues = nextDiscovered;
+      changed = true;
+    }
     if (!v.primaryFaith) {
       const prophet = world.agents.find(
         (a) => a.alive && a.species === 'human' && a.villageId === v.id && isSacredProphet(a)
       );
       if (prophet?.prophet?.aspect) {
         v.primaryFaith = prophet.prophet.aspect;
+        changed = true;
       } else if (aspects.length > 0) {
         v.primaryFaith = aspects[0];
+        changed = true;
       }
     }
   }
+  return changed;
 }
 
 function isValidStatueCoordinate(
@@ -323,8 +338,7 @@ export function ensureLostGodStatuesInWorld(world: WorldState): boolean {
     existing.length === LOST_GOD_ASPECTS.length &&
     LOST_GOD_ASPECTS.every((a) => presentAspects.has(a))
   ) {
-    syncVillageDiscoveredStatues(world);
-    return false;
+    return syncVillageDiscoveredStatues(world);
   }
 
   const subRng = createRng(((world.seed || 1) ^ STATUE_SUBRNG_SALT) >>> 0);

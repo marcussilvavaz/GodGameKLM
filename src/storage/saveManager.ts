@@ -110,7 +110,7 @@ import {
   VALID_PRAYER_CONTEXTS,
 } from '../simulation/prayers';
 import { createOrganicTrailsForMap, validateOrganicTrails } from '../simulation/trails';
-import { generateTradeRoad, isRiverHorizontal } from '../simulation/mapGenerator';
+import { createRng, generateTradeRoad, isRiverHorizontal } from '../simulation/mapGenerator';
 import { getEraLabel } from '../simulation/discoveries';
 import { PREDATOR_HUNGER_SPECIES } from '../simulation/monsters';
 import { sanitizeAgentEquipmentSlots } from '../simulation/equipmentSets';
@@ -141,7 +141,11 @@ import {
   sanitizeMaterialsRecord,
 } from '../simulation/inventory';
 import { base64ToUint8Array, createInitialFog } from '../simulation/fogOfWar';
-import { hydratePeripheralWorld } from '../simulation/monsters';
+import {
+  ensureSlimeFields,
+  hydratePeripheralWorld,
+  sanitizeSubmergedWorldEntities,
+} from '../simulation/monsters';
 import { rebalanceVillageHousing } from '../simulation/social';
 import { clearOrphanPartyIds, syncNemesisQuestRanks } from '../simulation/guild';
 import {
@@ -153,7 +157,7 @@ import {
   MAX_HISTORY_LINE_CHARS,
   MAX_VILLAGE_HISTORY,
 } from '../simulation/villages';
-import { MAX_CLAN_HISTORY } from '../simulation/clans';
+import { MAX_CLAN_HISTORY, syncClanBanners } from '../simulation/clans';
 import { getGenderAppropriateHairStyle } from '../simulation/traits';
 import { MAX_MOOD_MEMORIES } from '../simulation/mood';
 import { getWorldRules, sanitizePartialWorldRules } from '../simulation/worldRules';
@@ -1042,6 +1046,7 @@ export function sanitizeWorldForSave(
     ...(sanitizeLastSummonedGenderByRace(world.lastSummonedGenderByRace)
       ? { lastSummonedGenderByRace: sanitizeLastSummonedGenderByRace(world.lastSummonedGenderByRace) }
       : { lastSummonedGenderByRace: undefined }),
+    ...(world.peripheralHydrated ? { peripheralHydrated: true } : {}),
     dangerZones: undefined,
     corpses: [],
     consumedCorpseIds: [],
@@ -3726,8 +3731,13 @@ function validateAndMigrateWorld(rawWorld: unknown): {
               !d.isInfinitePortal &&
               !d.theme &&
               (d.guardianSpecies === 'wolf' || d.guardianSpecies === 'slime');
+            // v0.41.2e: protege covis T2 explícitos (`isInfinitePortal: false`) em mapas 5×5/7×7 contra
+            // promoção indevida a Portal Infinito; não reverte retroativamente registros já salvos como `true`.
+            const isExplicitShallow = d.isInfinitePortal === false;
             const needsPortalTheme =
-              !isLegacyShallowT1 && (!d.theme || d.isInfinitePortal === undefined);
+              !isLegacyShallowT1 &&
+              !isExplicitShallow &&
+              (!d.theme || d.isInfinitePortal === undefined);
             if (needsPortalTheme) {
               migrated = true;
             }
@@ -4400,9 +4410,14 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           ? rawRel.holyWarReason
           : undefined;
         // Migração zero-RNG anti-retroativa (v0.39.1): cobre também saves legados já em guerra
+        const needsLegacySacredDay =
+          !isFiniteNumber(rawRel.lastSacredIncidentDay) && hasLegacySacredOverlap(first, second);
+        if (needsLegacySacredDay) {
+          migrated = true;
+        }
         const lastSacredIncidentDay = isFiniteNumber(rawRel.lastSacredIncidentDay)
           ? Math.floor(rawRel.lastSacredIncidentDay)
-          : hasLegacySacredOverlap(first, second)
+          : needsLegacySacredDay
             ? currentDay
             : undefined;
         const rawPendingSacredReview = rawRel.pendingSacredCouncilReview === true;
@@ -4457,6 +4472,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           const canonicalKey = `${first}::${second}`;
           if (res[canonicalKey]) continue;
           if (!hasLegacySacredOverlap(first, second)) continue;
+          migrated = true;
           res[canonicalKey] = {
             villageAId: first,
             villageBId: second,
@@ -4745,8 +4761,37 @@ function validateAndMigrateWorld(rawWorld: unknown): {
     pendingSurfaceVfx: [],
   };
 
-  if (hydratePeripheralWorld(world)) {
-    migrated = true;
+  // v0.41.2e: Contrato em 2 fases — saves atuais já hidratados não reexecutam repovoamento periférico,
+  // mantendo sempre validação estrutural e os 2 invariantes idempotentes (slimeFields e clan_banners).
+  const needsLegacyPeripheralHydration =
+    rawWorld.peripheralHydrated !== true ||
+    isLegacy1x1 ||
+    !Array.isArray(rawWorld.monsters) ||
+    !Array.isArray(rawWorld.dungeons) ||
+    !Array.isArray(rawWorld.goblinCamps);
+  if (needsLegacyPeripheralHydration) {
+    if (hydratePeripheralWorld(world)) {
+      migrated = true;
+    }
+  } else {
+    world.peripheralHydrated = true;
+    if (sanitizeSubmergedWorldEntities(world, createRng((world.seed ^ 0x4b71a29d) >>> 0))) {
+      migrated = true;
+    }
+    const hadSlimeFields = Boolean(world.slimeFields);
+    const prevSlimeFieldKeys = world.slimeFields ? Object.keys(world.slimeFields).length : 0;
+    const spawnedSlimes = ensureSlimeFields(world, createRng((world.seed ^ 0x511a3f27) >>> 0));
+    const nextSlimeFieldKeys = world.slimeFields ? Object.keys(world.slimeFields).length : 0;
+    if (
+      spawnedSlimes > 0 ||
+      Boolean(world.slimeFields) !== hadSlimeFields ||
+      nextSlimeFieldKeys !== prevSlimeFieldKeys
+    ) {
+      migrated = true;
+    }
+    if (syncClanBanners(world, createRng((world.seed ^ 0x190a4f13) >>> 0))) {
+      migrated = true;
+    }
   }
   if (ensureLostGodStatuesInWorld(world)) {
     migrated = true;

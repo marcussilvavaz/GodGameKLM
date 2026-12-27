@@ -1292,7 +1292,6 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
       );
 
       if (chunkResources.length < 8) {
-        mutated = true;
         const targetTrees =
           theme === 'whispering_woods'
             ? 34
@@ -1319,33 +1318,86 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
           );
           markResourceSpatialIndexDirty(world.resources);
           added++;
+          mutated = true;
         }
 
-        // Alguns arbustos e rochas temáticas no chunk recém-povoado
-        for (let b = 0; b < 5; b++) {
-          const bx = cLeft + 150 + rng() * (CHUNK_WIDTH - 300);
-          const by = Math.max(MOUNTAIN_BAND_Y + 80, cTop + 130) + rng() * (CHUNK_HEIGHT - 280);
-          if (isPointInWater(bx, by, world.map, 38)) continue;
-          world.resources.push(
-            makeBerryBushNode(`res_${world.nextId++}`, bx, by, 0.9 + rng() * 0.25, 4, rng)
-          );
-          markResourceSpatialIndexDirty(world.resources);
-        }
+        // Alguns arbustos e rochas temáticas no chunk recém-povoado (restritos ao interior do chunk e com espaçamento mínimo)
+        const minFillY = Math.max(row === 0 ? MOUNTAIN_BAND_Y + 80 : cTop + 130, cTop + 130);
+        const maxFillY = cBottom - 130;
+        if (maxFillY > minFillY) {
+          let addedBushes = 0;
+          for (let tries = 0; tries < 40 && addedBushes < 5; tries++) {
+            const bx = cLeft + 150 + rng() * (CHUNK_WIDTH - 300);
+            const by = minFillY + rng() * (maxFillY - minFillY);
+            if (isPointInWater(bx, by, world.map, 38)) continue;
+            if (
+              world.resources.some(
+                (r) => (r.x - bx) * (r.x - bx) + (r.y - by) * (r.y - by) < 52 * 52
+              )
+            ) {
+              continue;
+            }
+            if (
+              world.structures.some(
+                (s) => (s.x - bx) * (s.x - bx) + (s.y - by) * (s.y - by) < 62 * 62
+              )
+            ) {
+              continue;
+            }
+            if (
+              world.dungeons.some(
+                (d) => (d.x - bx) * (d.x - bx) + (d.y - by) * (d.y - by) < 72 * 72
+              )
+            ) {
+              continue;
+            }
+            world.resources.push(
+              makeBerryBushNode(`res_${world.nextId++}`, bx, by, 0.9 + rng() * 0.25, 4, rng)
+            );
+            markResourceSpatialIndexDirty(world.resources);
+            addedBushes++;
+            mutated = true;
+          }
 
-        const rockGoal =
-          theme === 'northern_mountains' || theme === 'rocky_ridges' ? 10 : 5;
-        for (let rk = 0; rk < rockGoal; rk++) {
-          const rx = cLeft + 150 + rng() * (CHUNK_WIDTH - 300);
-          const ry = Math.max(MOUNTAIN_BAND_Y + 80, cTop + 130) + rng() * (CHUNK_HEIGHT - 280);
-          if (isPointInWater(rx, ry, world.map, 36)) continue;
-          world.map.decor.push({
-            x: rx,
-            y: ry,
-            kind: 'rock',
-            color: '#938E82',
-            scale: 0.84 + rng() * 0.4,
-            flipX: rng() > 0.5 ? 1 : -1,
-          });
+          const rockGoal =
+            theme === 'northern_mountains' || theme === 'rocky_ridges' ? 10 : 5;
+          let addedRocks = 0;
+          for (let tries = 0; tries < 60 && addedRocks < rockGoal; tries++) {
+            const rx = cLeft + 150 + rng() * (CHUNK_WIDTH - 300);
+            const ry = minFillY + rng() * (maxFillY - minFillY);
+            if (isPointInWater(rx, ry, world.map, 36)) continue;
+            if (
+              world.resources.some(
+                (r) => (r.x - rx) * (r.x - rx) + (r.y - ry) * (r.y - ry) < 48 * 48
+              )
+            ) {
+              continue;
+            }
+            if (
+              world.map.decor.some(
+                (d) =>
+                  (d.kind === 'rock' ||
+                    d.kind === 'coastal_rock' ||
+                    d.kind === 'alpine_boulder' ||
+                    d.kind === 'ruins_pillar' ||
+                    d.kind === 'ancient_waystone' ||
+                    d.kind === 'broken_statue') &&
+                  (d.x - rx) * (d.x - rx) + (d.y - ry) * (d.y - ry) < 48 * 48
+              )
+            ) {
+              continue;
+            }
+            world.map.decor.push({
+              x: rx,
+              y: ry,
+              kind: 'rock',
+              color: '#938E82',
+              scale: 0.84 + rng() * 0.4,
+              flipX: rng() > 0.5 ? 1 : -1,
+            });
+            addedRocks++;
+            mutated = true;
+          }
         }
 
         // Fauna periférica se o chunk não tiver nenhum animal
@@ -1383,6 +1435,7 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
               coatColor: sp === 'boar' ? '#5D4432' : sp === 'rabbit' ? '#C29A70' : '#AE7549',
               fadeTimer: 0,
             });
+            mutated = true;
           }
         }
       } else {
@@ -1441,7 +1494,6 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
 
   // 2. Gera as Dungeons periféricas e seus monstros guardiões caso ainda não existam
   if (world.dungeons.length === 0) {
-    mutated = true;
     const biomeOccurrence = new Map<ChunkBiomeRegion['theme'], number>();
     const activeBlueprints: DungeonBlueprint[] =
       cols >= 5
@@ -1623,10 +1675,12 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
           Boolean(bp.isInfinitePortal)
         ),
         ...(bp.theme ? { theme: bp.theme } : {}),
-        ...(bp.isInfinitePortal ? { isInfinitePortal: true, activeRunId: null } : {}),
+        isInfinitePortal: Boolean(bp.isInfinitePortal),
+        ...(bp.isInfinitePortal ? { activeRunId: null } : {}),
       };
 
       world.dungeons.push(dungeon);
+      mutated = true;
       if (dungeon.isInfinitePortal) {
         const entryGuards = spawnPortalEntryGuards(world, dungeon, rng);
         world.monsters.push(...entryGuards);
@@ -1656,7 +1710,15 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
 
   // 3b. Campos de Slimes dedicados por vila ativa (orçamento próprio fora de MAX_ROAMING_MONSTERS;
   // RNG determinístico isolado para preservar posições de acampamentos/biomas em seeds existentes)
-  if (ensureSlimeFields(world, createRng((world.seed ^ 0x511a3f27) >>> 0)) > 0) {
+  const hadSlimeFields = Boolean(world.slimeFields);
+  const prevSlimeFieldKeys = world.slimeFields ? Object.keys(world.slimeFields).length : 0;
+  const spawnedSlimes = ensureSlimeFields(world, createRng((world.seed ^ 0x511a3f27) >>> 0));
+  const nextSlimeFieldKeys = world.slimeFields ? Object.keys(world.slimeFields).length : 0;
+  if (
+    spawnedSlimes > 0 ||
+    Boolean(world.slimeFields) !== hadSlimeFields ||
+    nextSlimeFieldKeys !== prevSlimeFieldKeys
+  ) {
     mutated = true;
   }
 
@@ -1900,6 +1962,11 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
   }
 
   if (syncClanBanners(world, rng)) {
+    mutated = true;
+  }
+
+  if (world.peripheralHydrated !== true) {
+    world.peripheralHydrated = true;
     mutated = true;
   }
 

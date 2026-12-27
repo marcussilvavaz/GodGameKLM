@@ -1552,9 +1552,11 @@ export function hydrateGoblinCamps(world: WorldState, providedRng?: () => number
   }
   if (world.activeGoblinRaid === undefined) {
     world.activeGoblinRaid = null;
+    mutated = true;
   }
   if (typeof world.lastGoblinRaidDay !== 'number') {
     world.lastGoblinRaidDay = 0;
+    mutated = true;
   }
 
   if (!getWorldRules(world).goblinsEnabled) {
