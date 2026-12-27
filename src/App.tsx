@@ -42,7 +42,9 @@ import {
   castMapControlledStorm,
   castMapEarthBounty,
   castMapFertileRain,
+  canTriggerContinuousSummon,
   DIVINE_COOLDOWN_MS,
+  resolveContinuousSummonOutcome,
   summonDivineCreature,
   summonDivineWeather,
   type MapPowerId,
@@ -802,6 +804,7 @@ export default function App() {
   const activeMapPowerRef = useRef<MapPowerId | null>(null);
   const [activeSummonCreature, setActiveSummonCreature] = useState<SummonCreatureId | null>(null);
   const activeSummonCreatureRef = useRef<SummonCreatureId | null>(null);
+  const summonCooldownUntilRef = useRef<number>(0);
   const [freeFaithMode, setFreeFaithMode] = useState<boolean>(
     () => worldRef.current?.freeFaithMode ?? false
   );
@@ -2101,14 +2104,13 @@ export default function App() {
   const handleArmSummonCreature = useCallback(
     (creature: SummonCreatureId) => {
       unlockAudio();
-      if (divineCooldownActive) return;
       activeMapPowerRef.current = null;
       setActiveMapPower(null);
       activeSummonCreatureRef.current = creature;
       setActiveSummonCreature(creature);
       setDivineNotice(null);
     },
-    [divineCooldownActive, unlockAudio]
+    [unlockAudio]
   );
 
   const handleCancelSummonCreature = useCallback(() => {
@@ -2878,11 +2880,15 @@ export default function App() {
         cameraRef.current
       );
 
-      // Intercepta o toque para invocação divina armada
+      // Intercepta o toque para invocação divina armada (modo contínuo)
       const armedSummon = activeSummonCreatureRef.current;
       if (armedSummon) {
+        const nowMs = Date.now();
+        if (!canTriggerContinuousSummon(nowMs, summonCooldownUntilRef.current)) {
+          return;
+        }
         const world = worldRef.current;
-        const isFree = world.freeFaithMode ?? false;
+        const isFree = Boolean(world.freeFaithMode);
         const res = summonDivineCreature(
           world,
           armedSummon,
@@ -2892,12 +2898,17 @@ export default function App() {
           undefined,
           (type, msg, target) => pushWorldEvent(world, type, msg, target)
         );
-        activeSummonCreatureRef.current = null;
-        setActiveSummonCreature(null);
-        showTransientDivineNotice(res.message);
-        if (res.ok) {
-          startDivineCooldown();
+        const outcome = resolveContinuousSummonOutcome(
+          res,
+          nowMs,
+          summonCooldownUntilRef.current
+        );
+        summonCooldownUntilRef.current = outcome.nextCooldownUntilMs;
+        if (!outcome.keepArmed) {
+          activeSummonCreatureRef.current = null;
+          setActiveSummonCreature(null);
         }
+        showTransientDivineNotice(res.message);
         syncHudNow();
         return;
       }

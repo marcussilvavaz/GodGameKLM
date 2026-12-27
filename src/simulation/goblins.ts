@@ -166,6 +166,11 @@ export const GOBLIN_CAMP_RESPAWN_MIN_DAYS = 25;
 export const GOBLIN_CAMP_RESPAWN_MAX_DAYS = 30;
 export const GOBLIN_CAMP_MIN_VILLAGE_DIST = 1150;
 
+export const GOBLIN_BUILDER_HUNGER_PAUSE = 75;
+export const GOBLIN_BUILDER_FAMINE_HUNGER_PAUSE = 70;
+export const GOBLIN_STARVATION_HUNGER_THRESHOLD = 95;
+export const GOBLIN_STARVATION_HP_PCT_PER_SEC = 3.0;
+
 export type GoblinEventEmitter = (
   type: WorldEventType,
   message: string,
@@ -4137,6 +4142,46 @@ function findGoblinPatrolSpot(
 }
 
 /**
+ * v0.41.2c: Verifica se o `tent_builder` deve pausar obra e coleta de madeira por fome.
+ */
+export function shouldTentBuilderPauseForHunger(camp: GoblinCamp, goblin: Agent): boolean {
+  return (
+    goblin.needs.hunger >= GOBLIN_BUILDER_HUNGER_PAUSE ||
+    (camp.food === 0 && goblin.needs.hunger >= GOBLIN_BUILDER_FAMINE_HUNGER_PAUSE)
+  );
+}
+
+/**
+ * v0.41.2c: Paridade de 2 goblins — quando um acampamento ativo possui >= 2 goblins vivos,
+ * 0 tendas e nenhum `tent_builder` vivo, promove 1 adulto (scavenger comum → warrior comum
+ * → fallback comum, evitando sobrescrever shaman ou Nêmesis se houver comum disponível).
+ */
+export function ensureFoundingTentBuilder(
+  world: WorldState,
+  camp: GoblinCamp,
+  alive: Agent[]
+): Agent | null {
+  if (camp.state !== 'active' || alive.length < 2) return null;
+  if (getCampTents(world, camp.id).length > 0) return null;
+  if (alive.some((g) => g.goblinRole === 'tent_builder')) return null;
+
+  const adults = alive.filter((g) => g.lifeStage !== 'child');
+  if (adults.length === 0) return null;
+
+  const candidate =
+    adults.find((g) => !g.nemesis && g.goblinRole === 'scavenger') ??
+    adults.find((g) => !g.nemesis && g.goblinRole === 'warrior') ??
+    adults.find((g) => !g.nemesis && g.goblinRole !== 'shaman' && g.goblinRole !== 'hobgoblin') ??
+    adults.find((g) => !g.nemesis && g.goblinRole !== 'shaman') ??
+    adults.find((g) => g.goblinRole !== 'shaman') ??
+    null;
+
+  if (!candidate) return null;
+  candidate.goblinRole = 'tent_builder';
+  return candidate;
+}
+
+/**
  * Atualização contínua dos goblins e acampamentos a cada tick de simulação.
  */
 export function stepGoblinWorld(
@@ -4176,37 +4221,61 @@ export function stepGoblinWorld(
       }
     }
     goblin.needs.hunger = Math.min(100, goblin.needs.hunger + simDt * 0.42);
+    const goblinCamp = goblin.goblinCampId
+      ? camps.find((c) => c.id === goblin.goblinCampId)
+      : undefined;
+
+    // Alimentação autônoma no estoque do acampamento antes da checagem de inanição
+    if (goblin.needs.hunger >= 68 && goblinCamp && goblinCamp.state === 'active' && goblinCamp.food >= 1) {
+      goblinCamp.food -= 1;
+      goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 48);
+    }
+
+    const isStarving = Boolean(
+      goblinCamp &&
+        goblinCamp.state === 'active' &&
+        goblinCamp.food === 0 &&
+        goblin.needs.hunger >= GOBLIN_STARVATION_HUNGER_THRESHOLD
+    );
+
     if (goblin.isInsideHouse) {
       goblin.needs.energy = Math.min(100, goblin.needs.energy + simDt * 6.5);
-      goblin.needs.health = Math.min(100, goblin.needs.health + simDt * 2.2);
-      syncAgentHpFromHealthPct(goblin);
+      // Cura dentro da tenda não pode anular o dano real de inanição
+      if (!isStarving) {
+        goblin.needs.health = Math.min(100, goblin.needs.health + simDt * 2.2);
+        syncAgentHpFromHealthPct(goblin);
+      }
     } else {
       goblin.needs.energy = Math.max(0, goblin.needs.energy - simDt * 0.55);
     }
 
-    // Alimentação autônoma no estoque do acampamento (sem comida mágica gratuita; salvaguarda mínima apenas se 0 animais no chunk)
-    if (goblin.needs.hunger >= 68) {
-      const camp = camps.find((c) => c.id === goblin.goblinCampId);
-      if (camp && camp.food >= 1) {
-        camp.food -= 1;
-        goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 48);
-      } else if (camp) {
-        const hasAnimalsInChunk = world.animals.some(
-          (an) =>
-            an.state !== 'dead' &&
-            Math.floor(an.x / CHUNK_WIDTH) === camp.chunkCol &&
-            Math.floor(an.y / CHUNK_HEIGHT) === camp.chunkRow
+    // v0.41.2c: Dano gradual real de inanição apenas em acampamentos ativos (fugitivos seguem isentos)
+    if (isStarving) {
+      goblin.needs.health = Math.max(
+        0,
+        goblin.needs.health - simDt * GOBLIN_STARVATION_HP_PCT_PER_SEC
+      );
+      syncAgentHpFromHealthPct(goblin);
+      if (goblin.needs.health <= 0) {
+        goblin.alive = false;
+        goblin.unconscious = false;
+        goblin.deathSaves = null;
+        goblin.deathYear = world.time.year;
+        goblin.downedByLabel = 'Inanição';
+        goblin.vx = 0;
+        goblin.vy = 0;
+        goblin.hp = 0;
+        goblin.needs.health = 0;
+        handleAgentLoss(goblin, world, emitEvent, {
+          deathCause: 'starvation',
+          rng,
+        });
+        emitEvent?.(
+          'death',
+          `${goblin.name} morreu de inanição no ${goblinCamp?.name ?? 'acampamento'}.`,
+          { agentId: goblin.id, x: goblin.x, y: goblin.y }
         );
-        const hasLiveCaptiveInCamp = world.structures.some(
-          (s) =>
-            s.kind === 'goblin_cage' &&
-            s.villageId === camp.id &&
-            Boolean(s.captiveAgentId) &&
-            world.agents.some((a) => a.id === s.captiveAgentId && a.alive)
-        );
-        if (!hasAnimalsInChunk && !hasLiveCaptiveInCamp && goblin.needs.hunger >= 92) {
-          goblin.needs.hunger = Math.max(62, goblin.needs.hunger - 8);
-        }
+        continue;
       }
     }
   }
@@ -4240,6 +4309,8 @@ export function stepGoblinWorld(
     if (camp.state !== 'active') continue;
     const goblins = getAliveCampGoblins(world, camp.id).filter((g) => !isNemesisHidden(g, world));
     if (goblins.length === 0) continue;
+
+    ensureFoundingTentBuilder(world, camp, goblins);
 
     const tents = getCampTents(world, camp.id);
     const unfinishedTent = tents.find((t) => !t.complete);
@@ -4516,7 +4587,10 @@ export function stepGoblinWorld(
       }
 
       // Construtor de Tendas: ergue tenda pendente ou inicia nova tenda se precisar de abrigo
-      if (goblin.goblinRole === 'tent_builder') {
+      // (pausado quando atinge os limites combinados de fome)
+      const builderPausedForHunger =
+        goblin.goblinRole === 'tent_builder' && shouldTentBuilderPauseForHunger(camp, goblin);
+      if (goblin.goblinRole === 'tent_builder' && !builderPausedForHunger) {
         if (unfinishedTent) {
           goblin.action = 'building';
           goblin.heldItem = 'hammer';
@@ -4602,18 +4676,30 @@ export function stepGoblinWorld(
       }
 
       // Entrega de carne/madeira coletada ao acampamento
-      if (goblin.carryingFood >= 3 || goblin.carryingWood >= 3) {
+      // (construtor pausado por fome entrega comida já carregada, preservando carga parcial de lenha)
+      const deliverFoodForHunger = builderPausedForHunger && goblin.carryingFood > 0;
+      if (
+        goblin.carryingFood >= 3 ||
+        (!builderPausedForHunger && goblin.carryingWood >= 3) ||
+        deliverFoodForHunger
+      ) {
         goblin.action = 'delivering';
         goblin.actionLabel =
-          goblin.carryingWood > 0 ? 'Levando lenha ao acampamento' : 'Levando carne ao acampamento';
-        goblin.heldItem = goblin.carryingWood > 0 ? 'wood' : 'food';
+          !deliverFoodForHunger && goblin.carryingWood > 0
+            ? 'Levando lenha ao acampamento'
+            : 'Levando carne ao acampamento';
+        goblin.heldItem = !deliverFoodForHunger && goblin.carryingWood > 0 ? 'wood' : 'food';
         const dHome = moveGoblinToward(goblin, camp.centerX, camp.centerY + 16, 54, simDt, world);
         if (dHome <= 36) {
-          camp.food = Math.min(80, camp.food + goblin.carryingFood);
-          camp.wood = Math.min(60, camp.wood + goblin.carryingWood);
-          goblin.carryingFood = 0;
-          goblin.carryingWood = 0;
-          goblin.carryingMeat = false;
+          if (goblin.carryingFood > 0) {
+            camp.food = Math.min(80, camp.food + goblin.carryingFood);
+            goblin.carryingFood = 0;
+            goblin.carryingMeat = false;
+          }
+          if (!builderPausedForHunger && goblin.carryingWood > 0) {
+            camp.wood = Math.min(60, camp.wood + goblin.carryingWood);
+            goblin.carryingWood = 0;
+          }
           goblin.tasksCompleted += 1;
           goblin.action = 'wandering';
           goblin.actionLabel =
@@ -4630,7 +4716,7 @@ export function stepGoblinWorld(
         goblin.goblinRole === 'scavenger' ||
         goblin.goblinRole === 'warrior' ||
         goblin.goblinRole === 'archer' ||
-        (goblin.goblinRole === 'tent_builder' && camp.food < 10);
+        (goblin.goblinRole === 'tent_builder' && (camp.food < 10 || builderPausedForHunger));
 
       if (needsMeat && canHuntCarnivore) {
         // Prioridade 1: Caça ativa a world.animals próximos do acampamento
@@ -4891,9 +4977,11 @@ export function stepGoblinWorld(
       goblinDevourChannelMap.delete(goblin);
 
       // Coleta de madeira para tendas (estritamente árvores adultas — jamais frutas, ervas ou minérios)
+      // (pausada também para tent_builder quando atinge os limites combinados de fome)
       if (
         goblin.lifeStage !== 'child' &&
-        (goblin.goblinRole === 'scavenger' || goblin.goblinRole === 'tent_builder')
+        (goblin.goblinRole === 'scavenger' ||
+          (goblin.goblinRole === 'tent_builder' && !builderPausedForHunger))
       ) {
         const needWoodForTent =
           Boolean(unfinishedTent) ||
@@ -5410,6 +5498,7 @@ export function updateGoblinCampsDaily(
     } else if (
       camp.state === 'destroyed' &&
       camp.destroyedDay !== null &&
+      world.startingMode !== 'genesis' &&
       world.time.totalDays - camp.destroyedDay >= camp.respawnAfterDays
     ) {
       // Remove estruturas abandonadas do acampamento antigo antes de refundar em outro chunk

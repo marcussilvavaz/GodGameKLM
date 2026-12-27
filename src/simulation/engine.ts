@@ -3701,6 +3701,91 @@ export function getSeasonalMeatYield(
   return 4;
 }
 
+export const GOBLIN_CAMP_FAUNA_RADIUS = 720;
+export const GOBLIN_CAMP_FAUNA_MAX_PER_CAMP = 4;
+export const GOBLIN_CAMP_FAUNA_GLOBAL_CAP = 100;
+
+/**
+ * v0.41.2c: Reposição diária leve de fauna ancorada aos acampamentos goblins ativos.
+ * Mantém a reposição normal das vilas e o limite de segurança de 120 da invocação divina intactos.
+ */
+export function spawnFaunaNearGoblinCamps(
+  world: WorldState,
+  rng: () => number
+): number {
+  const camps = (world.goblinCamps ?? []).filter((c) => c.state === 'active');
+  if (camps.length === 0) return 0;
+
+  let aliveTotal = world.animals.filter((a) => a.state !== 'dead' && a.health > 0).length;
+  if (aliveTotal >= GOBLIN_CAMP_FAUNA_GLOBAL_CAP) return 0;
+
+  const isWinter = world.time.season === 'Inverno';
+  const targetFloor = Math.min(GOBLIN_CAMP_FAUNA_MAX_PER_CAMP, isWinter ? 2 : 3);
+  let spawned = 0;
+
+  for (const camp of camps) {
+    if (aliveTotal >= GOBLIN_CAMP_FAUNA_GLOBAL_CAP) break;
+
+    const localAlive = world.animals.filter(
+      (a) =>
+        a.state !== 'dead' &&
+        a.health > 0 &&
+        Math.hypot(a.x - camp.centerX, a.y - camp.centerY) <= GOBLIN_CAMP_FAUNA_RADIUS
+    ).length;
+    if (localAlive >= targetFloor || localAlive >= GOBLIN_CAMP_FAUNA_MAX_PER_CAMP) continue;
+
+    let spawnPos: { x: number; y: number } | null = null;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const angle = rng() * Math.PI * 2;
+      const dist = 160 + rng() * 380;
+      const x = Math.max(
+        120,
+        Math.min(world.map.width - 120, camp.centerX + Math.cos(angle) * dist)
+      );
+      const y = Math.max(
+        MOUNTAIN_BAND_Y + 90,
+        Math.min(world.map.height - 120, camp.centerY + Math.sin(angle) * dist * 0.8)
+      );
+      if (isPointInWater(x, y, world.map, 45)) continue;
+      if (Math.hypot(x - camp.centerX, y - camp.centerY) > GOBLIN_CAMP_FAUNA_RADIUS) continue;
+      spawnPos = { x, y };
+      break;
+    }
+    if (!spawnPos) continue;
+
+    const roll = rng();
+    const species: Animal['species'] = roll < 0.55 ? 'rabbit' : roll < 0.85 ? 'deer' : 'boar';
+    const stats = getAnimalSpeciesStats(species);
+    world.animals.push({
+      id: `ani_${world.nextId++}`,
+      species,
+      x: spawnPos.x,
+      y: spawnPos.y,
+      vx: 0,
+      vy: 0,
+      facing: rng() > 0.5 ? 1 : -1,
+      walkPhase: 0,
+      state: 'grazing',
+      stateTimer: 2,
+      targetPos: null,
+      health: stats.maxHealth,
+      maxHealth: stats.maxHealth,
+      armorClass: getAnimalCombatProfile(species).armorClass,
+      combatCooldown: 0,
+      aggroTargetId: null,
+      chargeTimer: 0,
+      hasAntlers: species === 'deer' && rng() > 0.5,
+      scale: species === 'rabbit' ? 0.9 + rng() * 0.18 : 0.94 + rng() * 0.16,
+      coatColor: species === 'boar' ? '#5D4432' : species === 'rabbit' ? '#C29A70' : '#AE7549',
+      fadeTimer: 0,
+    });
+    aliveTotal += 1;
+    spawned += 1;
+  }
+
+  return spawned;
+}
+
 function findNearestForageable(
   resources: ResourceNode[],
   x: number,
@@ -8231,6 +8316,7 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
   spawnSpeciesIfLow('deer', isWinter ? 6 : 9, 0.5 * winterSpawnMult, 300, 620);
   spawnSpeciesIfLow('rabbit', isWinter ? 4 : 6, 0.55 * winterSpawnMult, 190, 440);
   spawnSpeciesIfLow('boar', isWinter ? 3 : 4, 0.45 * winterSpawnMult, 320, 640);
+  spawnFaunaNearGoblinCamps(world, rng);
 
   // Reavaliação diária orgânica de profissões, hortas e clãs (fundação & rebelião interna)
   updateVillageProfessions(world, (type, message, target) =>

@@ -236,23 +236,23 @@ export function DivineToolbar({
             </div>
           )}
 
-          {/* Banner discreto de mira para Invocação de Criatura */}
+          {/* Banner discreto de mira para Invocação de Criatura (modo contínuo) */}
           {activeCreatureLabel && (
             <div
               data-testid="divine-summon-targeting-banner"
-              className="pointer-events-auto flex max-w-[calc(100vw-24px)] items-center gap-2 rounded-lg border border-[#7E22CE]/60 bg-[#FAF5E8]/96 px-2.5 py-1 text-[11px] font-semibold text-[#2D241E] shadow-[0_4px_14px_rgba(45,36,30,0.18)]"
+              className="pointer-events-auto flex max-w-[calc(100vw-24px)] items-center gap-2 rounded-lg border border-[#7E22CE]/60 bg-[#FAF5E8]/96 pl-2.5 pr-1 py-0.5 text-[11px] font-semibold text-[#2D241E] shadow-[0_4px_14px_rgba(45,36,30,0.18)]"
             >
               <span className="truncate">
-                Toque no mapa · {activeCreatureLabel}
+                Toque contínuo · {activeCreatureLabel}
               </span>
               <button
                 type="button"
                 onClick={onCancelSummonCreature}
                 aria-label="Cancelar invocação"
                 title="Cancelar (Esc)"
-                className="flex min-h-[32px] shrink-0 items-center gap-1 rounded-md border border-[#D4C3A3] bg-[#EFE6D4] px-2 py-0.5 text-[10.5px] font-semibold text-[#4A3B2F] transition-colors hover:bg-[#E4D5B8] hover:text-[#2D241E] cursor-pointer"
+                className="flex min-h-[44px] shrink-0 items-center gap-1 rounded-md border border-[#D4C3A3] bg-[#EFE6D4] px-2.5 text-[11px] font-semibold text-[#4A3B2F] transition-colors hover:bg-[#E4D5B8] hover:text-[#2D241E] cursor-pointer"
               >
-                <X className="h-3 w-3" aria-hidden="true" />
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Cancelar</span>
               </button>
             </div>

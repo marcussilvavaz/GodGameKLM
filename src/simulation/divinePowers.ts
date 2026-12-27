@@ -285,9 +285,50 @@ export interface DivinePowerResult {
 }
 
 export const DIVINE_COOLDOWN_MS = 1500;
+export const SUMMON_CONTINUOUS_COOLDOWN_MS = 300;
 export const FERTILE_RAIN_DURATION_SECONDS = 45;
 export const CONTROLLED_STORM_DURATION_SECONDS = 18;
 export const STORM_SAFE_HEALTH_FLOOR = 25;
+
+export interface ContinuousSummonOutcome {
+  keepArmed: boolean;
+  nextCooldownUntilMs: number;
+  accepted: boolean;
+}
+
+export function canTriggerContinuousSummon(
+  nowMs: number,
+  cooldownUntilMs: number
+): boolean {
+  return nowMs >= cooldownUntilMs;
+}
+
+export function resolveContinuousSummonOutcome(
+  res: Pick<DivinePowerResult, 'ok' | 'blockedReason'>,
+  nowMs: number,
+  prevCooldownUntilMs: number
+): ContinuousSummonOutcome {
+  if (res.ok) {
+    return {
+      keepArmed: true,
+      nextCooldownUntilMs: nowMs + SUMMON_CONTINUOUS_COOLDOWN_MS,
+      accepted: true,
+    };
+  }
+  if (res.blockedReason === 'insufficient_faith' || res.blockedReason === 'safety_cap') {
+    return {
+      keepArmed: false,
+      nextCooldownUntilMs: prevCooldownUntilMs,
+      accepted: false,
+    };
+  }
+  // Falha recuperável (ex.: terreno inválido): mantém armado para novo toque
+  return {
+    keepArmed: true,
+    nextCooldownUntilMs: prevCooldownUntilMs,
+    accepted: false,
+  };
+}
 
 function getDivineRng(world: WorldState, salt = 0): () => number {
   const mixed =
