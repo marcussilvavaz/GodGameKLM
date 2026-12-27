@@ -1550,10 +1550,10 @@ function normalizeAgent(
       rawEq.armorTier === 'iron'
         ? rawEq.armorTier
         : 'none';
-    const weaponTwoHanded =
-      typeof rawEq.weaponTwoHanded === 'boolean'
-        ? rawEq.weaponTwoHanded
-        : weaponKind === 'bow' || weaponKind === 'crossbow' || weaponKind === 'greataxe';
+    const hasExplicitWeaponTwoHanded = typeof rawEq.weaponTwoHanded === 'boolean';
+    const weaponTwoHanded = hasExplicitWeaponTwoHanded
+      ? rawEq.weaponTwoHanded
+      : weaponKind === 'bow' || weaponKind === 'crossbow' || weaponKind === 'greataxe';
     const hasShield = !weaponTwoHanded && Boolean(rawEq.hasShield);
     const rawSpec = rawEq.specialItem;
     const specialItem: SpecialItem | null =
@@ -1596,7 +1596,11 @@ function normalizeAgent(
       ...(isRecord(rawEq.weaponBonuses) ? { weaponBonuses: rawEq.weaponBonuses as CraftedItemBonuses } : {}),
       ...(isRecord(rawEq.weaponRequirements) ? { weaponRequirements: rawEq.weaponRequirements as EquipRequirements } : {}),
       ...(typeof rawEq.weaponSpriteKey === 'string' ? { weaponSpriteKey: rawEq.weaponSpriteKey } : {}),
-      ...(weaponTwoHanded ? { weaponTwoHanded: true } : {}),
+      ...(hasExplicitWeaponTwoHanded
+        ? { weaponTwoHanded: rawEq.weaponTwoHanded as boolean }
+        : weaponTwoHanded
+          ? { weaponTwoHanded: true }
+          : {}),
       ...(isFiniteNumber(rawEq.weaponDamageDie) ? { weaponDamageDie: Math.max(4, Math.min(12, Math.round(rawEq.weaponDamageDie))) } : {}),
       ...(sanitizeRarity(rawEq.armorRarity) ? { armorRarity: sanitizeRarity(rawEq.armorRarity) } : {}),
       ...(typeof rawEq.armorName === 'string' ? { armorName: rawEq.armorName } : {}),
@@ -1777,11 +1781,15 @@ function normalizeAgent(
       kind: rawDiplomaticMission.kind,
       targetVillageId: rawDiplomaticMission.targetVillageId.slice(0, 48),
       expiresSec: Math.min(900, Math.max(1, Number(rawDiplomaticMission.expiresSec))),
-      ...(rawDiplomaticMission.resolved === true ? { resolved: true } : {}),
+      ...(typeof rawDiplomaticMission.resolved === 'boolean'
+        ? { resolved: rawDiplomaticMission.resolved }
+        : {}),
       ...(isFiniteNumber(rawDiplomaticMission.initialCount) && Number(rawDiplomaticMission.initialCount) > 0
         ? { initialCount: Math.max(1, Math.min(32, Math.floor(Number(rawDiplomaticMission.initialCount)))) }
         : {}),
-      ...(rawDiplomaticMission.arrived === true ? { arrived: true } : {}),
+      ...(typeof rawDiplomaticMission.arrived === 'boolean'
+        ? { arrived: rawDiplomaticMission.arrived }
+        : {}),
       ...(typeof rawDiplomaticMission.targetStatueId === 'string' &&
       rawDiplomaticMission.targetStatueId.trim().length > 0
         ? { targetStatueId: rawDiplomaticMission.targetStatueId.slice(0, 48) }
@@ -2315,9 +2323,20 @@ function normalizeMerchantCaravan(
       travelerMaxHp: isFiniteNumber(raw.travelerMaxHp) ? Math.max(1, Math.round(raw.travelerMaxHp)) : 36,
       travelerFacing: raw.travelerFacing === -1 ? -1 : raw.travelerFacing === 1 ? 1 : facing,
       travelerCombatCooldown: 0,
-      travelerWalkPhase: 0,
+      travelerWalkPhase:
+        typeof raw.travelerWalkPhase === 'number' &&
+        Number.isFinite(raw.travelerWalkPhase) &&
+        raw.travelerWalkPhase >= 0
+          ? Object.is(raw.travelerWalkPhase, -0)
+            ? 0
+            : raw.travelerWalkPhase
+          : 0,
       ...(isFiniteNumber(raw.ambushedDay) ? { ambushedDay: Math.floor(raw.ambushedDay) } : {}),
-      ...(typeof raw.escortPartyId === 'string' ? { escortPartyId: raw.escortPartyId } : {}),
+      ...(typeof raw.escortPartyId === 'string'
+        ? { escortPartyId: raw.escortPartyId }
+        : raw.escortPartyId === null
+          ? { escortPartyId: null }
+          : {}),
       ambushActive: Boolean(raw.ambushActive),
     },
   };
@@ -4104,6 +4123,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
               p.state === 'forming' ||
               p.state === 'departing' ||
               p.state === 'executing' ||
+              p.state === 'retreating' ||
               p.state === 'returning'
                 ? p.state
                 : 'executing';
