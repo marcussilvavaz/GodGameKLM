@@ -581,8 +581,8 @@ test('v0.41.2g-4: testes diagnósticos explícitos (travelerCombatCooldown, 2H i
   assert.equal(p.ok, true);
   if (!p.ok) return;
 
-  // Diagnóstico 1
-  assert.equal(p.envelope.world.merchantCaravan?.travelerCombatCooldown, 0);
+  // Diagnóstico 1 (v0.41.2i: travelerCombatCooldown finito preservado simetricamente no load)
+  assert.equal(p.envelope.world.merchantCaravan?.travelerCombatCooldown, 1.25);
   assert.equal(p.envelope.world.merchantCaravan?.ambushActive, true);
   assert.equal(p.envelope.world.merchantCaravan?.travelerWalkPhase, 77.25);
 

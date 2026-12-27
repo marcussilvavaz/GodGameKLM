@@ -347,10 +347,10 @@ test('v0.41.2h-1: merchantCaravan (materialsOffer passo 15.000, markupMultiplier
   if (!pCooldown.ok) return;
   assert.equal(
     pCooldown.envelope.world.merchantCaravan?.travelerCombatCooldown,
-    0,
-    'travelerCombatCooldown continua zerado no load por decisão existente'
+    2.5,
+    'v0.41.2i: travelerCombatCooldown finito preservado simetricamente no load'
   );
-  assertZeroGlobalDiffTwoPasses(pCooldown.envelope.world, 'v0412h-1-post-cooldown-reset');
+  assertZeroGlobalDiffTwoPasses(pCooldown.envelope.world, 'v0412h-1-post-cooldown-preserve');
 });
 
 test('v0.41.2h-2: lootPouches, dungeonRuns ativos (blockLoot/securedLoot/divineModifiers) e diagnóstico de recuo só com materiais', () => {

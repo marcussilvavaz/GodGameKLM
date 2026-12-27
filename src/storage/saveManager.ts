@@ -248,6 +248,24 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+const MAX_AGENT_COMBAT_COOLDOWN_SEC = 120;
+const MAX_MONSTER_COMBAT_COOLDOWN_SEC = 60;
+const MAX_MONSTER_ANIM_TIMER_SEC = 10;
+const MAX_ANIMAL_COMBAT_COOLDOWN_SEC = 60;
+const MAX_ANIMAL_CHARGE_TIMER_SEC = 30;
+const MAX_CARAVAN_COMBAT_COOLDOWN_SEC = 60;
+const MAX_GOBLIN_DISORDER_TIMER_SEC = 30;
+
+function sanitizeNonNegativeTimer(value: unknown, maxSec: number): number {
+  if (!isFiniteNumber(value) || value <= 0) return 0;
+  return Math.min(maxSec, value);
+}
+
+function roundForCompact(value: number, decimals: number): number {
+  const rounded = Number(value.toFixed(decimals));
+  return rounded === 0 ? 0 : rounded;
+}
+
 function getDefaultStorage(): StorageLike | null {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -308,13 +326,26 @@ function compactResourceNodeForSave(r: ResourceNode): Record<string, unknown> {
     amount: r.amount,
     maxAmount: r.maxAmount,
   };
-  if (r.regenTimer && r.regenTimer !== 0) out.regenTimer = Number(r.regenTimer.toFixed(2));
-  if (r.hitFlash && r.hitFlash !== 0) out.hitFlash = Number(r.hitFlash.toFixed(2));
-  if (r.shakeTimer && r.shakeTimer !== 0) out.shakeTimer = Number(r.shakeTimer.toFixed(2));
-  if (r.fallProgress && r.fallProgress !== 0) out.fallProgress = Number(r.fallProgress.toFixed(3));
+  if (isFiniteNumber(r.regenTimer)) {
+    const rounded = roundForCompact(r.regenTimer, 2);
+    if (rounded !== 0) out.regenTimer = rounded;
+  }
+  if (isFiniteNumber(r.hitFlash)) {
+    const rounded = roundForCompact(r.hitFlash, 2);
+    if (rounded !== 0) out.hitFlash = rounded;
+  }
+  if (isFiniteNumber(r.shakeTimer)) {
+    const rounded = roundForCompact(r.shakeTimer, 2);
+    if (rounded !== 0) out.shakeTimer = rounded;
+  }
+  if (isFiniteNumber(r.fallProgress)) {
+    const rounded = roundForCompact(r.fallProgress, 3);
+    if (rounded !== 0) out.fallProgress = rounded;
+  }
   if (r.fallDirection !== undefined && r.fallDirection !== 1) out.fallDirection = r.fallDirection;
-  if (r.growthProgress !== undefined && r.growthProgress !== 1) {
-    out.growthProgress = Number(r.growthProgress.toFixed(3));
+  if (isFiniteNumber(r.growthProgress)) {
+    const rounded = roundForCompact(r.growthProgress, 3);
+    if (rounded !== 1) out.growthProgress = rounded;
   }
   if (r.treeStage && r.treeStage !== 'adult') out.treeStage = r.treeStage;
   if (r.depletedUntilDay !== undefined) out.depletedUntilDay = Math.floor(r.depletedUntilDay);
@@ -462,8 +493,35 @@ export function sanitizeWorldForSave(
       downedByAgentId: _dba,
       potionCooldownSec: _pcd,
       pendingReply: _pr,
+      relentlessEnduranceUsed: rawRelentlessEnduranceUsed,
+      goblinDisorderTimer: rawGoblinDisorderTimer,
+      nemesis: rawNemesis,
       ...cleanAgent
     } = agent;
+    const normalizedSpecies: AgentSpecies =
+      cleanAgent.species === 'goblin'
+        ? 'goblin'
+        : cleanAgent.species === 'bandit'
+          ? 'bandit'
+          : 'human';
+    const sanitizedCombatCooldown = sanitizeNonNegativeTimer(
+      cleanAgent.combatCooldown,
+      MAX_AGENT_COMBAT_COOLDOWN_SEC
+    );
+    const sanitizedRelentlessEnduranceUsed =
+      normalizedSpecies === 'human' &&
+      cleanAgent.race === 'orc' &&
+      typeof rawRelentlessEnduranceUsed === 'boolean'
+        ? rawRelentlessEnduranceUsed
+        : undefined;
+    const sanitizedGoblinDisorderTimer =
+      normalizedSpecies === 'goblin' && isFiniteNumber(rawGoblinDisorderTimer)
+        ? sanitizeNonNegativeTimer(rawGoblinDisorderTimer, MAX_GOBLIN_DISORDER_TIMER_SEC)
+        : undefined;
+    const sanitizedNemesis =
+      (normalizedSpecies === 'goblin' || normalizedSpecies === 'bandit') && rawNemesis
+        ? sanitizeNemesisProfile(rawNemesis)
+        : undefined;
     const sanitizeDiaryList = (entries: Agent['diary']) =>
       entries.map((d) => ({
         id: d.id,
@@ -491,6 +549,17 @@ export function sanitizeWorldForSave(
         ...cleanAgent,
         ...(sanitizedBag !== undefined ? { bag: sanitizedBag } : {}),
         ...(compactDead ? { relationships: {} } : {}),
+        combatCooldown: sanitizedCombatCooldown,
+        ...(sanitizedRelentlessEnduranceUsed !== undefined
+          ? { relentlessEnduranceUsed: sanitizedRelentlessEnduranceUsed }
+          : {}),
+        ...(sanitizedGoblinDisorderTimer !== undefined
+          ? { goblinDisorderTimer: sanitizedGoblinDisorderTimer }
+          : {}),
+        ...(sanitizedNemesis ? { nemesis: sanitizedNemesis } : {}),
+        activeCamp: null,
+        condition: null,
+        councilRole: null,
         diary: sanitizeDiaryList(trimmedDiary),
         diplomaticMission: undefined,
         vendettaMission: undefined,
@@ -580,19 +649,21 @@ export function sanitizeWorldForSave(
         ? cleanAgent.nickname.trim().slice(0, 20)
         : undefined;
     const validDiplomaticMission =
-      cleanAgent.species === 'human' &&
+      normalizedSpecies === 'human' &&
       !cleanAgent.unconscious &&
       !cleanAgent.inDungeonId &&
       !cleanAgent.captiveInStructureId &&
       cleanAgent.diplomaticMission &&
       validVillageIds.has(cleanAgent.diplomaticMission.targetVillageId) &&
       cleanAgent.diplomaticMission.targetVillageId !== cleanAgent.villageId &&
-      Number.isFinite(cleanAgent.diplomaticMission.expiresSec) &&
+      isFiniteNumber(cleanAgent.diplomaticMission.expiresSec) &&
       cleanAgent.diplomaticMission.expiresSec > 0
-        ? cleanAgent.diplomaticMission
+        ? cleanAgent.diplomaticMission.expiresSec > 900
+          ? { ...cleanAgent.diplomaticMission, expiresSec: 900 }
+          : { ...cleanAgent.diplomaticMission }
         : undefined;
     const validVendettaMission =
-      cleanAgent.species === 'human' &&
+      normalizedSpecies === 'human' &&
       !cleanAgent.unconscious &&
       !cleanAgent.inDungeonId &&
       !cleanAgent.captiveInStructureId &&
@@ -600,9 +671,18 @@ export function sanitizeWorldForSave(
       validVillageIds.has(cleanAgent.vendettaMission.targetVillageId) &&
       cleanAgent.vendettaMission.targetAgentId !== cleanAgent.id &&
       aliveHumanIds.has(cleanAgent.vendettaMission.targetAgentId) &&
-      Number.isFinite(cleanAgent.vendettaMission.expiresSec) &&
+      isFiniteNumber(cleanAgent.vendettaMission.expiresSec) &&
       cleanAgent.vendettaMission.expiresSec > 0
-        ? cleanAgent.vendettaMission
+        ? (() => {
+            const { prophetInterceded: rawProphetInterceded, ...restVm } = cleanAgent.vendettaMission;
+            return {
+              ...restVm,
+              expiresSec: Math.min(900, cleanAgent.vendettaMission.expiresSec),
+              ...(typeof rawProphetInterceded === 'boolean'
+                ? { prophetInterceded: rawProphetInterceded }
+                : {}),
+            };
+          })()
         : undefined;
     const validProfessionMastery = sanitizeProfessionMasteryRecord(cleanAgent.professionMastery);
     const validEquippedValuables = sanitizeEquippedValuableItems(cleanAgent.equippedValuableItems);
@@ -611,6 +691,13 @@ export function sanitizeWorldForSave(
     const savedAgent: Agent = {
       ...cleanAgent,
       ...(sanitizedBag !== undefined ? { bag: sanitizedBag } : {}),
+      combatCooldown: sanitizedCombatCooldown,
+      ...(sanitizedRelentlessEnduranceUsed !== undefined
+        ? { relentlessEnduranceUsed: sanitizedRelentlessEnduranceUsed }
+        : {}),
+      ...(sanitizedGoblinDisorderTimer !== undefined
+        ? { goblinDisorderTimer: sanitizedGoblinDisorderTimer }
+        : {}),
       diplomaticMission: validDiplomaticMission,
       vendettaMission: validVendettaMission,
       relationships: sanitizeRelationships(
@@ -624,10 +711,10 @@ export function sanitizeWorldForSave(
       nickname: cleanNickname ?? undefined,
       professionMastery: validProfessionMastery ?? undefined,
       goblinRelicAscended:
-        cleanAgent.species === 'goblin' && cleanAgent.goblinRelicAscended ? true : undefined,
-      isUnsettled: cleanAgent.species === 'human' && cleanAgent.isUnsettled ? true : undefined,
+        normalizedSpecies === 'goblin' && cleanAgent.goblinRelicAscended ? true : undefined,
+      isUnsettled: normalizedSpecies === 'human' && cleanAgent.isUnsettled ? true : undefined,
       villageId:
-        cleanAgent.species === 'human' && cleanAgent.isUnsettled ? '' : cleanAgent.villageId,
+        normalizedSpecies === 'human' && cleanAgent.isUnsettled ? '' : cleanAgent.villageId,
       equippedValuableItems: validEquippedValuables ?? undefined,
       storedValuableItems: validStoredValuables ?? undefined,
       storedRelics: validStoredRelics ?? undefined,
@@ -642,18 +729,40 @@ export function sanitizeWorldForSave(
           ? Math.floor(cleanAgent.nemesisKills)
           : undefined,
       lootDroppedOnDeath: cleanAgent.lootDroppedOnDeath === true ? true : undefined,
-      nemesis:
-        (cleanAgent.species === 'goblin' || cleanAgent.species === 'bandit') && cleanAgent.nemesis
-          ? sanitizeNemesisProfile(cleanAgent.nemesis)
-          : undefined,
+      ...(sanitizedNemesis ? { nemesis: sanitizedNemesis } : {}),
     };
     return savedAgent;
   });
 
+  const animals = Array.isArray(world.animals)
+    ? world.animals.map((animal) => ({
+        ...animal,
+        combatCooldown: sanitizeNonNegativeTimer(
+          animal.combatCooldown,
+          MAX_ANIMAL_COMBAT_COOLDOWN_SEC
+        ),
+        chargeTimer: sanitizeNonNegativeTimer(animal.chargeTimer, MAX_ANIMAL_CHARGE_TIMER_SEC),
+      }))
+    : world.animals;
+
   const monsters = Array.isArray(world.monsters)
     ? world.monsters.map((monster) => {
         const { disadvantageTimer: _mdt, ...cleanMonster } = monster;
-        return cleanMonster;
+        return {
+          ...cleanMonster,
+          combatCooldown: sanitizeNonNegativeTimer(
+            cleanMonster.combatCooldown,
+            MAX_MONSTER_COMBAT_COOLDOWN_SEC
+          ),
+          attackAnimTimer: sanitizeNonNegativeTimer(
+            cleanMonster.attackAnimTimer,
+            MAX_MONSTER_ANIM_TIMER_SEC
+          ),
+          hitAnimTimer: sanitizeNonNegativeTimer(
+            cleanMonster.hitAnimTimer,
+            MAX_MONSTER_ANIM_TIMER_SEC
+          ),
+        };
       })
     : world.monsters;
 
@@ -968,7 +1077,13 @@ export function sanitizeWorldForSave(
   } as unknown as WorldState['map'];
 
   const compactedChronicles = Array.isArray(world.chronicles)
-    ? compactChroniclesHistory(world.chronicles).chronicles
+    ? compactChroniclesHistory(world.chronicles).chronicles.map((ch) => {
+        const { aiRefined: rawAiRefined, ...restCh } = ch;
+        return {
+          ...restCh,
+          ...(typeof rawAiRefined === 'boolean' ? { aiRefined: rawAiRefined } : {}),
+        };
+      })
     : world.chronicles;
 
   const agentById = new Map(agents.map((a) => [a.id, a]));
@@ -1030,9 +1145,7 @@ export function sanitizeWorldForSave(
       )
     : world.structures;
 
-  const sanitizedMerchantCaravan = normalizeMerchantCaravan(world.merchantCaravan, 0, 0, {
-    preserveCombatCooldown: true,
-  }).caravan;
+  const sanitizedMerchantCaravan = normalizeMerchantCaravan(world.merchantCaravan, 0, 0).caravan;
 
   const sanitizedLootPouches = sanitizeLootPouchesForSave(world.lootPouches);
 
@@ -1064,6 +1177,7 @@ export function sanitizeWorldForSave(
     ...(compactedChronicles !== undefined ? { chronicles: compactedChronicles } : {}),
     ...(sanitizedMacroDirector !== undefined ? { macroDirector: sanitizedMacroDirector } : {}),
     agents,
+    animals,
     monsters,
     ...(world.highestVisitedFloorByTheme
       ? {
@@ -1818,6 +1932,7 @@ function normalizeAgent(
     downedByAgentId: _rawDownedByAgentId,
     pendingReply: _rawPendingReply,
     goblinDisorderTimer: _rawGoblinDisorderTimer,
+    nemesis: _rawNemesis,
     ...cleanBase
   } = base;
 
@@ -1837,7 +1952,7 @@ function normalizeAgent(
     normalizedDiplomaticMission = {
       kind: rawDiplomaticMission.kind,
       targetVillageId: rawDiplomaticMission.targetVillageId.slice(0, 48),
-      expiresSec: Math.min(900, Math.max(1, Number(rawDiplomaticMission.expiresSec))),
+      expiresSec: Math.min(900, Number(rawDiplomaticMission.expiresSec)),
       ...(typeof rawDiplomaticMission.resolved === 'boolean'
         ? { resolved: rawDiplomaticMission.resolved }
         : {}),
@@ -1871,7 +1986,7 @@ function normalizeAgent(
       kind: 'duel_challenge',
       targetAgentId: rawVendettaMission.targetAgentId.slice(0, 48),
       targetVillageId: rawVendettaMission.targetVillageId.slice(0, 48),
-      expiresSec: Math.min(900, Math.max(1, Number(rawVendettaMission.expiresSec))),
+      expiresSec: Math.min(900, Number(rawVendettaMission.expiresSec)),
       phase: rawVendettaMission.phase === 'dueling' ? 'dueling' : 'traveling',
       ...(typeof rawVendettaMission.clanRelationKey === 'string' &&
       rawVendettaMission.clanRelationKey.trim().length > 0
@@ -1885,7 +2000,9 @@ function normalizeAgent(
       rawVendettaMission.blessedAgentId.trim().length > 0
         ? { blessedAgentId: rawVendettaMission.blessedAgentId.slice(0, 48) }
         : {}),
-      ...(rawVendettaMission.prophetInterceded === true ? { prophetInterceded: true } : {}),
+      ...(typeof rawVendettaMission.prophetInterceded === 'boolean'
+        ? { prophetInterceded: rawVendettaMission.prophetInterceded }
+        : {}),
     };
   }
 
@@ -1936,6 +2053,14 @@ function normalizeAgent(
         : {}),
       ...(goblinCampId ? { goblinCampId } : {}),
       ...(goblinRaidState ? { goblinRaidState } : {}),
+      ...(species === 'goblin' && isFiniteNumber(_rawGoblinDisorderTimer)
+        ? {
+            goblinDisorderTimer: sanitizeNonNegativeTimer(
+              _rawGoblinDisorderTimer,
+              MAX_GOBLIN_DISORDER_TIMER_SEC
+            ),
+          }
+        : {}),
       ...(banditCampId ? { banditCampId } : {}),
       ...(banditRole ? { banditRole } : {}),
       ...(banditState ? { banditState } : {}),
@@ -2027,8 +2152,10 @@ function normalizeAgent(
       xp,
       hp,
       maxHp,
-      combatCooldown: 0,
-      ...(race === 'orc' && raw.relentlessEnduranceUsed === true ? { relentlessEnduranceUsed: true } : {}),
+      combatCooldown: sanitizeNonNegativeTimer(raw.combatCooldown, MAX_AGENT_COMBAT_COOLDOWN_SEC),
+      ...(species === 'human' && race === 'orc' && typeof raw.relentlessEnduranceUsed === 'boolean'
+        ? { relentlessEnduranceUsed: raw.relentlessEnduranceUsed }
+        : {}),
       carryingMeat: Boolean(raw.carryingMeat),
       carryingPelts,
       coins,
@@ -2377,8 +2504,7 @@ function sanitizeGuildPartyDeepestFloorByTheme(
 function normalizeMerchantCaravan(
   raw: unknown,
   shiftX: number,
-  shiftY: number,
-  options?: { preserveCombatCooldown?: boolean }
+  shiftY: number
 ): { caravan: MerchantCaravanState | null; migrated: boolean } {
   if (raw === undefined || raw === null) {
     return { caravan: null, migrated: false };
@@ -2503,11 +2629,10 @@ function normalizeMerchantCaravan(
       travelerHp: isFiniteNumber(raw.travelerHp) ? Math.max(0, Math.round(raw.travelerHp)) : 36,
       travelerMaxHp: isFiniteNumber(raw.travelerMaxHp) ? Math.max(1, Math.round(raw.travelerMaxHp)) : 36,
       travelerFacing: raw.travelerFacing === -1 ? -1 : raw.travelerFacing === 1 ? 1 : facing,
-      ...(options?.preserveCombatCooldown
-        ? raw.travelerCombatCooldown !== undefined
-          ? { travelerCombatCooldown: raw.travelerCombatCooldown as number }
-          : {}
-        : { travelerCombatCooldown: 0 }),
+      travelerCombatCooldown: sanitizeNonNegativeTimer(
+        raw.travelerCombatCooldown,
+        MAX_CARAVAN_COMBAT_COOLDOWN_SEC
+      ),
       travelerWalkPhase:
         typeof raw.travelerWalkPhase === 'number' &&
         Number.isFinite(raw.travelerWalkPhase) &&
@@ -2903,9 +3028,12 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           : null,
       species,
       armorClass: hasAc ? Math.round(rawAnimal.armorClass as number) : profile.armorClass,
-      combatCooldown: 0,
+      combatCooldown: sanitizeNonNegativeTimer(
+        rawAnimal.combatCooldown,
+        MAX_ANIMAL_COMBAT_COOLDOWN_SEC
+      ),
       aggroTargetId: typeof rawAnimal.aggroTargetId === 'string' ? rawAnimal.aggroTargetId : null,
-      chargeTimer: 0,
+      chargeTimer: sanitizeNonNegativeTimer(rawAnimal.chargeTimer, MAX_ANIMAL_CHARGE_TIMER_SEC),
     });
   }
 
@@ -3608,9 +3736,15 @@ function validateAndMigrateWorld(rawWorld: unknown): {
           rawM.targetPos && isFiniteNumber(rawM.targetPos.x) && isFiniteNumber(rawM.targetPos.y)
             ? { x: rawM.targetPos.x + shiftX, y: rawM.targetPos.y + shiftY }
             : null,
-        attackAnimTimer: 0,
-        hitAnimTimer: 0,
-        combatCooldown: 0,
+        attackAnimTimer: sanitizeNonNegativeTimer(
+          rawM.attackAnimTimer,
+          MAX_MONSTER_ANIM_TIMER_SEC
+        ),
+        hitAnimTimer: sanitizeNonNegativeTimer(rawM.hitAnimTimer, MAX_MONSTER_ANIM_TIMER_SEC),
+        combatCooldown: sanitizeNonNegativeTimer(
+          rawM.combatCooldown,
+          MAX_MONSTER_COMBAT_COOLDOWN_SEC
+        ),
         feedingCorpseId: null,
         feedingTimer: 0,
         state: rawM.state === 'feeding' ? 'patrolling' : rawM.state,
@@ -3796,7 +3930,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             for (const ag of normalizedAgents) {
               if (ag.villageId !== village.id) continue;
               if (!ag.alive || ag.species !== 'human' || isSacredProphet(ag)) {
-                if (ag.councilRole) migrated = true;
+                if (ag.councilRole != null) migrated = true;
                 ag.councilRole = null;
                 continue;
               }
@@ -4438,7 +4572,7 @@ function validateAndMigrateWorld(rawWorld: unknown): {
               vignetteKind: (typeof ch.vignetteKind === 'string'
                 ? ch.vignetteKind
                 : 'season') as ChronicleVignetteKey,
-              ...(ch.aiRefined ? { aiRefined: true } : {}),
+              ...(typeof ch.aiRefined === 'boolean' ? { aiRefined: ch.aiRefined } : {}),
               statsSnapshot: isRecord(ch.statsSnapshot)
                 ? {
                     population: isFiniteNumber(ch.statsSnapshot.population)
@@ -4979,6 +5113,16 @@ function validateAndMigrateWorld(rawWorld: unknown): {
     pendingCombatTexts: [],
     pendingSurfaceVfx: [],
   };
+
+  // v0.41.2i: garante councilRole = null em agentes mortos mesmo fora de vila com conselho ou em saves sem clans
+  for (const ag of world.agents) {
+    if (!ag.alive) {
+      if (ag.councilRole != null) {
+        migrated = true;
+      }
+      ag.councilRole = null;
+    }
+  }
 
   // v0.41.2e: Contrato em 2 fases — saves atuais já hidratados não reexecutam repovoamento periférico,
   // mantendo sempre validação estrutural e os 2 invariantes idempotentes (slimeFields e clan_banners).

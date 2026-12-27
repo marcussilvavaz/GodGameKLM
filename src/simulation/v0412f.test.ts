@@ -563,15 +563,15 @@ test('v0.41.2f-5 (diagnóstico): documenta comportamento atual de combatCooldown
   const p1 = parseWorldSaveJson(s1.json);
   assert.equal(p1.ok, true);
   if (!p1.ok) return;
-  // Deserializer zera todos esses temporizadores transitórios
-  assert.equal(p1.envelope.world.agents[0].combatCooldown, 0);
+  // v0.41.2i: temporizadores finitos de combate/animação são preservados simetricamente no load
+  assert.equal(p1.envelope.world.agents[0].combatCooldown, 2.25);
   const loadedMon = (p1.envelope.world.monsters ?? []).find((m) => m.id === mon.id)!;
-  assert.equal(loadedMon.combatCooldown, 0);
-  assert.equal(loadedMon.attackAnimTimer, 0);
-  assert.equal(loadedMon.hitAnimTimer, 0);
+  assert.equal(loadedMon.combatCooldown, 1.8);
+  assert.equal(loadedMon.attackAnimTimer, 0.4);
+  assert.equal(loadedMon.hitAnimTimer, 0.3);
   const loadedAnimal = p1.envelope.world.animals.find((a) => a.id === animal.id)!;
-  assert.equal(loadedAnimal.combatCooldown, 0);
-  assert.equal(loadedAnimal.chargeTimer, 0);
+  assert.equal(loadedAnimal.combatCooldown, 1.5);
+  assert.equal(loadedAnimal.chargeTimer, 2.1);
 
   // 2) Masmorra ativa: roomMonsters preservam id/hp/maxHp/ac enquanto attackCooldown e roomPositions são reconstruídos no load
   const portal: DungeonSite = {
