@@ -75,6 +75,7 @@ import {
   type MacroDirectorState,
   type MacroDirectorStatus,
   type MapGridSource,
+  type MarketGearInventory,
   type MemorialEntry,
   type MentalBreakState,
   type MerchantCaravanPhase,
@@ -688,19 +689,44 @@ export function sanitizeWorldForSave(
         totalRooms: run.totalRooms,
         seed: run.seed,
         phase: run.phase,
-        phaseTimerSec: Number((run.phaseTimerSec ?? 0).toFixed(2)),
+        phaseTimerSec: isFiniteNumber(run.phaseTimerSec)
+          ? Math.max(0, Number(run.phaseTimerSec.toFixed(2)))
+          : 0,
         startedDay: run.startedDay,
         blockLoot: {
-          coins: run.blockLoot?.coins ?? 0,
-          materials: { ...(run.blockLoot?.materials ?? {}) },
-          rarityBoost: run.blockLoot?.rarityBoost ?? 0,
+          coins: isFiniteNumber(run.blockLoot?.coins)
+            ? Math.max(0, Math.floor(run.blockLoot.coins))
+            : 0,
+          materials: sanitizeMaterialsRecord(run.blockLoot?.materials),
+          rarityBoost: isFiniteNumber(run.blockLoot?.rarityBoost)
+            ? Math.max(0, Math.floor(run.blockLoot.rarityBoost))
+            : 0,
         },
         securedLoot: {
-          coins: run.securedLoot?.coins ?? 0,
-          materials: { ...(run.securedLoot?.materials ?? {}) },
-          items: [...(run.securedLoot?.items ?? [])],
+          coins: isFiniteNumber(run.securedLoot?.coins)
+            ? Math.max(0, Math.floor(run.securedLoot.coins))
+            : 0,
+          materials: sanitizeMaterialsRecord(run.securedLoot?.materials),
+          items: Array.isArray(run.securedLoot?.items)
+            ? run.securedLoot.items
+                .filter((it) => isRecord(it) && typeof it.id === 'string' && typeof it.name === 'string')
+                .map((it) => ({ ...it }))
+            : [],
         },
-        ...(run.divineModifiers ? { divineModifiers: { ...run.divineModifiers } } : {}),
+        ...(isRecord(run.divineModifiers)
+          ? {
+              divineModifiers: {
+                ...(isFiniteNumber(run.divineModifiers.valorUntilSec)
+                  ? { valorUntilSec: Math.max(0, run.divineModifiers.valorUntilSec) }
+                  : {}),
+                ...(isFiniteNumber(run.divineModifiers.curseUntilSec)
+                  ? { curseUntilSec: Math.max(0, run.divineModifiers.curseUntilSec) }
+                  : {}),
+                ...(run.divineModifiers.guardianFury === true ? { guardianFury: true } : {}),
+                ...(run.divineModifiers.safeRefuge === true ? { safeRefuge: true } : {}),
+              },
+            }
+          : {}),
         ...(run.roomKind ? { roomKind: run.roomKind } : {}),
         ...(run.roomEventResolved ? { roomEventResolved: true } : {}),
         roomMonsters: Array.isArray(run.roomMonsters)
@@ -998,10 +1024,41 @@ export function sanitizeWorldForSave(
       })
     : world.clans;
 
+  const sanitizedStructures = Array.isArray(world.structures)
+    ? world.structures.map((s) =>
+        s.kind === 'market_stall' && !s.complete ? sanitizeIncompleteMarketStall(s) : s
+      )
+    : world.structures;
+
+  const sanitizedMerchantCaravan = normalizeMerchantCaravan(world.merchantCaravan, 0, 0, {
+    preserveCombatCooldown: true,
+  }).caravan;
+
+  const sanitizedLootPouches = sanitizeLootPouchesForSave(world.lootPouches);
+
+  const sanitizedGuildParties = Array.isArray(world.guildParties)
+    ? world.guildParties.map((gp) => {
+        const cleanDeepestByTheme = sanitizeGuildPartyDeepestFloorByTheme(gp.deepestFloorByTheme);
+        const { deepestFloorByTheme: _discardDeepestByTheme, ...restGp } = gp;
+        return {
+          ...restGp,
+          activeDungeonRunId:
+            typeof gp.activeDungeonRunId === 'string' ? gp.activeDungeonRunId : null,
+          ...(cleanDeepestByTheme !== undefined
+            ? { deepestFloorByTheme: cleanDeepestByTheme }
+            : {}),
+        };
+      })
+    : world.guildParties;
+
   return {
     ...worldWithoutRules,
     villages: sanitizedVillages,
     clans: sanitizedClans,
+    structures: sanitizedStructures,
+    merchantCaravan: sanitizedMerchantCaravan,
+    lootPouches: sanitizedLootPouches,
+    ...(sanitizedGuildParties !== undefined ? { guildParties: sanitizedGuildParties } : {}),
     map: compactedMap,
     resources: compactedResources,
     ...(compactedChronicles !== undefined ? { chronicles: compactedChronicles } : {}),
@@ -2196,10 +2253,132 @@ const VALID_CARAVAN_PHASES: ReadonlySet<string> = new Set<MerchantCaravanPhase>(
   'departing',
 ]);
 
+const MIN_CARAVAN_MARKUP_MULTIPLIER = 0.01;
+const MAX_CARAVAN_MARKUP_MULTIPLIER = 5;
+
+/**
+ * Normaliza `markupMultiplier` para 2 casas decimais dentro de [0.01, 5],
+ * garantindo que valores positivos pequenos (ex.: 0.004) nunca virem 0 no round-trip.
+ */
+function sanitizeCaravanMarkupMultiplier(value: number): number {
+  const rounded = Number(value.toFixed(2));
+  return Math.max(
+    MIN_CARAVAN_MARKUP_MULTIPLIER,
+    Math.min(MAX_CARAVAN_MARKUP_MULTIPLIER, rounded)
+  );
+}
+
+const MARKET_GEAR_INVENTORY_KEYS: ReadonlyArray<keyof MarketGearInventory> = [
+  'stoneWeapons',
+  'ironWeapons',
+  'woodArmor',
+  'stoneArmor',
+  'ironArmor',
+  'shields',
+];
+
+/**
+ * Sanitiza `stallGearInventory` parcial de uma barraquinha ainda em construção (`complete: false`),
+ * preservando zeros e valores válidos presentes sem inventar chaves ausentes.
+ */
+function sanitizePartialMarketGearInventory(
+  raw: unknown
+): Partial<MarketGearInventory> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const clean: Partial<MarketGearInventory> = {};
+  for (const key of MARKET_GEAR_INVENTORY_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    const val = raw[key];
+    if (isFiniteNumber(val) && val >= 0) {
+      clean[key] = Math.floor(val);
+    }
+  }
+  return clean;
+}
+
+/**
+ * Sanitiza uma `market_stall` incompleta (`complete: false`) campo a campo, sem inventar
+ * `stallTents` ou `stallGearInventory` ausentes, sem completar chaves faltantes e sem mutar `base`.
+ */
+function sanitizeIncompleteMarketStall(base: Structure): Structure {
+  const {
+    stallCoins: rawCoins,
+    stallFood: rawFood,
+    stallPelts: rawPelts,
+    stallGearStock: rawGearStock,
+    stallTents: rawStallTents,
+    stallGearInventory: rawStallGearInventory,
+    stallSpecialItem: rawSpecialItem,
+    stallCraftedItems: rawCraftedItems,
+    ...rest
+  } = base;
+  const sanitizedPartialGear = sanitizePartialMarketGearInventory(rawStallGearInventory);
+  return {
+    ...rest,
+    ...(isFiniteNumber(rawCoins) ? { stallCoins: rawCoins } : {}),
+    ...(isFiniteNumber(rawFood) ? { stallFood: rawFood } : {}),
+    ...(isFiniteNumber(rawPelts) ? { stallPelts: rawPelts } : {}),
+    ...(isFiniteNumber(rawGearStock) ? { stallGearStock: rawGearStock } : {}),
+    ...(isFiniteNumber(rawStallTents)
+      ? { stallTents: Math.max(0, Math.min(MAX_STALL_TENTS, Math.floor(rawStallTents))) }
+      : {}),
+    ...(sanitizedPartialGear !== undefined
+      ? { stallGearInventory: sanitizedPartialGear as MarketGearInventory }
+      : {}),
+    ...(rawSpecialItem !== undefined
+      ? { stallSpecialItem: isRecord(rawSpecialItem) ? { ...rawSpecialItem } : rawSpecialItem }
+      : {}),
+    ...(Array.isArray(rawCraftedItems)
+      ? {
+          stallCraftedItems: rawCraftedItems
+            .filter(
+              (item) => isRecord(item) && typeof item.id === 'string' && typeof item.name === 'string'
+            )
+            .map((item) => ({ ...item })),
+        }
+      : {}),
+  };
+}
+
+function sanitizeLootPouchesForSave(rawPouches: LootPouch[] | undefined): LootPouch[] {
+  if (!Array.isArray(rawPouches)) return [];
+  return rawPouches
+    .filter(
+      (p) =>
+        isRecord(p) &&
+        typeof p.id === 'string' &&
+        isFiniteNumber(p.x) &&
+        isFiniteNumber(p.y) &&
+        !p.claimed
+    )
+    .map((p) => ({
+      ...p,
+      claimed: false,
+      ...(p.neverExpires ? { neverExpires: true } : {}),
+      ...(p.tornMap ? { tornMap: true } : {}),
+      materials: sanitizeMaterialsRecord(p.materials),
+    }));
+}
+
+function sanitizeGuildPartyDeepestFloorByTheme(
+  raw: unknown
+): Partial<Record<DungeonTheme, number>> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const clean: Partial<Record<DungeonTheme, number>> = {};
+  for (const theme of ALL_DUNGEON_THEMES) {
+    const val = raw[theme];
+    if (isFiniteNumber(val) && val >= 0) {
+      clean[theme] = Math.floor(val);
+    }
+  }
+  return clean;
+}
+
 function normalizeMerchantCaravan(
   raw: unknown,
   shiftX: number,
-  shiftY: number
+  shiftY: number,
+  options?: { preserveCombatCooldown?: boolean }
 ): { caravan: MerchantCaravanState | null; migrated: boolean } {
   if (raw === undefined || raw === null) {
     return { caravan: null, migrated: false };
@@ -2222,7 +2401,7 @@ function normalizeMerchantCaravan(
     raw.coins < 0 ||
     !isFiniteNumber(raw.markupMultiplier) ||
     raw.markupMultiplier <= 0 ||
-    raw.markupMultiplier > 5
+    raw.markupMultiplier > MAX_CARAVAN_MARKUP_MULTIPLIER
   ) {
     return { caravan: null, migrated: true };
   }
@@ -2232,9 +2411,11 @@ function normalizeMerchantCaravan(
     : 0;
 
   const craftedStock: CraftedItem[] = Array.isArray(raw.craftedStock)
-    ? (raw.craftedStock as CraftedItem[]).filter(
-        (item) => isRecord(item) && typeof item.id === 'string' && typeof item.name === 'string'
-      )
+    ? (raw.craftedStock as CraftedItem[])
+        .filter(
+          (item) => isRecord(item) && typeof item.id === 'string' && typeof item.name === 'string'
+        )
+        .map((item) => ({ ...item }))
     : [];
 
   const rawSpec = raw.specialItem;
@@ -2292,7 +2473,7 @@ function normalizeMerchantCaravan(
       arrivedDay: Math.max(1, Math.floor(raw.arrivedDay)),
       departDay: Math.max(1, Math.floor(raw.departDay)),
       coins: Math.floor(raw.coins),
-      markupMultiplier: Number(raw.markupMultiplier.toFixed(2)),
+      markupMultiplier: sanitizeCaravanMarkupMultiplier(raw.markupMultiplier),
       materialsOffer: sanitizeMaterialsRecord(
         isRecord(raw.materialsOffer)
           ? (raw.materialsOffer as Partial<Record<BiomeMaterialId, number>>)
@@ -2322,7 +2503,11 @@ function normalizeMerchantCaravan(
       travelerHp: isFiniteNumber(raw.travelerHp) ? Math.max(0, Math.round(raw.travelerHp)) : 36,
       travelerMaxHp: isFiniteNumber(raw.travelerMaxHp) ? Math.max(1, Math.round(raw.travelerMaxHp)) : 36,
       travelerFacing: raw.travelerFacing === -1 ? -1 : raw.travelerFacing === 1 ? 1 : facing,
-      travelerCombatCooldown: 0,
+      ...(options?.preserveCombatCooldown
+        ? raw.travelerCombatCooldown !== undefined
+          ? { travelerCombatCooldown: raw.travelerCombatCooldown as number }
+          : {}
+        : { travelerCombatCooldown: 0 }),
       travelerWalkPhase:
         typeof raw.travelerWalkPhase === 'number' &&
         Number.isFinite(raw.travelerWalkPhase) &&
@@ -3149,6 +3334,9 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       };
     }
     if (base.kind !== 'market_stall') return base;
+    if (!base.complete) {
+      return sanitizeIncompleteMarketStall(base);
+    }
     const stall: Structure = {
       ...base,
       stallCoins: isFiniteNumber(base.stallCoins) ? base.stallCoins : 25,
@@ -4188,9 +4376,10 @@ function validateAndMigrateWorld(rawWorld: unknown): {
               ...(isFiniteNumber(gp.deepestFloorReached)
                 ? { deepestFloorReached: Math.max(0, Math.floor(gp.deepestFloorReached)) }
                 : {}),
-              ...(isRecord(gp.deepestFloorByTheme)
-                ? { deepestFloorByTheme: gp.deepestFloorByTheme as Record<string, number> }
-                : {}),
+              ...(() => {
+                const cleanDeepest = sanitizeGuildPartyDeepestFloorByTheme(gp.deepestFloorByTheme);
+                return cleanDeepest !== undefined ? { deepestFloorByTheme: cleanDeepest } : {};
+              })(),
               ...(isFiniteNumber(gp.questsCompleted)
                 ? { questsCompleted: Math.max(0, Math.floor(gp.questsCompleted)) }
                 : {}),

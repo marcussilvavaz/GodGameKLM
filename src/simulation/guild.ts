@@ -2231,6 +2231,7 @@ function formAdventurerPartyForGuild(
       activeQuestId: openQuest.id,
       status: 'gathering',
       inDungeonId: null,
+      activeDungeonRunId: null,
       deepestFloorByTheme: {},
       questsCompleted: 0,
       questsFailed: 0,
