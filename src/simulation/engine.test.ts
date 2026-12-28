@@ -33,7 +33,7 @@ import {
   UPGRADE_WOOD_COST,
 } from './villages';
 import type { ActiveBossThreat, GoblinRaidState, MapArchetype, Structure, Village } from '../types/world';
-import { computeAgentMaxHp } from './combat';
+import { computeAgentMaxHp, getAnimalCombatProfile } from './combat';
 
 test('inicia na Era Primitiva com Bando Fundador de 5 humanos, sem estruturas prontas e Seed VALE-XXXX', () => {
   const world = createWorldState(424242);
@@ -2494,7 +2494,7 @@ test('v0.16.0: saveManager hidrata saves legados da v0.15.0 sem stats/HP/CA e li
     assert.ok(ag.maxHp >= 10 && ag.hp > 0);
   }
   for (const an of migrated.envelope.world.animals) {
-    const expectedAc = an.species === 'rabbit' ? 10 : 11;
+    const expectedAc = getAnimalCombatProfile(an.species).armorClass;
     assert.equal(an.armorClass, expectedAc, 'animais legados devem receber armorClass da espécie');
   }
 });

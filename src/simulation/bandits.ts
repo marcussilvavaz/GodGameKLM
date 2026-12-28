@@ -31,8 +31,11 @@ import {
   equipValuableLootOnNpc,
   getStatModifier,
   GOBLIN_ARCHER_KITE_DISTANCE,
+  isAnimalAirborne,
+  isFlightCapableBirdSpecies,
   isLootPouchMissionBlocked,
   pushCombatTextCue,
+  pushVisualEffectCue,
   resolveArcherWeaponStance,
   stepRangedKiting,
   syncAgentHealthPct,
@@ -1738,10 +1741,20 @@ export function stepBanditWorld(
           bestFoodNode = r;
         }
       }
+      const isBanditRanged = bandit.banditRole === 'archer';
       let bestPrey: (typeof world.animals)[number] | null = null;
       let bestPreyDist = 720;
       for (const ani of world.animals) {
-        if (ani.state === 'dead' || (ani.species !== 'rabbit' && ani.species !== 'deer')) continue;
+        if (
+          ani.state === 'dead' ||
+          ani.health <= 0 ||
+          ani.species === 'bear' ||
+          ani.species === 'boar'
+        ) {
+          continue;
+        }
+        // Bandido corpo a corpo não persegue ave no ar
+        if (isAnimalAirborne(ani) && !isBanditRanged) continue;
         const d = Math.hypot(ani.x - originX, ani.y - originY);
         if (d < bestPreyDist) {
           bestPreyDist = d;
@@ -1777,20 +1790,47 @@ export function stepBanditWorld(
         bandit.thought = 'Caçando presa selvagem para abastecer o acampamento.';
         maybeEmitBanditFlavorSpeech(world, bandit, 'forage');
         const dist = Math.hypot(bestPrey.x - bandit.x, bestPrey.y - bandit.y);
-        const huntRange = bandit.banditRole === 'archer' ? 120 : 38;
+        const huntRange = isBanditRanged ? 120 : 38;
         if (dist > huntRange) {
           moveBanditToward(world, bandit, bestPrey.x, bestPrey.y, 44, dt);
         } else if ((bandit.combatCooldown ?? 0) <= 0) {
+          if (isAnimalAirborne(bestPrey) && !isBanditRanged) {
+            continue;
+          }
           bandit.combatCooldown = 1.15;
           bandit.facing = bestPrey.x >= bandit.x ? 1 : -1;
+          if (isBanditRanged) {
+            const aimY = bestPrey.y - 10 - (bestPrey.altitude ?? 0);
+            pushVisualEffectCue(world, {
+              kind: 'arrow_shot',
+              x: bandit.x + bandit.facing * 8,
+              y: bandit.y - 22,
+              toX: bestPrey.x,
+              toY: aimY,
+              direction: bandit.facing,
+            });
+          }
           const dmg = 6 + getStatModifier(bandit.stats.vig);
           bestPrey.health = Math.max(0, bestPrey.health - dmg);
+          bestPrey.hitAnimTimer = 0.22;
           if (bestPrey.health <= 0) {
             bestPrey.state = 'dead';
+            bestPrey.altitude = 0;
+            bestPrey.flightTimer = 0;
             bestPrey.fadeTimer = 30;
-            const gainedFood = bestPrey.species === 'deer' ? 3 : 1;
+            const gainedFood =
+              bestPrey.species === 'deer' ||
+              bestPrey.species === 'goat' ||
+              bestPrey.species === 'elk'
+                ? 3
+                : 1;
             bandit.needs.hunger = Math.max(0, bandit.needs.hunger - 52);
             if (camp) camp.food = (camp.food ?? 0) + gainedFood;
+          } else if (isFlightCapableBirdSpecies(bestPrey.species)) {
+            bestPrey.state = 'fleeing';
+            bestPrey.flightTimer = Math.max(bestPrey.flightTimer ?? 0, 3.5);
+            bestPrey.altitude = Math.max(bestPrey.altitude ?? 0, 10);
+            bestPrey.stateTimer = 2.6;
           }
         }
         continue;

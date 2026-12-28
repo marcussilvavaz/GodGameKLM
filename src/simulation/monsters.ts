@@ -1403,17 +1403,57 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
           }
         }
 
-        // Fauna periférica se o chunk não tiver nenhum animal
+        // Fauna periférica por bioma se o chunk não tiver nenhum animal (orçamento neutro)
         const chunkAnimals = world.animals.filter(
           (a) => a.x >= cLeft && a.x < cRight && a.y >= cTop && a.y < cBottom
         );
         if (chunkAnimals.length === 0) {
-          const speciesPool: Animal['species'][] = ['deer', 'boar', 'rabbit'];
+          const speciesPool: Animal['species'][] =
+            theme === 'northern_mountains' || theme === 'rocky_ridges'
+              ? ['goat', 'goat', 'deer']
+              : theme === 'pine_highlands'
+                ? ['elk', 'goat', 'boar']
+                : theme === 'whispering_woods' || theme === 'ancient_wilds'
+                  ? ['elk', 'pheasant', 'boar']
+                  : theme === 'sunken_marshes' || theme === 'south_coast'
+                    ? ['duck', 'duck', 'rabbit']
+                    : ['deer', 'pheasant', 'rabbit'];
           for (let ai = 0; ai < 2; ai++) {
             const ax = cLeft + 300 + rng() * (CHUNK_WIDTH - 600);
             const ay = Math.max(MOUNTAIN_BAND_Y + 120, cTop + 200) + rng() * (CHUNK_HEIGHT - 420);
-            if (isPointInWater(ax, ay, world.map, 48)) continue;
             const sp = speciesPool[(col + row + ai) % speciesPool.length];
+            if (isPointInWater(ax, ay, world.map, sp === 'duck' ? 16 : 48)) continue;
+            const maxHp =
+              sp === 'bear'
+                ? 55
+                : sp === 'elk'
+                  ? 34
+                  : sp === 'boar'
+                    ? 30
+                    : sp === 'goat'
+                      ? 18
+                      : sp === 'duck' || sp === 'pheasant'
+                        ? 6
+                        : sp === 'rabbit'
+                          ? 7
+                          : 20;
+            const ac = sp === 'bear' ? 12 : sp === 'rabbit' || sp === 'duck' || sp === 'pheasant' ? 10 : 11;
+            const coat =
+              sp === 'bear'
+                ? '#4A3426'
+                : sp === 'elk'
+                  ? '#7D5B3E'
+                  : sp === 'goat'
+                    ? '#D8D0C0'
+                    : sp === 'duck'
+                      ? '#3B6E4C'
+                      : sp === 'pheasant'
+                        ? '#9E532E'
+                        : sp === 'boar'
+                          ? '#5D4432'
+                          : sp === 'rabbit'
+                            ? '#C29A70'
+                            : '#AE7549';
             world.animals.push({
               id: `ani_${world.nextId++}`,
               species: sp,
@@ -1426,16 +1466,16 @@ export function hydratePeripheralWorld(world: WorldState, providedRng?: () => nu
               state: 'grazing',
               stateTimer: 2 + rng() * 3,
               targetPos: null,
-              health: sp === 'rabbit' ? 7 : sp === 'boar' ? 30 : 20,
-              maxHealth: sp === 'rabbit' ? 7 : sp === 'boar' ? 30 : 20,
-              armorClass: sp === 'rabbit' ? 10 : 11,
+              health: maxHp,
+              maxHealth: maxHp,
+              armorClass: ac,
               combatCooldown: 0,
               aggroTargetId: null,
               chargeTimer: 0,
               hitAnimTimer: 0,
-              hasAntlers: sp === 'deer' && rng() > 0.5,
+              hasAntlers: sp === 'elk' || (sp === 'deer' && rng() > 0.5),
               scale: 0.94 + rng() * 0.16,
-              coatColor: sp === 'boar' ? '#5D4432' : sp === 'rabbit' ? '#C29A70' : '#AE7549',
+              coatColor: coat,
               fadeTimer: 0,
             });
             mutated = true;

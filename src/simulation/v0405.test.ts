@@ -421,13 +421,13 @@ test('v0.40.5: 6 VFX distintos de classe, duração 1.5s de etiqueta, teto globa
   assert.equal(combinedQuiet.speechIds.size + combinedQuiet.skillTagIndices.length, 2);
   assert.equal(combinedQuiet.skillTagIndices.length, 1);
 
-  // Garantia de ZERO sprites novos (292)
+  // Integridade da contagem de sprites no manifesto (292 base + 8 fauna/aves na v0.41.3 Corte 1B Passo A = 300)
   const manifestPath = path.resolve(process.cwd(), 'public/sprites/manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const count = Array.isArray(manifest.sprites)
     ? manifest.sprites.length
     : Object.keys(manifest.sprites ?? manifest).length;
-  assert.equal(count, 292);
+  assert.equal(count, 300);
 });
 
 // ---------------------------------------------------------------------------

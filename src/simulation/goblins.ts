@@ -70,7 +70,9 @@ import {
   grantCharacterXp,
   HUNTER_RETREAT_HEALTH_PCT,
   isAgentHoldingSunblade,
+  isAnimalAirborne,
   isEquipmentSlotIntact,
+  isFlightCapableBirdSpecies,
   isLootPouchMissionBlocked,
   isPointBlankHostileNearby,
   isValidHealingAlly,
@@ -4743,10 +4745,26 @@ export function stepGoblinWorld(
 
       if (needsMeat && canHuntCarnivore) {
         // Prioridade 1: Caça ativa a world.animals próximos do acampamento
+        const isGoblinRangedHunter =
+          goblin.lifeStage !== 'child' && goblin.goblinRole === 'archer';
+        const isGoblinStrongForBear =
+          goblin.lifeStage !== 'child' &&
+          goblin.goblinRole === 'warrior' &&
+          goblin.hp >= 48;
         let bestAnimal: (typeof world.animals)[number] | null = null;
         let bestAnimalDist = 1500;
         for (const an of world.animals) {
           if (an.state === 'dead' || an.health <= 0) continue;
+          // Aves voando só podem ser caçadas por arqueiros goblins
+          if (isAnimalAirborne(an) && !isGoblinRangedHunter) continue;
+          // Crianças e goblins fracos evitam encarar ursos saudáveis sozinhos
+          if (
+            an.species === 'bear' &&
+            an.health >= an.maxHealth * 0.7 &&
+            !isGoblinStrongForBear
+          ) {
+            continue;
+          }
           const dCamp = Math.hypot(an.x - camp.centerX, an.y - camp.centerY);
           if (dCamp > 720) continue;
           const dGob = Math.hypot(an.x - goblin.x, an.y - goblin.y);
@@ -4779,22 +4797,53 @@ export function stepGoblinWorld(
             goblin.vy = 0;
             goblin.facing = bestAnimal.x >= goblin.x ? 1 : -1;
             if ((goblin.combatCooldown ?? 0) <= 0) {
+              // Guardrail defensivo: melee jamais atinge ave em voo
+              if (isAnimalAirborne(bestAnimal) && !isGoblinRangedHunter) {
+                continue;
+              }
               goblin.combatCooldown = 1.4;
+              if (isGoblinRangedHunter) {
+                const aimY = bestAnimal.y - 10 - (bestAnimal.altitude ?? 0);
+                pushVisualEffectCue(world, {
+                  kind: 'arrow_shot',
+                  x: goblin.x + goblin.facing * 8,
+                  y: goblin.y - 22,
+                  toX: bestAnimal.x,
+                  toY: aimY,
+                  direction: goblin.facing,
+                });
+              }
               const dmg = goblin.lifeStage === 'child' ? 4 : goblin.goblinRole === 'warrior' ? 9 : 7;
               bestAnimal.health = Math.max(0, bestAnimal.health - dmg);
               bestAnimal.hitAnimTimer = 0.25;
               if (bestAnimal.health <= 0) {
                 bestAnimal.state = 'dead';
+                bestAnimal.altitude = 0;
+                bestAnimal.flightTimer = 0;
                 bestAnimal.fadeTimer = 14;
-                goblin.carryingFood += 4;
+                const meatGain =
+                  bestAnimal.species === 'duck' || bestAnimal.species === 'pheasant' ? 2 : 4;
+                goblin.carryingFood += meatGain;
                 goblin.carryingMeat = true;
                 goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 24);
                 pushCombatTextCue(world, {
                   x: bestAnimal.x,
                   y: bestAnimal.y - 22,
-                  text: '+4 carne',
+                  text: `+${meatGain} carne`,
                   outcome: 'hit',
                 });
+              } else if (isFlightCapableBirdSpecies(bestAnimal.species)) {
+                bestAnimal.state = 'fleeing';
+                bestAnimal.flightTimer = Math.max(
+                  bestAnimal.flightTimer ?? 0,
+                  3.2 + rng() * 1.3
+                );
+                bestAnimal.altitude = Math.max(bestAnimal.altitude ?? 0, 10);
+                bestAnimal.stateTimer = 2.6;
+              } else if (bestAnimal.species === 'bear' || bestAnimal.species === 'boar') {
+                bestAnimal.aggroTargetId = goblin.id;
+                bestAnimal.state = 'fighting';
+                bestAnimal.stateTimer = 4.5;
               }
             }
           }
@@ -4857,10 +4906,14 @@ export function stepGoblinWorld(
         camp.food <= 2 &&
         goblin.needs.hunger >= 75
       ) {
+        const isRangedGoblin = goblin.goblinRole === 'archer';
+        const isStrongGoblin = goblin.goblinRole === 'warrior' && goblin.hp >= 48;
         const hasNearbyAnimal = world.animals.some(
           (an) =>
             an.state !== 'dead' &&
             an.health > 0 &&
+            (!isAnimalAirborne(an) || isRangedGoblin) &&
+            !(an.species === 'bear' && an.health >= an.maxHealth * 0.7 && !isStrongGoblin) &&
             Math.hypot(an.x - camp.centerX, an.y - camp.centerY) <= 720
         );
         const consumedCorpseSet = new Set(world.consumedCorpseIds ?? []);

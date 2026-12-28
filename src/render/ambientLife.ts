@@ -1,8 +1,14 @@
 import type { Season, WorldState } from '../types/world';
+import {
+  AMBIENT_BIRD_RIG_SPECS,
+  drawAmbientBirdRig,
+  type AmbientBirdSpecies,
+} from './birdRig';
 
 export const MAX_BUTTERFLIES = 10;
 export const MAX_FIREFLIES = 14;
 export const MAX_BIRDS = 6;
+export const MAX_SKY_BIRDS = 8;
 export const BIRD_SCARE_RADIUS_PX = 75;
 
 export interface AmbientButterfly {
@@ -39,6 +45,31 @@ export interface AmbientBird {
   tint: string;
 }
 
+export interface AmbientSkyBird {
+  active: boolean;
+  species: AmbientBirdSpecies;
+  homeAnchorX: number;
+  homeAnchorY: number;
+  anchorX: number;
+  anchorY: number;
+  targetAnchorX: number;
+  targetAnchorY: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  orbitRx: number;
+  orbitRy: number;
+  orbitAngle: number;
+  orbitSpeed: number;
+  altitudePx: number;
+  wingPhase: number;
+  phaseOffset: number;
+  facing: 1 | -1;
+  pitchRad: number;
+  scaleMult: number;
+}
+
 export interface AmbientLifeState {
   initializedSeed: number;
   initializedMapWidth: number;
@@ -47,9 +78,11 @@ export interface AmbientLifeState {
   butterflies: AmbientButterfly[];
   fireflies: AmbientFirefly[];
   birds: AmbientBird[];
+  skyBirds: AmbientSkyBird[];
   butterfliesActiveCount: number;
   firefliesActiveCount: number;
   birdsFlyingCount: number;
+  skyBirdsActiveCount: number;
 }
 
 export interface AmbientViewBounds {
@@ -61,6 +94,16 @@ export interface AmbientViewBounds {
 
 const BUTTERFLY_COLORS = ['#FFD84D', '#FF9248', '#F8FAFC', '#F79AC0'] as const;
 const BIRD_TINTS = ['#3F342A', '#6A3E24', '#2E4A62', '#4D3F32'] as const;
+const SKY_BIRD_SLOT_SPECIES: readonly AmbientBirdSpecies[] = [
+  'woodland',
+  'woodland',
+  'woodland',
+  'eagle',
+  'eagle',
+  'eagle',
+  'crow',
+  'crow',
+] as const;
 
 /**
  * Cria os pools pré-alocados fixos (zero alocação de array por frame no rAF).
@@ -109,6 +152,38 @@ export function createAmbientLifeState(): AmbientLifeState {
     });
   }
 
+  const skyBirds: AmbientSkyBird[] = [];
+  for (let i = 0; i < MAX_SKY_BIRDS; i++) {
+    const species = SKY_BIRD_SLOT_SPECIES[i % SKY_BIRD_SLOT_SPECIES.length];
+    const dir = i % 2 === 0 ? 1 : -1;
+    const isEagle = species === 'eagle';
+    const isCrow = species === 'crow';
+    skyBirds.push({
+      active: false,
+      species,
+      homeAnchorX: 0,
+      homeAnchorY: 0,
+      anchorX: 0,
+      anchorY: 0,
+      targetAnchorX: 0,
+      targetAnchorY: 0,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      orbitRx: isEagle ? 255 + (i % 3) * 42 : isCrow ? 120 + (i % 2) * 38 : 155 + (i % 3) * 32,
+      orbitRy: isEagle ? 155 + (i % 3) * 26 : isCrow ? 78 + (i % 2) * 24 : 96 + (i % 3) * 20,
+      orbitAngle: i * 0.95,
+      orbitSpeed: dir * (isEagle ? 0.24 + (i % 3) * 0.025 : isCrow ? 0.39 + (i % 2) * 0.04 : 0.46 + (i % 3) * 0.045),
+      altitudePx: isEagle ? 66 + (i % 3) * 8 : isCrow ? 44 + (i % 2) * 8 : 34 + (i % 3) * 6,
+      wingPhase: i * 1.45,
+      phaseOffset: i * 1.37,
+      facing: dir > 0 ? 1 : -1,
+      pitchRad: 0,
+      scaleMult: isEagle ? 0.96 + (i % 3) * 0.07 : isCrow ? 0.95 + (i % 2) * 0.08 : 0.92 + (i % 3) * 0.06,
+    });
+  }
+
   return {
     initializedSeed: -1,
     initializedMapWidth: 0,
@@ -117,9 +192,11 @@ export function createAmbientLifeState(): AmbientLifeState {
     butterflies,
     fireflies,
     birds,
+    skyBirds,
     butterfliesActiveCount: 0,
     firefliesActiveCount: 0,
     birdsFlyingCount: 0,
+    skyBirdsActiveCount: 0,
   };
 }
 
@@ -233,6 +310,215 @@ function seedAmbientAnchors(state: AmbientLifeState, world: WorldState): void {
     bd.y = bd.homeY;
     bd.state = 'perched';
   }
+
+  // 4. Aves de ambiente em voo contínuo por bioma (`woodland`, `eagle`, `crow`) — 0 bytes no save
+  const chunks = world.map.chunks;
+  let gridCols = 1;
+  let gridRows = 1;
+  if (chunks && chunks.length > 0) {
+    for (let i = 0; i < chunks.length; i++) {
+      if (chunks[i].col + 1 > gridCols) gridCols = chunks[i].col + 1;
+      if (chunks[i].row + 1 > gridRows) gridRows = chunks[i].row + 1;
+    }
+  }
+  const chunkW = world.map.width / gridCols;
+  const chunkH = world.map.height / gridRows;
+
+  let woodlandSlot = 0;
+  let eagleSlot = 0;
+  let crowSlot = 0;
+
+  for (let i = 0; i < MAX_SKY_BIRDS; i++) {
+    const sb = state.skyBirds[i];
+    let ax = fallbackX;
+    let ay = fallbackY;
+
+    if (sb.species === 'woodland') {
+      const slotIdx = woodlandSlot++;
+      let found = false;
+      if (slotIdx === 0) {
+        // 1º pássaro da mata orbita a borda verde do vale inicial para presença imediata
+        ax = fallbackX + 185;
+        ay = fallbackY - 115;
+        found = true;
+      } else if (chunks && chunks.length > 0) {
+        let matchCount = 0;
+        for (let c = 0; c < chunks.length; c++) {
+          const ch = chunks[c];
+          if (
+            ch.theme !== 'whispering_woods' &&
+            ch.theme !== 'settled_valley' &&
+            ch.theme !== 'ancient_wilds'
+          ) {
+            continue;
+          }
+          if (matchCount === slotIdx) {
+            ax = (ch.col + 0.5) * chunkW;
+            ay = (ch.row + 0.5) * chunkH;
+            found = true;
+            break;
+          }
+          matchCount += 1;
+        }
+      }
+      if (!found) {
+        let treeMatches = 0;
+        const targetTreeIdx = slotIdx * 9;
+        for (let r = 0; r < world.resources.length; r++) {
+          const res = world.resources[r];
+          if (res.kind !== 'tree') continue;
+          if (treeMatches === targetTreeIdx) {
+            ax = res.x;
+            ay = res.y;
+            found = true;
+            break;
+          }
+          treeMatches += 1;
+        }
+      }
+      if (!found) {
+        const ang = (slotIdx + 1) * 2.1;
+        ax = fallbackX + Math.cos(ang) * 420;
+        ay = fallbackY + Math.sin(ang) * 290;
+      }
+    } else if (sb.species === 'eagle') {
+      const slotIdx = eagleSlot++;
+      let found = false;
+      if (world.map.mountains.length > 0) {
+        const m = world.map.mountains[(slotIdx * 3) % world.map.mountains.length];
+        ax = m.x;
+        ay = m.y;
+        found = true;
+      } else if (chunks && chunks.length > 0) {
+        let matchCount = 0;
+        for (let c = 0; c < chunks.length; c++) {
+          const ch = chunks[c];
+          if (
+            ch.theme !== 'northern_mountains' &&
+            ch.theme !== 'pine_highlands' &&
+            ch.theme !== 'rocky_ridges'
+          ) {
+            continue;
+          }
+          if (matchCount === slotIdx) {
+            ax = (ch.col + 0.5) * chunkW;
+            ay = (ch.row + 0.5) * chunkH;
+            found = true;
+            break;
+          }
+          matchCount += 1;
+        }
+      }
+      if (!found) {
+        ax = world.map.width * (0.24 + slotIdx * 0.26);
+        ay = world.map.height * 0.2;
+      }
+    } else {
+      const slotIdx = crowSlot++;
+      let found = false;
+      if (chunks && chunks.length > 0) {
+        let matchCount = 0;
+        for (let c = 0; c < chunks.length; c++) {
+          const ch = chunks[c];
+          if (
+            ch.theme !== 'sunken_marshes' &&
+            ch.theme !== 'beast_plains' &&
+            ch.theme !== 'ancient_wilds'
+          ) {
+            continue;
+          }
+          if (matchCount === slotIdx) {
+            ax = (ch.col + 0.5) * chunkW;
+            ay = (ch.row + 0.5) * chunkH;
+            found = true;
+            break;
+          }
+          matchCount += 1;
+        }
+      }
+      if (!found) {
+        const ang = 1.15 + slotIdx * 2.7;
+        ax = fallbackX + Math.cos(ang) * 560;
+        ay = fallbackY + Math.sin(ang) * 380;
+      }
+    }
+
+    sb.homeAnchorX = Math.max(180, Math.min(world.map.width - 180, ax));
+    sb.homeAnchorY = Math.max(180, Math.min(world.map.height - 180, ay));
+    sb.anchorX = sb.homeAnchorX;
+    sb.anchorY = sb.homeAnchorY;
+    sb.targetAnchorX = sb.homeAnchorX;
+    sb.targetAnchorY = sb.homeAnchorY;
+    sb.x = sb.anchorX + Math.cos(sb.orbitAngle) * sb.orbitRx;
+    sb.y = sb.anchorY + Math.sin(sb.orbitAngle) * sb.orbitRy;
+  }
+}
+
+function assignCrowTargetInPlace(sb: AmbientSkyBird, world: WorldState, crowIndex: number): void {
+  const corpses = world.corpses;
+  if (corpses && corpses.length > 0) {
+    let validCount = 0;
+    for (let i = 0; i < corpses.length; i++) {
+      if (corpses[i].ttl > 0) validCount += 1;
+    }
+    if (validCount > 0) {
+      const pick = crowIndex % validCount;
+      let seen = 0;
+      for (let i = 0; i < corpses.length; i++) {
+        if (corpses[i].ttl <= 0) continue;
+        if (seen === pick) {
+          sb.targetAnchorX = corpses[i].x;
+          sb.targetAnchorY = corpses[i].y;
+          return;
+        }
+        seen += 1;
+      }
+    }
+  }
+
+  let activeCampCount = 0;
+  const gCamps = world.goblinCamps;
+  if (gCamps) {
+    for (let i = 0; i < gCamps.length; i++) {
+      if (gCamps[i].state === 'active') activeCampCount += 1;
+    }
+  }
+  const bCamps = world.banditCamps;
+  if (bCamps) {
+    for (let i = 0; i < bCamps.length; i++) {
+      if (bCamps[i].state === 'active') activeCampCount += 1;
+    }
+  }
+
+  if (activeCampCount > 0) {
+    const pick = crowIndex % activeCampCount;
+    let seen = 0;
+    if (gCamps) {
+      for (let i = 0; i < gCamps.length; i++) {
+        if (gCamps[i].state !== 'active') continue;
+        if (seen === pick) {
+          sb.targetAnchorX = gCamps[i].centerX;
+          sb.targetAnchorY = gCamps[i].centerY;
+          return;
+        }
+        seen += 1;
+      }
+    }
+    if (bCamps) {
+      for (let i = 0; i < bCamps.length; i++) {
+        if (bCamps[i].state !== 'active') continue;
+        if (seen === pick) {
+          sb.targetAnchorX = bCamps[i].centerX;
+          sb.targetAnchorY = bCamps[i].centerY;
+          return;
+        }
+        seen += 1;
+      }
+    }
+  }
+
+  sb.targetAnchorX = sb.homeAnchorX;
+  sb.targetAnchorY = sb.homeAnchorY;
 }
 
 export function canShowButterflies(
@@ -413,6 +699,53 @@ export function updateAmbientLife(
     if (bd.state !== 'perched') flyingCount += 1;
   }
   state.birdsFlyingCount = flyingCount;
+
+  // 4. Aves de ambiente em voo contínuo (`woodland`, `eagle`, `crow`) — zero alocações
+  let skyActive = 0;
+  let crowIdx = 0;
+  for (let i = 0; i < MAX_SKY_BIRDS; i++) {
+    const sb = state.skyBirds[i];
+    const nightLimit = sb.species === 'crow' ? 0.9 : 0.82;
+    sb.active = !isStorm && nightStrength < nightLimit;
+    if (!sb.active) continue;
+
+    if (sb.species === 'crow') {
+      assignCrowTargetInPlace(sb, world, crowIdx++);
+      if (dt > 0) {
+        const dx = sb.targetAnchorX - sb.anchorX;
+        const dy = sb.targetAnchorY - sb.anchorY;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 1) {
+          const maxStep = Math.min(dist, 58 * dt);
+          sb.anchorX += (dx / dist) * maxStep;
+          sb.anchorY += (dy / dist) * maxStep;
+        }
+      }
+    }
+
+    const spec = AMBIENT_BIRD_RIG_SPECS[sb.species];
+    if (dt > 0) {
+      sb.orbitAngle += sb.orbitSpeed * dt;
+      sb.wingPhase += dt * spec.flapSpeed;
+    }
+
+    const ang = sb.orbitAngle;
+    const harmonicX = sb.orbitRx * 0.14;
+    sb.x = sb.anchorX + Math.cos(ang) * sb.orbitRx + Math.sin(ang * 2) * harmonicX;
+    sb.y = sb.anchorY + Math.sin(ang) * sb.orbitRy;
+
+    const vx = (-Math.sin(ang) * sb.orbitRx + 2 * Math.cos(ang * 2) * harmonicX) * sb.orbitSpeed;
+    const vy = Math.cos(ang) * sb.orbitRy * sb.orbitSpeed;
+    sb.vx = vx;
+    sb.vy = vy;
+    if (Math.abs(vx) > 0.5) {
+      sb.facing = vx >= 0 ? 1 : -1;
+    }
+    const rawPitch = (vy / Math.max(20, Math.hypot(vx, vy))) * 0.24 * sb.facing;
+    sb.pitchRad = Math.max(-0.24, Math.min(0.24, rawPitch));
+    skyActive += 1;
+  }
+  state.skyBirdsActiveCount = skyActive;
 }
 
 /**
@@ -484,14 +817,81 @@ export function drawAmbientLife(
       ctx.fillStyle = '#F5B82E';
       ctx.fillRect(bd.x + 2.8, bd.y - 0.75, 2.1, 1.25);
     } else {
-      const wingY = Math.sin(bd.wingPhase) * 4.8;
-      ctx.strokeStyle = bd.tint;
-      ctx.lineWidth = 1.9;
-      ctx.beginPath();
-      ctx.moveTo(bd.x - 6.2, bd.y + wingY);
-      ctx.quadraticCurveTo(bd.x - 2.3, bd.y - 2.7, bd.x, bd.y);
-      ctx.quadraticCurveTo(bd.x + 2.3, bd.y - 2.7, bd.x + 6.2, bd.y + wingY);
-      ctx.stroke();
+      ctx.save();
+      ctx.translate(bd.x, bd.y);
+      const drewRig = drawAmbientBirdRig(ctx, {
+        species: 'woodland',
+        facing: bd.vx < 0 ? -1 : 1,
+        wingPhase: bd.wingPhase,
+        animTime,
+        phaseOffset: i * 1.13,
+        altitudePx: 0,
+        pitchRad: Math.max(-0.3, Math.min(0.3, bd.vy * 0.003)),
+        scaleMult: 0.78,
+        drawShadow: false,
+      });
+      ctx.restore();
+      if (!drewRig) {
+        const wingY = Math.sin(bd.wingPhase) * 4.8;
+        ctx.strokeStyle = bd.tint;
+        ctx.lineWidth = 1.9;
+        ctx.beginPath();
+        ctx.moveTo(bd.x - 6.2, bd.y + wingY);
+        ctx.quadraticCurveTo(bd.x - 2.3, bd.y - 2.7, bd.x, bd.y);
+        ctx.quadraticCurveTo(bd.x + 2.3, bd.y - 2.7, bd.x + 6.2, bd.y + wingY);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // 4. Aves de ambiente em voo por bioma (`woodland`, `eagle`, `crow`)
+  if (state.skyBirdsActiveCount > 0) {
+    const padX = 84;
+    const padTop = 44;
+    const padBottom = 128;
+    for (let i = 0; i < MAX_SKY_BIRDS; i++) {
+      const sb = state.skyBirds[i];
+      if (!sb.active) continue;
+      if (
+        sb.x < bounds.left - padX ||
+        sb.x > bounds.right + padX ||
+        sb.y < bounds.top - padTop ||
+        sb.y > bounds.bottom + padBottom
+      ) {
+        continue;
+      }
+      if (isPointRevealed && !isPointRevealed(sb.x, sb.y)) continue;
+
+      ctx.save();
+      ctx.translate(sb.x, sb.y);
+      const drewRig = drawAmbientBirdRig(ctx, {
+        species: sb.species,
+        facing: sb.facing,
+        wingPhase: sb.wingPhase,
+        animTime,
+        phaseOffset: sb.phaseOffset,
+        altitudePx: sb.altitudePx,
+        pitchRad: sb.pitchRad,
+        scaleMult: sb.scaleMult,
+        drawShadow: true,
+      });
+      if (!drewRig) {
+        // Fallback leve enquanto o sprite lazy termina de decodificar
+        const wingSpan = sb.species === 'eagle' ? 11 : sb.species === 'crow' ? 8 : 6.5;
+        const wingY = Math.sin(sb.wingPhase) * (wingSpan * 0.55);
+        ctx.fillStyle = 'rgba(30, 36, 22, 0.14)';
+        ctx.beginPath();
+        ctx.ellipse(0, 2, wingSpan * 0.65, wingSpan * 0.25, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = sb.species === 'crow' ? '#242529' : sb.species === 'eagle' ? '#4F3521' : '#5E4229';
+        ctx.lineWidth = sb.species === 'eagle' ? 2.2 : 1.7;
+        ctx.beginPath();
+        ctx.moveTo(-wingSpan, -sb.altitudePx + wingY);
+        ctx.quadraticCurveTo(-wingSpan * 0.35, -sb.altitudePx - 3, 0, -sb.altitudePx);
+        ctx.quadraticCurveTo(wingSpan * 0.35, -sb.altitudePx - 3, wingSpan, -sb.altitudePx + wingY);
+        ctx.stroke();
+      }
+      ctx.restore();
     }
   }
 }

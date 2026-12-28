@@ -31,6 +31,7 @@ import {
   getChunkBiomeAt,
   getRiverSignedDistance,
   isBridgeActive,
+  isPointInCentralChunk,
   isPointInRiver,
   isPointInAnyVillageChunk,
   isPointInWater,
@@ -193,6 +194,8 @@ import {
   getAnimalCombatProfile,
   getHunterWeapon,
   grantCharacterXp,
+  isAnimalAirborne,
+  isFlightCapableBirdSpecies,
   isValidHealingAlly,
   isWorldCooldownTickManaged,
   pushCombatTextCue,
@@ -2487,11 +2490,12 @@ export function chooseNextAction(world: WorldState, agent: Agent, rng: () => num
           world.discoveries.tools &&
           (agent.needs.hunger < 88 || village.food <= 0)
         ) {
-          const wildPrey = findNearestHuntableAnimal(world, agent.x, agent.y, searchRadius);
+          const wildPrey = findNearestHuntableAnimal(world, agent.x, agent.y, searchRadius, agent);
           if (
             wildPrey &&
             isSameSideOfRiver(wildPrey.x, wildPrey.y) &&
-            (wildPrey.species !== 'boar' || agent.needs.health >= 70)
+            (wildPrey.species !== 'boar' || agent.needs.health >= 70) &&
+            (wildPrey.species !== 'bear' || agent.needs.health >= 85)
           ) {
             const stats = getAnimalSpeciesStats(wildPrey.species);
             agent.action = 'hunting';
@@ -2999,7 +3003,7 @@ export function chooseNextAction(world: WorldState, agent: Agent, rng: () => num
   }
 
   if (intent === 'hunting' && world.discoveries.tools) {
-    const prey = findNearestHuntableAnimal(world, agent.x, agent.y, 980);
+    const prey = findNearestHuntableAnimal(world, agent.x, agent.y, 980, agent);
     if (prey) {
       const stats = getAnimalSpeciesStats(prey.species);
       agent.action = 'hunting';
@@ -3444,6 +3448,8 @@ export function findNearestResource(
 export interface AnimalSpeciesStats {
   label: string;
   meatYield: number;
+  peltYield: number;
+  xpReward: number;
   maxHealth: number;
   wanderSpeed: number;
   fleeSpeed: number;
@@ -3657,16 +3663,80 @@ export function getAnimalSpeciesStats(species: Animal['species']): AnimalSpecies
       return {
         label: 'coelho',
         meatYield: 3,
+        peltYield: 1,
+        xpReward: 5,
         maxHealth: 7,
         wanderSpeed: 38,
         fleeSpeed: 58,
         threatDist: 168,
         scarChance: 0,
       };
+    case 'duck':
+      return {
+        label: 'pato',
+        meatYield: 2,
+        peltYield: 0,
+        xpReward: 5,
+        maxHealth: 6,
+        wanderSpeed: 32,
+        fleeSpeed: 96,
+        threatDist: 150,
+        scarChance: 0,
+      };
+    case 'pheasant':
+      return {
+        label: 'faisão',
+        meatYield: 3,
+        peltYield: 0,
+        xpReward: 6,
+        maxHealth: 6,
+        wanderSpeed: 34,
+        fleeSpeed: 102,
+        threatDist: 158,
+        scarChance: 0,
+      };
+    case 'goat':
+      return {
+        label: 'cabra',
+        meatYield: 5,
+        peltYield: 2,
+        xpReward: 9,
+        maxHealth: 18,
+        wanderSpeed: 34,
+        fleeSpeed: 64,
+        threatDist: 145,
+        scarChance: 0.04,
+      };
+    case 'elk':
+      return {
+        label: 'alce',
+        meatYield: 9,
+        peltYield: 3,
+        xpReward: 15,
+        maxHealth: 34,
+        wanderSpeed: 28,
+        fleeSpeed: 62,
+        threatDist: 142,
+        scarChance: 0.1,
+      };
+    case 'bear':
+      return {
+        label: 'urso',
+        meatYield: 12,
+        peltYield: 4,
+        xpReward: 24,
+        maxHealth: 55,
+        wanderSpeed: 24,
+        fleeSpeed: 52,
+        threatDist: 95,
+        scarChance: 0.2,
+      };
     case 'boar':
       return {
         label: 'javali',
         meatYield: 8,
+        peltYield: 2,
+        xpReward: 16,
         maxHealth: 30,
         wanderSpeed: 26,
         fleeSpeed: 54,
@@ -3678,6 +3748,8 @@ export function getAnimalSpeciesStats(species: Animal['species']): AnimalSpecies
       return {
         label: 'cervo',
         meatYield: 6,
+        peltYield: 2,
+        xpReward: 10,
         maxHealth: 20,
         wanderSpeed: 30,
         fleeSpeed: 60,
@@ -3689,7 +3761,7 @@ export function getAnimalSpeciesStats(species: Animal['species']): AnimalSpecies
 
 /**
  * Rendimento sazonal de carne na caça:
- * no Inverno a fauna magra rende ~25–33% menos (coelho 2, cervo 4, javali 6).
+ * no Inverno a fauna magra rende ~25–33% menos.
  */
 export function getSeasonalMeatYield(
   species: Animal['species'],
@@ -3697,9 +3769,36 @@ export function getSeasonalMeatYield(
 ): number {
   const base = getAnimalSpeciesStats(species).meatYield;
   if (season !== 'Inverno') return base;
-  if (species === 'rabbit') return 2;
-  if (species === 'boar') return 6;
-  return 4;
+  switch (species) {
+    case 'rabbit':
+    case 'duck':
+    case 'pheasant':
+      return 2;
+    case 'goat':
+    case 'deer':
+      return 4;
+    case 'boar':
+      return 6;
+    case 'elk':
+      return 7;
+    case 'bear':
+      return 9;
+    default:
+      return 4;
+  }
+}
+
+/**
+ * Rendimento de peles ao abater fauna:
+ * aves pequenas (`duck`, `pheasant`) sempre rendem 0 peles para não inflar o mercado de couro.
+ */
+export function getAnimalPeltYield(
+  species: Animal['species'],
+  huntBonus = 0
+): number {
+  const base = getAnimalSpeciesStats(species).peltYield;
+  if (base <= 0) return 0;
+  return base + Math.max(0, huntBonus);
 }
 
 export const GOBLIN_CAMP_FAUNA_RADIUS = 720;
@@ -3812,26 +3911,61 @@ function findNearestForageable(
   return best;
 }
 
+export function canAgentHuntAnimal(agent: Agent | undefined, animal: Animal): boolean {
+  if (animal.state === 'dead' || animal.health <= 0) return false;
+  const weapon = agent ? getHunterWeapon(agent) : 'spear';
+  const isRanged = weapon === 'bow' || weapon === 'crossbow';
+  // Caçadores corpo a corpo não escolhem aves em pleno voo
+  if (!isRanged && isAnimalAirborne(animal)) return false;
+  // Proteção justa do urso: caçadores comuns Lv. 1 ignoram ursos
+  if (animal.species === 'bear') {
+    if (!agent) return false;
+    const isExperienced =
+      (agent.level ?? 1) >= 2 ||
+      agent.acquiredTraits.includes('Veterano') ||
+      agent.guildRank === 'Prata' ||
+      agent.guildRank === 'Ouro';
+    if (!isExperienced || agent.needs.health < 75) return false;
+  }
+  return true;
+}
+
 function findNearestHuntableAnimal(
   world: WorldState,
   x: number,
   y: number,
-  maxDist: number
+  maxDist: number,
+  hunter?: Agent
 ): Animal | null {
-  let best: Animal | null = null;
-  let bestDistSq = maxDist * maxDist;
+  const weapon = hunter ? getHunterWeapon(hunter) : 'spear';
+  const isRanged = weapon === 'bow' || weapon === 'crossbow';
+  const avoidBirdsInMelee = !isRanged && (hunter?.needs.hunger ?? 0) >= 60;
+
+  let bestPrimary: Animal | null = null;
+  let bestPrimaryDistSq = maxDist * maxDist;
+  let bestBirdFallback: Animal | null = null;
+  let bestBirdDistSq = maxDist * maxDist;
+
   for (let i = 0; i < world.animals.length; i++) {
     const a = world.animals[i];
-    if (a.state === 'dead') continue;
+    if (!canAgentHuntAnimal(hunter, a)) continue;
     const dx = a.x - x;
     const dy = a.y - y;
     const d2 = dx * dx + dy * dy;
-    if (d2 < bestDistSq) {
-      bestDistSq = d2;
-      best = a;
+    if (!isRanged && isFlightCapableBirdSpecies(a.species)) {
+      if (avoidBirdsInMelee) continue;
+      if (d2 < bestBirdDistSq) {
+        bestBirdDistSq = d2;
+        bestBirdFallback = a;
+      }
+      continue;
+    }
+    if (d2 < bestPrimaryDistSq) {
+      bestPrimaryDistSq = d2;
+      bestPrimary = a;
     }
   }
-  return best;
+  return bestPrimary ?? bestBirdFallback;
 }
 
 /**
@@ -5494,10 +5628,30 @@ function updateAgent(
 
       const weapon = getHunterWeapon(agent);
       const isRangedHunt = weapon === 'bow' || weapon === 'crossbow';
-      const huntStance = isRangedHunt
-        ? resolveArcherWeaponStance(agent, world, { extraTarget: prey })
-        : 'bow';
-      const useHuntDagger = isRangedHunt && huntStance === 'dagger';
+      const preyAirborne = isAnimalAirborne(prey);
+
+      // Caçador corpo a corpo desiste imediatamente se a ave alçou voo, evitando travamento embaixo dela
+      if (preyAirborne && !isRangedHunt) {
+        agent.targetId = null;
+        agent.targetPos = null;
+        const altPrey = findNearestHuntableAnimal(world, agent.x, agent.y, 520, agent);
+        if (altPrey) {
+          const altStats = getAnimalSpeciesStats(altPrey.species);
+          agent.targetId = altPrey.id;
+          agent.targetPos = { x: altPrey.x, y: altPrey.y };
+          agent.actionLabel = `Caçando ${altStats.label}`;
+          agent.actionTimer = 14;
+        } else {
+          chooseNextAction(world, agent, rng);
+        }
+        break;
+      }
+
+      const huntStance =
+        isRangedHunt && !preyAirborne
+          ? resolveArcherWeaponStance(agent, world, { extraTarget: prey })
+          : 'bow';
+      const useHuntDagger = isRangedHunt && !preyAirborne && huntStance === 'dagger';
       agent.heldItem = weapon;
       const attackRange = useHuntDagger
         ? SPEAR_HUNTER_RANGE
@@ -5536,7 +5690,7 @@ function updateAgent(
         agent.facing = prey.x >= agent.x ? 1 : -1;
         agent.actionTimer = Math.max(agent.actionTimer, 5);
         agent.actionProgress += 2.6;
-        const baseCd = weapon === 'bow' ? 1.45 : 1.35;
+        const baseCd = weapon === 'bow' || weapon === 'crossbow' ? 1.45 : 1.35;
         agent.combatCooldown =
           agent.equipment?.specialItem?.effect === 'swift' ? baseCd * 0.82 : baseCd;
 
@@ -5545,18 +5699,30 @@ function updateAgent(
         });
         const stats = getAnimalSpeciesStats(prey.species);
 
+        // Ave atingida ou atacada no chão alça voo em pânico
+        if (
+          isFlightCapableBirdSpecies(prey.species) &&
+          prey.health > 0 &&
+          (prey.flightTimer ?? 0) <= 0
+        ) {
+          prey.state = 'fleeing';
+          prey.flightTimer = 3.2 + rng() * 1.3;
+          prey.altitude = Math.max(prey.altitude ?? 0, 10);
+          prey.stateTimer = prey.flightTimer;
+        }
+
         if (atkRes.damage > 0) {
-          // v0.40.7: Sem XP de combate por golpe em presas pacíficas (coelho/cervo); apenas caça perigosa (javali)
-          if (prey.species === 'boar') {
+          // v0.40.7 / v0.41.3: XP de combate por golpe apenas em caça perigosa (javali/urso)
+          if (prey.species === 'boar' || prey.species === 'bear') {
             grantCharacterXp(agent, 1, world, (type, msg, target) =>
               pushWorldEvent(world, type, msg, target)
             );
           }
-          if (prey.species === 'boar' && prey.health > 0) {
+          if ((prey.species === 'boar' || prey.species === 'bear') && prey.health > 0) {
             prey.aggroTargetId = agent.id;
             prey.state = 'fighting';
             prey.stateTimer = 4.5;
-            if (weapon === 'bow') {
+            if (isRangedHunt) {
               prey.chargeTimer = 3.6;
             }
           }
@@ -5565,6 +5731,8 @@ function updateAgent(
         if (prey.health <= 0) {
           prey.health = 0;
           prey.state = 'dead';
+          prey.altitude = 0;
+          prey.flightTimer = 0;
           prey.fadeTimer = 2.6;
           prey.aggroTargetId = null;
           prey.chargeTimer = 0;
@@ -5577,9 +5745,11 @@ function updateAgent(
           });
           const huntBonus = getRaceGatherBonus(agent, 'hunting');
           const meatYield = getSeasonalMeatYield(prey.species, world.time.season) + huntBonus;
-          const peltYield = (prey.species === 'rabbit' ? 1 : 2) + huntBonus;
+          const peltYield = getAnimalPeltYield(prey.species, huntBonus);
           agent.carryingFood += meatYield;
-          agent.carryingPelts = (agent.carryingPelts ?? 0) + peltYield;
+          if (peltYield > 0) {
+            agent.carryingPelts = (agent.carryingPelts ?? 0) + peltYield;
+          }
           agent.carryingMeat = true;
           world.pendingSounds.push('hunt');
           if (agent.profession === 'Caçador') {
@@ -5589,31 +5759,31 @@ function updateAgent(
           }
           grantCharacterXp(
             agent,
-            prey.species === 'boar' ? 16 : prey.species === 'deer' ? 10 : 5,
+            stats.xpReward,
             world,
             (type, msg, target) => pushWorldEvent(world, type, msg, target)
           );
 
-          // Troféu raro ao abater um javali bravo
+          // Troféu raro ao abater um javali bravo ou urso feroz
           ensureAgentEquipment(agent);
           if (
-            prey.species === 'boar' &&
+            (prey.species === 'boar' || prey.species === 'bear') &&
             agent.equipment &&
             !agent.equipment.specialItem &&
-            rng() < 0.08
+            rng() < (prey.species === 'bear' ? 0.16 : 0.08)
           ) {
             const trophy = rollSpecialItem(world, rng);
             agent.equipment.specialItem = trophy;
-            if (trophy.weaponKind && getHunterWeapon(agent) !== 'bow') {
+            if (trophy.weaponKind && !isRangedHunt) {
               agent.equipment.weaponKind = trophy.weaponKind;
             }
-            if (trophy.effect === 'thorns' && getHunterWeapon(agent) !== 'bow') {
+            if (trophy.effect === 'thorns' && !isRangedHunt) {
               agent.equipment.hasShield = true;
             }
             addDiaryEntry(
               agent,
               world.time,
-              `Encontrou a relíquia ${trophy.name} após abater um javali feroz.`,
+              `Encontrou a relíquia ${trophy.name} após abater um ${stats.label} feroz.`,
               'milestone'
             );
             notifyProtagonistEvent(
@@ -7609,6 +7779,194 @@ function updateAnimals(
 
     const stats = getAnimalSpeciesStats(animal.species);
 
+    // ── Aves híbridas chão/voo (`duck`, `pheasant`): decolagem rápida, voo sobre água e pouso suave ──
+    if (isFlightCapableBirdSpecies(animal.species)) {
+      const hasFlightTime = (animal.flightTimer ?? 0) > 0;
+      const curAlt = animal.altitude ?? 0;
+
+      if (hasFlightTime || curAlt > 0) {
+        const nextFlightTimer = Math.max(0, (animal.flightTimer ?? 0) - animalDt);
+        animal.flightTimer = nextFlightTimer;
+        const targetAlt = 36 + ((animal.id.charCodeAt(animal.id.length - 1) || 0) % 10);
+
+        if (nextFlightTimer > 0) {
+          animal.state = 'fleeing';
+          // Decolagem rápida: 0 → 28px em ~0.35s (80px/s), seguindo suave até 36..45px
+          const climbRate = curAlt < 28 ? 80 : 34;
+          animal.altitude = Math.min(targetAlt, curAlt + climbRate * animalDt);
+          if (!animal.targetPos || Math.hypot(animal.targetPos.x - animal.x, animal.targetPos.y - animal.y) < 36) {
+            const ang = rng() * Math.PI * 2;
+            animal.targetPos = {
+              x: Math.max(90, Math.min(world.map.width - 90, animal.x + Math.cos(ang) * 280)),
+              y: Math.max(MOUNTAIN_BAND_Y + 45, Math.min(world.map.height - 90, animal.y + Math.sin(ang) * 240)),
+            };
+          }
+          const dx = animal.targetPos.x - animal.x;
+          const dy = animal.targetPos.y - animal.y;
+          const len = Math.max(1, Math.hypot(dx, dy));
+          const vx = (dx / len) * stats.fleeSpeed;
+          const vy = (dy / len) * stats.fleeSpeed;
+          animal.vx = vx;
+          animal.vy = vy;
+          // Enquanto voa, ignora colisão com rios e lagos
+          animal.x = Math.max(80, Math.min(world.map.width - 80, animal.x + vx * animalDt));
+          animal.y = Math.max(
+            MOUNTAIN_BAND_Y + 38,
+            Math.min(world.map.height - 80, animal.y + vy * animalDt)
+          );
+          if (Math.abs(vx) > 1) animal.facing = vx >= 0 ? 1 : -1;
+          animal.walkPhase += animalDt * 9;
+        } else {
+          // Pouso suave somente sobre terreno seco válido
+          const overWater = isPointInWater(animal.x, animal.y, world.map, 14);
+          if (overWater) {
+            animal.flightTimer = 0.55;
+            animal.altitude = Math.max(curAlt, 14);
+            const ang = rng() * Math.PI * 2;
+            animal.targetPos = {
+              x: Math.max(90, Math.min(world.map.width - 90, animal.x + Math.cos(ang) * 180)),
+              y: Math.max(MOUNTAIN_BAND_Y + 45, Math.min(world.map.height - 90, animal.y + Math.sin(ang) * 160)),
+            };
+          } else {
+            const nextAlt = Math.max(0, curAlt - 54 * animalDt);
+            animal.altitude = nextAlt;
+            animal.x = Math.max(80, Math.min(world.map.width - 80, animal.x + animal.vx * 0.45 * animalDt));
+            animal.y = Math.max(
+              MOUNTAIN_BAND_Y + 38,
+              Math.min(world.map.height - 80, animal.y + animal.vy * 0.45 * animalDt)
+            );
+            animal.walkPhase += animalDt * 6;
+            if (nextAlt <= 0.4) {
+              animal.altitude = 0;
+              animal.flightTimer = 0;
+              animal.state = 'grazing';
+              animal.stateTimer = 2 + rng() * 3.2;
+              animal.targetPos = null;
+              animal.vx = 0;
+              animal.vy = 0;
+            }
+          }
+        }
+        continue;
+      }
+
+      // Verifica se algum caçador/agente próximo assustou a ave pousada → decolagem imediata
+      let birdThreat: Agent | null = null;
+      let birdThreatDist = stats.threatDist;
+      for (let hi = 0; hi < world.agents.length; hi++) {
+        const ag = world.agents[hi];
+        if (!ag.alive || ag.unconscious || ag.isInsideHouse || ag.inDungeonId) continue;
+        const limit = ag.action === 'hunting' ? stats.threatDist : stats.threatDist * 0.56;
+        const d = Math.hypot(ag.x - animal.x, ag.y - animal.y);
+        if (d < limit && d < birdThreatDist) {
+          birdThreatDist = d;
+          birdThreat = ag;
+        }
+      }
+      if (birdThreat) {
+        const dx = animal.x - birdThreat.x;
+        const dy = animal.y - birdThreat.y;
+        const len = Math.max(1, Math.hypot(dx, dy));
+        const flyDist = 290 + rng() * 90;
+        animal.state = 'fleeing';
+        animal.flightTimer = 3.2 + rng() * 1.3;
+        animal.stateTimer = animal.flightTimer;
+        animal.altitude = Math.min(28, Math.max(animal.altitude ?? 0, 80 * Math.max(animalDt, 0.14)));
+        animal.targetPos = {
+          x: Math.max(90, Math.min(world.map.width - 90, animal.x + (dx / len) * flyDist)),
+          y: Math.max(MOUNTAIN_BAND_Y + 45, Math.min(world.map.height - 90, animal.y + (dy / len) * flyDist)),
+        };
+        animal.vx = (dx / len) * stats.fleeSpeed;
+        animal.vy = (dy / len) * stats.fleeSpeed;
+        animal.facing = animal.vx >= 0 ? 1 : -1;
+        animal.x = Math.max(80, Math.min(world.map.width - 80, animal.x + animal.vx * animalDt));
+        animal.y = Math.max(MOUNTAIN_BAND_Y + 38, Math.min(world.map.height - 80, animal.y + animal.vy * animalDt));
+        animal.walkPhase += animalDt * 9;
+        continue;
+      }
+    }
+
+    // ── Urso territorial (`bear`): leash curto ~280px sobre homeX/homeY, aggro < 95px ou atacado, nunca entra no vale central (salvo isDivineSummon) ──
+    if (animal.species === 'bear') {
+      const homeX = animal.homeX ?? animal.x;
+      const homeY = animal.homeY ?? animal.y;
+      if (animal.homeX === undefined) animal.homeX = homeX;
+      if (animal.homeY === undefined) animal.homeY = homeY;
+      const isDivine = Boolean(animal.isDivineSummon);
+      const BEAR_LEASH_RADIUS = 280;
+      const BEAR_AGGRO_RADIUS = 95;
+      const distHome = Math.hypot(animal.x - homeX, animal.y - homeY);
+
+      if (!isDivine && distHome > BEAR_LEASH_RADIUS) {
+        animal.aggroTargetId = null;
+        animal.state = 'wandering';
+        animal.targetPos = { x: homeX, y: homeY };
+        moveTowardWithBridge(animal, homeX, homeY, stats.wanderSpeed * 1.35, animalDt, world);
+        continue;
+      }
+
+      const canBearTarget = (ag: Agent): boolean => {
+        if (!ag.alive || ag.unconscious || ag.isInsideHouse || ag.inDungeonId) return false;
+        if (!isDivine && isPointInCentralChunk(ag.x, ag.y, 0, world.map)) return false;
+        if (!isDivine && Math.hypot(ag.x - homeX, ag.y - homeY) > BEAR_LEASH_RADIUS + 40) return false;
+        return Math.hypot(ag.x - animal.x, ag.y - animal.y) <= 230;
+      };
+
+      let aggroTarget = animal.aggroTargetId
+        ? world.agents.find((a) => a.id === animal.aggroTargetId && canBearTarget(a)) ?? null
+        : null;
+
+      if (!aggroTarget) {
+        animal.aggroTargetId = null;
+        let closestDist = BEAR_AGGRO_RADIUS;
+        for (let ai = 0; ai < world.agents.length; ai++) {
+          const ag = world.agents[ai];
+          if (ag.lifeStage === 'child' && animal.health >= animal.maxHealth) continue;
+          if (!canBearTarget(ag)) continue;
+          const d = Math.hypot(ag.x - animal.x, ag.y - animal.y);
+          if (d < closestDist) {
+            closestDist = d;
+            aggroTarget = ag;
+          }
+        }
+        if (aggroTarget) {
+          animal.aggroTargetId = aggroTarget.id;
+          animal.state = 'fighting';
+          animal.stateTimer = 4.5;
+        }
+      }
+
+      if (aggroTarget) {
+        animal.state = 'fighting';
+        animal.stateTimer = Math.max(animal.stateTimer, 1.5);
+        const distToTarget = Math.hypot(aggroTarget.x - animal.x, aggroTarget.y - animal.y);
+        if (distToTarget > 34) {
+          const chargeMult = (animal.chargeTimer ?? 0) > 0 ? 1.22 : 1.05;
+          moveTowardWithBridge(
+            animal,
+            aggroTarget.x,
+            aggroTarget.y,
+            stats.fleeSpeed * chargeMult,
+            animalDt,
+            world
+          );
+        } else {
+          animal.vx = 0;
+          animal.vy = 0;
+          animal.facing = aggroTarget.x >= animal.x ? 1 : -1;
+        }
+        const updatedDist = Math.hypot(aggroTarget.x - animal.x, aggroTarget.y - animal.y);
+        if (updatedDist <= 38 && (animal.combatCooldown ?? 0) <= 0) {
+          animal.facing = aggroTarget.x >= animal.x ? 1 : -1;
+          animal.combatCooldown = getAnimalCombatProfile('bear').cooldown;
+          animal.walkPhase += 0.9;
+          const hit = resolveAnimalRetaliationAttack(animal, aggroTarget, world, rng);
+          applyCombatHitConsequences(world, animal, aggroTarget, hit, rng);
+        }
+        continue;
+      }
+    }
+
     // Javali em combate ativo ('fighting') quando atacado ou encurralado por caçador/defensor
     if (animal.species === 'boar') {
       let aggroTarget = animal.aggroTargetId
@@ -7700,11 +8058,13 @@ function updateAnimals(
 
     let threat: Agent | null = null;
     let threatDist = stats.threatDist;
-    for (const hunter of hunters) {
-      const d = Math.hypot(hunter.x - animal.x, hunter.y - animal.y);
-      if (d < threatDist) {
-        threatDist = d;
-        threat = hunter;
+    if (animal.species !== 'bear') {
+      for (const hunter of hunters) {
+        const d = Math.hypot(hunter.x - animal.x, hunter.y - animal.y);
+        if (d < threatDist) {
+          threatDist = d;
+          threat = hunter;
+        }
       }
     }
 
@@ -7728,15 +8088,18 @@ function updateAnimals(
       moveTowardWithBridge(animal, tx, ty, stats.fleeSpeed, animalDt, world);
       const moved = Math.hypot(animal.x - prevX, animal.y - prevY);
 
-      // Cervo ferido e encurralado pode desferir um coice defensivo
+      // Cervo, cabra e alce encurralados podem desferir coice/investida defensiva
+      const canCorneredRetaliate =
+        (animal.species === 'deer' && animal.health < animal.maxHealth * 0.7) ||
+        (animal.species === 'goat' && animal.health <= animal.maxHealth) ||
+        (animal.species === 'elk' && animal.health < animal.maxHealth * 0.85);
       if (
-        animal.species === 'deer' &&
-        animal.health < animal.maxHealth * 0.7 &&
+        canCorneredRetaliate &&
         moved < 0.35 * stats.fleeSpeed * animalDt &&
-        threatDist <= 42 &&
+        threatDist <= 44 &&
         (animal.combatCooldown ?? 0) <= 0
       ) {
-        animal.combatCooldown = getAnimalCombatProfile('deer').cooldown;
+        animal.combatCooldown = getAnimalCombatProfile(animal.species).cooldown;
         animal.facing = threat.x >= animal.x ? 1 : -1;
         const hit = resolveAnimalRetaliationAttack(animal, threat, world, rng);
         applyCombatHitConsequences(world, animal, threat, hit, rng);
@@ -7780,15 +8143,18 @@ function updateAnimals(
       if (animal.stateTimer <= 0) {
         const angle = rng() * Math.PI * 2;
         const dist = (animal.species === 'rabbit' ? 52 : 70) + rng() * 130;
+        const anchorX = animal.species === 'bear' && !animal.isDivineSummon ? (animal.homeX ?? animal.x) : animal.x;
+        const anchorY = animal.species === 'bear' && !animal.isDivineSummon ? (animal.homeY ?? animal.y) : animal.y;
         const nx = Math.max(
           90,
-          Math.min(world.map.width - 90, animal.x + Math.cos(angle) * dist)
+          Math.min(world.map.width - 90, anchorX + Math.cos(angle) * dist)
         );
         const ny = Math.max(
           MOUNTAIN_BAND_Y + 45,
-          Math.min(world.map.height - 90, animal.y + Math.sin(angle) * dist)
+          Math.min(world.map.height - 90, anchorY + Math.sin(angle) * dist)
         );
-        if (!isPointInWater(nx, ny, world.map, 32)) {
+        const waterPad = animal.species === 'duck' ? 12 : 32;
+        if (!isPointInWater(nx, ny, world.map, waterPad)) {
           animal.targetPos = { x: nx, y: ny };
           animal.state = 'wandering';
           animal.stateTimer = (animal.species === 'rabbit' ? 2.8 : 4) + rng() * 3.8;
@@ -8008,8 +8374,10 @@ function applyGentleSeparation(world: WorldState, simDt: number): void {
         if (!bucket) continue;
         for (let k = 0; k < bucket.length; k++) {
           const an = animals[bucket[k]];
+          if (isAnimalAirborne(an)) continue;
           if (ag.action === 'hunting' && ag.targetId === an.id) continue;
-          const minDist = an.species === 'rabbit' ? 18 : 24;
+          const isSmall = an.species === 'rabbit' || an.species === 'duck' || an.species === 'pheasant';
+          const minDist = isSmall ? 18 : 24;
           const dx = an.x - ag.x;
           const dy = an.y - ag.y;
           const d2 = dx * dx + dy * dy;
@@ -8029,7 +8397,7 @@ function applyGentleSeparation(world: WorldState, simDt: number): void {
   // 3. Separação leve entre animais via grade espacial
   for (let i = 0; i < animals.length; i++) {
     const a = animals[i];
-    if (a.state === 'dead') continue;
+    if (a.state === 'dead' || isAnimalAirborne(a)) continue;
     const cx = Math.floor(a.x / SEPARATION_CELL_SIZE) + 512;
     const cy = Math.floor(a.y / SEPARATION_CELL_SIZE) + 512;
     for (let ox = -1; ox <= 1; ox++) {
@@ -8040,7 +8408,15 @@ function applyGentleSeparation(world: WorldState, simDt: number): void {
           const j = bucket[k];
           if (j <= i) continue;
           const b = animals[j];
-          const minDist = a.species === 'rabbit' || b.species === 'rabbit' ? 15 : 20;
+          if (isAnimalAirborne(b)) continue;
+          const isSmall =
+            a.species === 'rabbit' ||
+            b.species === 'rabbit' ||
+            a.species === 'duck' ||
+            b.species === 'duck' ||
+            a.species === 'pheasant' ||
+            b.species === 'pheasant';
+          const minDist = isSmall ? 15 : 20;
           const dx = b.x - a.x;
           const dy = b.y - a.y;
           const d2 = dx * dx + dy * dy;
@@ -8263,7 +8639,9 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
   for (const a of world.agents) {
     if (a.alive) resetRelentlessEndurance(a);
   }
-  // Repovoamento suave da fauna (cervos, coelhos e javalis)
+  // Repovoamento suave da fauna respeitando orçamento natural global (< 95) e proteção contra ursos no vale central
+  const NATURAL_ANIMAL_GLOBAL_CAP = 92;
+  let totalNaturalAlive = world.animals.filter((a) => a.state !== 'dead' && a.health > 0).length;
   const spawnSpeciesIfLow = (
     species: Animal['species'],
     minCount: number,
@@ -8271,6 +8649,7 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
     minDist: number,
     maxDist: number
   ) => {
+    if (totalNaturalAlive >= NATURAL_ANIMAL_GLOBAL_CAP) return;
     if (rng() >= chance || world.villages.length === 0) return;
     const village = world.villages[Math.floor(rng() * world.villages.length)] ?? world.villages[0];
     const localRadius = maxDist + 240;
@@ -8291,9 +8670,29 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
       MOUNTAIN_BAND_Y + 90,
       Math.min(world.map.height - 120, village.centerY + Math.sin(angle) * dist * 0.8)
     );
-    if (isPointInWater(x, y, world.map, 45)) return;
+    if (species === 'bear') {
+      if (isPointInCentralChunk(x, y, 0, world.map)) return;
+      if (world.villages.some((v) => Math.hypot(x - v.centerX, y - v.centerY) < 650)) return;
+    }
+    if (isPointInWater(x, y, world.map, species === 'duck' ? 14 : 45)) return;
     const stats = getAnimalSpeciesStats(species);
-    world.animals.push({
+    const coatColor =
+      species === 'bear'
+        ? '#4A3426'
+        : species === 'elk'
+          ? '#7D5B3E'
+          : species === 'goat'
+            ? '#D8D0C0'
+            : species === 'duck'
+              ? '#3B6E4C'
+              : species === 'pheasant'
+                ? '#9E532E'
+                : species === 'boar'
+                  ? '#5D4432'
+                  : species === 'rabbit'
+                    ? '#C29A70'
+                    : '#AE7549';
+    const spawned: Animal = {
       id: `ani_${world.nextId++}`,
       species,
       x,
@@ -8311,18 +8710,29 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
       combatCooldown: 0,
       aggroTargetId: null,
       chargeTimer: 0,
-      hasAntlers: species === 'deer' && rng() > 0.5,
-      scale: species === 'rabbit' ? 0.9 + rng() * 0.18 : 0.94 + rng() * 0.16,
-      coatColor: species === 'boar' ? '#5D4432' : species === 'rabbit' ? '#C29A70' : '#AE7549',
+      hasAntlers: species === 'elk' || (species === 'deer' && rng() > 0.5),
+      scale:
+        species === 'rabbit' || species === 'duck' || species === 'pheasant'
+          ? 0.9 + rng() * 0.18
+          : 0.94 + rng() * 0.16,
+      coatColor,
       fadeTimer: 0,
-    });
+    };
+    if (species === 'bear') {
+      spawned.homeX = x;
+      spawned.homeY = y;
+    }
+    world.animals.push(spawned);
+    totalNaturalAlive += 1;
   };
 
   const isWinter = world.time.season === 'Inverno';
   const winterSpawnMult = isWinter ? 0.55 : 1.0;
-  spawnSpeciesIfLow('deer', isWinter ? 6 : 9, 0.5 * winterSpawnMult, 300, 620);
-  spawnSpeciesIfLow('rabbit', isWinter ? 4 : 6, 0.55 * winterSpawnMult, 190, 440);
+  spawnSpeciesIfLow('deer', isWinter ? 5 : 8, 0.5 * winterSpawnMult, 300, 620);
+  spawnSpeciesIfLow('rabbit', isWinter ? 3 : 5, 0.5 * winterSpawnMult, 190, 440);
   spawnSpeciesIfLow('boar', isWinter ? 3 : 4, 0.45 * winterSpawnMult, 320, 640);
+  spawnSpeciesIfLow('pheasant', isWinter ? 2 : 3, 0.35 * winterSpawnMult, 240, 540);
+  spawnSpeciesIfLow('duck', isWinter ? 1 : 2, 0.3 * winterSpawnMult, 200, 520);
   spawnFaunaNearGoblinCamps(world, rng);
 
   // Reavaliação diária orgânica de profissões, hortas e clãs (fundação & rebelião interna)
@@ -8816,8 +9226,14 @@ function updateHumanDefenseVsMonsters(
         : isRangedAnimalDef
           ? BOW_HUNTER_RANGE
           : SPEAR_HUNTER_RANGE + 10;
+      if (isAnimalAirborne(targetAnimal) && !isRangedAnimalDef) {
+        h.targetId = null;
+        h.targetPos = null;
+        chooseNextAction(world, h, rng);
+        continue;
+      }
       const dist = Math.hypot(targetAnimal.x - h.x, targetAnimal.y - h.y);
-      if (isRangedAnimalDef && !useAnimalDagger) {
+      if (isRangedAnimalDef && (!useAnimalDagger || isAnimalAirborne(targetAnimal))) {
         const moveState = stepRangedKiting(h, targetAnimal.x, targetAnimal.y, attackRange, simDt, world, {
           kiteDist: RANGED_KITE_DISTANCE,
           kiteSpeed: Math.max(52, getAgentSpeed(h, world) * 0.96),
@@ -8833,7 +9249,20 @@ function updateHumanDefenseVsMonsters(
           h.combatCooldown = 1.15;
           h.actionProgress += 2.6;
           const atkRes = resolveAgentWeaponAttack(h, targetAnimal, weapon, world, rng);
-          if (atkRes.damage > 0 && targetAnimal.species === 'boar' && targetAnimal.health > 0) {
+          if (
+            isFlightCapableBirdSpecies(targetAnimal.species) &&
+            targetAnimal.health > 0 &&
+            (targetAnimal.flightTimer ?? 0) <= 0
+          ) {
+            targetAnimal.state = 'fleeing';
+            targetAnimal.flightTimer = 3.2 + rng() * 1.3;
+            targetAnimal.altitude = Math.max(targetAnimal.altitude ?? 0, 10);
+          }
+          if (
+            atkRes.damage > 0 &&
+            (targetAnimal.species === 'boar' || targetAnimal.species === 'bear') &&
+            targetAnimal.health > 0
+          ) {
             const currentAggro = targetAnimal.aggroTargetId
               ? world.agents.find((a) => a.id === targetAnimal.aggroTargetId)
               : null;
@@ -8854,6 +9283,8 @@ function updateHumanDefenseVsMonsters(
           if (targetAnimal.health <= 0) {
             targetAnimal.health = 0;
             targetAnimal.state = 'dead';
+            targetAnimal.altitude = 0;
+            targetAnimal.flightTimer = 0;
             targetAnimal.fadeTimer = 2.6;
             targetAnimal.aggroTargetId = null;
             targetAnimal.chargeTimer = 0;
@@ -8866,9 +9297,11 @@ function updateHumanDefenseVsMonsters(
             });
             const huntBonus = getRaceGatherBonus(h, 'hunting');
             const meatYield = getSeasonalMeatYield(targetAnimal.species, world.time.season) + huntBonus;
-            const peltYield = (targetAnimal.species === 'rabbit' ? 1 : 2) + huntBonus;
+            const peltYield = getAnimalPeltYield(targetAnimal.species, huntBonus);
             h.carryingFood += meatYield;
-            h.carryingPelts = (h.carryingPelts ?? 0) + peltYield;
+            if (peltYield > 0) {
+              h.carryingPelts = (h.carryingPelts ?? 0) + peltYield;
+            }
             h.carryingMeat = true;
             h.action = 'wandering';
             h.targetId = null;
@@ -8897,7 +9330,20 @@ function updateHumanDefenseVsMonsters(
           const atkRes = resolveAgentWeaponAttack(h, targetAnimal, weapon, world, rng, {
             implicitDagger: useAnimalDagger,
           });
-          if (atkRes.damage > 0 && targetAnimal.species === 'boar' && targetAnimal.health > 0) {
+          if (
+            isFlightCapableBirdSpecies(targetAnimal.species) &&
+            targetAnimal.health > 0 &&
+            (targetAnimal.flightTimer ?? 0) <= 0
+          ) {
+            targetAnimal.state = 'fleeing';
+            targetAnimal.flightTimer = 3.2 + rng() * 1.3;
+            targetAnimal.altitude = Math.max(targetAnimal.altitude ?? 0, 10);
+          }
+          if (
+            atkRes.damage > 0 &&
+            (targetAnimal.species === 'boar' || targetAnimal.species === 'bear') &&
+            targetAnimal.health > 0
+          ) {
             const currentAggro = targetAnimal.aggroTargetId
               ? world.agents.find((a) => a.id === targetAnimal.aggroTargetId)
               : null;
@@ -8918,6 +9364,8 @@ function updateHumanDefenseVsMonsters(
           if (targetAnimal.health <= 0) {
             targetAnimal.health = 0;
             targetAnimal.state = 'dead';
+            targetAnimal.altitude = 0;
+            targetAnimal.flightTimer = 0;
             targetAnimal.fadeTimer = 2.6;
             targetAnimal.aggroTargetId = null;
             targetAnimal.chargeTimer = 0;
@@ -8930,9 +9378,12 @@ function updateHumanDefenseVsMonsters(
             });
             const huntBonus = getRaceGatherBonus(h, 'hunting');
             const meatYield = getSeasonalMeatYield(targetAnimal.species, world.time.season) + huntBonus;
-            const peltYield = (targetAnimal.species === 'rabbit' ? 1 : 2) + huntBonus;
+            const peltYield = getAnimalPeltYield(targetAnimal.species, huntBonus);
+            const animalStats = getAnimalSpeciesStats(targetAnimal.species);
             h.carryingFood += meatYield;
-            h.carryingPelts = (h.carryingPelts ?? 0) + peltYield;
+            if (peltYield > 0) {
+              h.carryingPelts = (h.carryingPelts ?? 0) + peltYield;
+            }
             h.carryingMeat = true;
             world.pendingSounds.push('hunt');
             if (h.profession === 'Caçador') {
@@ -8942,16 +9393,16 @@ function updateHumanDefenseVsMonsters(
             }
             grantCharacterXp(
               h,
-              targetAnimal.species === 'boar' ? 16 : targetAnimal.species === 'deer' ? 10 : 5,
+              animalStats.xpReward,
               world,
               (type, msg, tgt) => pushWorldEvent(world, type, msg, tgt)
             );
             ensureAgentEquipment(h);
             if (
-              targetAnimal.species === 'boar' &&
+              (targetAnimal.species === 'boar' || targetAnimal.species === 'bear') &&
               h.equipment &&
               !h.equipment.specialItem &&
-              rng() < 0.08
+              rng() < (targetAnimal.species === 'bear' ? 0.16 : 0.08)
             ) {
               const trophy = rollSpecialItem(world, rng);
               h.equipment.specialItem = trophy;
@@ -8964,7 +9415,7 @@ function updateHumanDefenseVsMonsters(
               addDiaryEntry(
                 h,
                 world.time,
-                `Encontrou a relíquia ${trophy.name} após abater um javali feroz.`,
+                `Encontrou a relíquia ${trophy.name} após abater um ${animalStats.label} feroz.`,
                 'milestone'
               );
               notifyProtagonistEvent(
@@ -8974,11 +9425,11 @@ function updateHumanDefenseVsMonsters(
                 `${h.name} conquistou a relíquia ${trophy.name}!`
               );
             }
-            const animalStats = getAnimalSpeciesStats(targetAnimal.species);
+            const peltNote = peltYield > 0 ? `, +${peltYield} peles` : '';
             pushWorldEvent(
               world,
               'hunt',
-              `${h.name} abateu um ${animalStats.label} ao defender a aldeia (+${meatYield} carne, +${peltYield} peles).`,
+              `${h.name} abateu um ${animalStats.label} ao defender a aldeia (+${meatYield} carne${peltNote}).`,
               { agentId: h.id, x: h.x, y: h.y }
             );
             h.targetId = null;

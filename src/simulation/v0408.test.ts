@@ -63,7 +63,7 @@ test('v0.40.8 — 1. Gaveta WorldBox: catálogo completo, fauna calibrada, Lich 
   const bosses = SUMMON_CREATURE_CATALOG.filter((e) => e.category === 'bosses');
 
   assert.equal(povos.length, 6, 'Aba Povos deve expor exatamente 6 opções (Humano, Elfo, Anão, Orc, Goblin, Bandido)');
-  assert.equal(fauna.length, 3, 'Aba Fauna deve expor exatamente 3 opções (Coelho, Cervo, Javali)');
+  assert.equal(fauna.length, 8, 'Aba Fauna deve expor exatamente 8 opções (Coelho, Pato, Faisão, Cervo, Cabra, Javali, Alce, Urso)');
   assert.equal(bosses.length, BOSS_SUMMON_IDS.length, 'Aba Chefes deve expor os 7 chefes canônicos');
   assert.ok(monsters.length >= 33, `Aba Monstros deve expor todos os monstros comuns do catálogo (obteve ${monsters.length})`);
 

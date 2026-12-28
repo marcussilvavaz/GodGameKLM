@@ -55,7 +55,15 @@ export type WhisperPowerId = 'inspire' | 'comfort' | 'awaken_gift' | 'induce_mee
 export type MapPowerId = 'earth_bounty' | 'fertile_rain' | 'controlled_storm';
 
 export type SummonPeopleId = CivilizedRace | 'goblin' | 'bandit';
-export type SummonFaunaId = 'rabbit' | 'deer' | 'boar';
+export type SummonFaunaId =
+  | 'rabbit'
+  | 'deer'
+  | 'boar'
+  | 'duck'
+  | 'pheasant'
+  | 'goat'
+  | 'elk'
+  | 'bear';
 
 export type SummonCreatureId = SummonPeopleId | SummonFaunaId | MonsterSpecies;
 
@@ -82,6 +90,16 @@ export const EMERGENCY_MAX_ALIVE_AGENTS = 120;
 export const EMERGENCY_MAX_ALIVE_ANIMALS = 120;
 
 const CIVILIZED_SUMMON_SET = new Set<string>(['human', 'elf', 'dwarf', 'orc']);
+const FAUNA_SUMMON_SET = new Set<string>([
+  'rabbit',
+  'deer',
+  'boar',
+  'duck',
+  'pheasant',
+  'goat',
+  'elk',
+  'bear',
+]);
 
 export const BOSS_SUMMON_IDS: readonly MonsterSpecies[] = [
   'king_slime',
@@ -128,8 +146,13 @@ function buildCreatureSummonCosts(): Record<SummonCreatureId, number> {
     goblin: 10,
     bandit: 10,
     rabbit: 4,
+    duck: 4,
+    pheasant: 4,
     deer: 6,
+    goat: 6,
+    elk: 9,
     boar: 10,
+    bear: 14,
   } as Record<SummonCreatureId, number>;
 
   for (const species of Object.keys(MONSTER_CATALOG) as MonsterSpecies[]) {
@@ -200,8 +223,13 @@ function buildSummonCreatureCatalog(): readonly SummonCreatureCatalogEntry[] {
 
   const fauna: SummonCreatureCatalogEntry[] = [
     { id: 'rabbit', category: 'fauna', label: 'Coelho', cost: CREATURE_SUMMON_COSTS.rabbit, icon: '🐇' },
+    { id: 'duck', category: 'fauna', label: 'Pato', cost: CREATURE_SUMMON_COSTS.duck, icon: '🦆' },
+    { id: 'pheasant', category: 'fauna', label: 'Faisão', cost: CREATURE_SUMMON_COSTS.pheasant, icon: '🪶' },
     { id: 'deer', category: 'fauna', label: 'Cervo', cost: CREATURE_SUMMON_COSTS.deer, icon: '🦌' },
+    { id: 'goat', category: 'fauna', label: 'Cabra', cost: CREATURE_SUMMON_COSTS.goat, icon: '🐐' },
     { id: 'boar', category: 'fauna', label: 'Javali', cost: CREATURE_SUMMON_COSTS.boar, icon: '🐗' },
+    { id: 'elk', category: 'fauna', label: 'Alce', cost: CREATURE_SUMMON_COSTS.elk, icon: '🫎' },
+    { id: 'bear', category: 'fauna', label: 'Urso', cost: CREATURE_SUMMON_COSTS.bear, icon: '🐻' },
   ];
 
   // Todos os monstros comuns do catálogo (~34), ordenados por Tier (T1 -> T2 -> T3)
@@ -1173,7 +1201,7 @@ export function summonDivineCreature(
 
   const isPeople =
     CIVILIZED_SUMMON_SET.has(species) || species === 'goblin' || species === 'bandit';
-  const isFauna = species === 'rabbit' || species === 'deer' || species === 'boar';
+  const isFauna = FAUNA_SUMMON_SET.has(species);
 
   // Trava alta de emergência anti-crash mobile (totalmente separada dos tetos automáticos)
   if (isPeople) {
@@ -1472,7 +1500,7 @@ export function summonDivineCreature(
     };
   }
 
-  // ── 3. Fauna Calibrada (Coelho HP 7, Cervo HP 20, Javali HP 30) ──
+  // ── 3. Fauna Calibrada (8 espécies — liberdade divina total sem travas de bioma/vale) ──
   if (isFauna) {
     world.animals = world.animals ?? [];
     const faunaSpec: Record<
@@ -1480,8 +1508,13 @@ export function summonDivineCreature(
       { label: string; hp: number; ac: number; scale: number; coat: string; antlers: boolean }
     > = {
       rabbit: { label: 'Coelho Silvestre', hp: 7, ac: 10, scale: 0.72, coat: '#BFA78A', antlers: false },
+      duck: { label: 'Pato Silvestre', hp: 6, ac: 10, scale: 0.94, coat: '#6D7F5E', antlers: false },
+      pheasant: { label: 'Faisão do Campo', hp: 6, ac: 10, scale: 0.96, coat: '#9E5835', antlers: false },
       deer: { label: 'Cervo do Vale', hp: 20, ac: 11, scale: 1.0, coat: '#9C724A', antlers: rand() < 0.5 },
+      goat: { label: 'Cabra da Serra', hp: 18, ac: 11, scale: 0.96, coat: '#D6CFC4', antlers: true },
       boar: { label: 'Javali Silvestre', hp: 30, ac: 11, scale: 1.0, coat: '#5D4432', antlers: false },
+      elk: { label: 'Alce da Mata', hp: 34, ac: 11, scale: 1.04, coat: '#6A4D36', antlers: true },
+      bear: { label: 'Urso Pardo', hp: 55, ac: 12, scale: 1.05, coat: '#5A3B28', antlers: false },
     };
     const spec = faunaSpec[species as SummonFaunaId];
     const animal: Animal = {
@@ -1506,6 +1539,8 @@ export function summonDivineCreature(
       scale: spec.scale,
       coatColor: spec.coat,
       fadeTimer: 0,
+      isDivineSummon: true,
+      ...(species === 'bear' ? { homeX: pos.x, homeY: pos.y } : {}),
     };
     world.animals.push(animal);
     recordMiracleMemory(world, 'divine_creature', pos.x, pos.y, true);

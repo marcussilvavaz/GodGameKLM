@@ -1497,6 +1497,16 @@ export function getHunterWeapon(
   return 'spear';
 }
 
+export const ANIMAL_AIRBORNE_MELEE_IMMUNE_ALTITUDE = 8;
+
+export function isFlightCapableBirdSpecies(species: AnimalSpecies): boolean {
+  return species === 'duck' || species === 'pheasant';
+}
+
+export function isAnimalAirborne(animal: Pick<Animal, 'altitude'>): boolean {
+  return (animal.altitude ?? 0) > ANIMAL_AIRBORNE_MELEE_IMMUNE_ALTITUDE;
+}
+
 export function getAnimalCombatProfile(species: AnimalSpecies): {
   armorClass: number;
   attackBonus: number;
@@ -1506,9 +1516,17 @@ export function getAnimalCombatProfile(species: AnimalSpecies): {
 } {
   switch (species) {
     case 'rabbit':
+    case 'duck':
+    case 'pheasant':
       return { armorClass: 10, attackBonus: 0, damageDie: 1, damageBonus: 0, cooldown: 2.0 };
+    case 'goat':
+      return { armorClass: 11, attackBonus: 2, damageDie: 4, damageBonus: 0, cooldown: 1.65 };
     case 'deer':
       return { armorClass: 11, attackBonus: 2, damageDie: 4, damageBonus: 0, cooldown: 1.65 };
+    case 'elk':
+      return { armorClass: 11, attackBonus: 3, damageDie: 6, damageBonus: 1, cooldown: 1.65 };
+    case 'bear':
+      return { armorClass: 12, attackBonus: 4, damageDie: 6, damageBonus: 2, cooldown: 1.75 };
     case 'boar':
     default:
       return { armorClass: 11, attackBonus: 3, damageDie: 4, damageBonus: 1, cooldown: 1.55 };
@@ -2535,6 +2553,19 @@ export function resolveAgentWeaponAttack(
     implicitDagger,
   });
 
+  const targetAltitude = Math.max(0, targetAnimal.altitude ?? 0);
+  const airborne = targetAltitude > ANIMAL_AIRBORNE_MELEE_IMMUNE_ALTITUDE;
+
+  // Guardrail v0.41.3: aves em pleno voo (altitude > 8) são imunes a golpes corpo a corpo
+  if (airborne && !metrics.isRanged) {
+    return {
+      d20: 1,
+      total: 1,
+      outcome: 'miss',
+      damage: 0,
+    };
+  }
+
   const baseAdvantage: RollAdvantageMode =
     attacker.needs.energy < 15 || (attacker.slowTimer ?? 0) > 0
       ? 'disadvantage'
@@ -2546,11 +2577,16 @@ export function resolveAgentWeaponAttack(
       ? applyPointBlankDisadvantage(baseAdvantage)
       : baseAdvantage;
 
-  const rawTargetAc = targetAnimal.armorClass || 11;
+  const rawTargetAc = (targetAnimal.armorClass || 11) + (airborne ? 2 : 0);
   const effectiveTargetAc =
     metrics.armorPiercing > 0 && rawTargetAc <= 15
       ? Math.max(10, rawTargetAc - metrics.armorPiercing)
       : rawTargetAc;
+
+  const isSmallAgile =
+    targetAnimal.species === 'rabbit' ||
+    targetAnimal.species === 'duck' ||
+    targetAnimal.species === 'pheasant';
 
   const res = resolveAttackRoll(
     {
@@ -2559,7 +2595,7 @@ export function resolveAgentWeaponAttack(
       damageBonus: metrics.damageBonus,
       targetAc: effectiveTargetAc,
       targetArmorAndShield: 0,
-      targetAgiMod: targetAnimal.species === 'rabbit' ? 2 : 1,
+      targetAgiMod: isSmallAgile ? 2 : 1,
       advantage,
       critMinRoll: metrics.critMinRoll,
     },
@@ -2576,7 +2612,7 @@ export function resolveAgentWeaponAttack(
       x: attacker.x + attacker.facing * 8,
       y: attacker.y - 22,
       toX: targetAnimal.x,
-      toY: targetAnimal.y - 10,
+      toY: targetAnimal.y - 10 - targetAltitude,
       direction: attacker.facing,
     });
   }
@@ -2591,16 +2627,20 @@ export function resolveAgentWeaponAttack(
       pushVisualEffectCue(world, {
         kind: 'heal_sparkle',
         x: targetAnimal.x,
-        y: targetAnimal.y - 12,
+        y: targetAnimal.y - 12 - targetAltitude,
         color: '#E67E22',
       });
     }
 
     targetAnimal.health = Math.max(0, targetAnimal.health - totalDamage);
+    if (targetAnimal.health <= 0 && (targetAnimal.altitude ?? 0) > 0) {
+      targetAnimal.altitude = 0;
+      targetAnimal.flightTimer = 0;
+    }
     targetAnimal.hitAnimTimer = 0.28;
     pushCombatTextCue(world, {
       x: targetAnimal.x,
-      y: targetAnimal.y - 24,
+      y: targetAnimal.y - 24 - targetAltitude,
       text: res.outcome === 'crit' ? `-${totalDamage}!` : `-${totalDamage}`,
       outcome: res.outcome,
       targetAgentId: attacker.id,
@@ -2611,7 +2651,7 @@ export function resolveAgentWeaponAttack(
         x: attacker.x,
         y: attacker.y,
         targetX: targetAnimal.x,
-        targetY: targetAnimal.y,
+        targetY: targetAnimal.y - targetAltitude,
         facing: targetAnimal.x >= attacker.x ? 1 : -1,
         isCrit: res.outcome === 'crit',
         element: specialEffect === 'fire_damage' ? 'fire' : undefined,
@@ -2644,7 +2684,7 @@ export function resolveAgentWeaponAttack(
   } else {
     pushCombatTextCue(world, {
       x: targetAnimal.x,
-      y: targetAnimal.y - 22,
+      y: targetAnimal.y - 22 - targetAltitude,
       text: res.outcome === 'dodge' ? 'Esquiva' : 'Errou',
       outcome: res.outcome,
       targetAgentId: attacker.id,
@@ -2655,7 +2695,7 @@ export function resolveAgentWeaponAttack(
         x: attacker.x,
         y: attacker.y,
         targetX: targetAnimal.x,
-        targetY: targetAnimal.y,
+        targetY: targetAnimal.y - targetAltitude,
         facing: targetAnimal.facing,
       });
     }
@@ -2745,8 +2785,10 @@ export function resolveAnimalRetaliationAttack(
     targetAgentId: defender.id,
   });
   if (!defender.inDungeonId) {
+    const isHeavyAnimal =
+      animal.species === 'boar' || animal.species === 'bear' || animal.species === 'elk';
     pushSurfaceCombatVfxCue(world, {
-      kind: animal.species === 'boar' ? 'heavy_impact' : 'slash',
+      kind: isHeavyAnimal ? 'heavy_impact' : 'slash',
       x: animal.x,
       y: animal.y,
       targetX: defender.x,
@@ -2785,7 +2827,18 @@ export function resolveAnimalRetaliationAttack(
   let died = false;
   if (!lowPopProtected && defender.hp <= 0) {
     if (!tryTriggerRelentlessEndurance(defender, world, lowPopProtected)) {
-      const speciesLabel = animal.species === 'boar' ? 'um javali' : 'um animal selvagem';
+      const speciesLabel =
+        animal.species === 'bear'
+          ? 'um urso'
+          : animal.species === 'boar'
+            ? 'um javali'
+            : animal.species === 'elk'
+              ? 'um alce'
+              : animal.species === 'goat'
+                ? 'uma cabra montesa'
+                : animal.species === 'deer'
+                  ? 'um cervo'
+                  : 'um animal selvagem';
       enterUnconsciousState(defender, world, speciesLabel);
     }
     died = false;

@@ -11,6 +11,8 @@ import type {
 import { MONSTER_CATALOG } from '../simulation/monsterCatalog';
 import { getLoadedSprite, type SpriteKey } from './spriteAssets';
 import { getTintedAgentSprite } from './spriteTintCache';
+import { drawGroundBirdRig } from './birdRig';
+import { drawQuadrupedRig, QUADRUPED_ANIMAL_SPECS } from './quadrupedRig';
 
 export interface RenderCorpse {
   id: string;
@@ -169,6 +171,18 @@ export function resolveCorpseVisualSpec(corpse: Pick<RenderCorpse, 'kind' | 'sub
     if (corpse.subKind === 'rabbit') {
       return { spriteKey: 'rabbit' as SpriteKey, fallbackKey: 'deer', targetHeight: 18 * s };
     }
+    if (corpse.subKind === 'bear') {
+      return { spriteKey: 'deer', targetHeight: 46 * s };
+    }
+    if (corpse.subKind === 'elk') {
+      return { spriteKey: 'deer', targetHeight: 48 * s };
+    }
+    if (corpse.subKind === 'goat') {
+      return { spriteKey: 'deer', targetHeight: 32 * s };
+    }
+    if (corpse.subKind === 'duck' || corpse.subKind === 'pheasant') {
+      return { spriteKey: 'rabbit' as SpriteKey, fallbackKey: 'deer', targetHeight: 22 * s };
+    }
     return { spriteKey: 'deer', targetHeight: 36 * s };
   }
 
@@ -317,7 +331,73 @@ export function renderCorpses(
       ctx.fill();
     }
 
-    // 2. CORPO DA VÍTIMA DEITADO NO CHÃO (rotação horizontal, levemente escurecido)
+    // 2. CORPO DA VÍTIMA DEITADO NO CHÃO
+    // v0.41.3 (Corte 1B): Espécies exclusivamente rigsheet (`duck`, `pheasant`, `bear`, `goat`, `elk`)
+    // são renderizadas via rig articulado em pose `'dead'` (nunca desenhando o atlas explodido).
+    if (
+      c.kind === 'animal' &&
+      (c.subKind === 'duck' || c.subKind === 'pheasant')
+    ) {
+      ctx.translate(c.x, c.y);
+      ctx.globalAlpha = c.alpha * 0.9;
+      const drawn = drawGroundBirdRig(ctx, {
+        entityId: `corpse_${c.entityId}`,
+        species: c.subKind,
+        facing: c.facing,
+        state: 'dead',
+        stridePhase: 0,
+        animTime: 0,
+        altitudePx: 0,
+        scaleMult: c.scale,
+        drawShadow: false,
+      });
+      if (!drawn) {
+        ctx.fillStyle = c.subKind === 'duck' ? '#6D7F5E' : '#9E5835';
+        ctx.beginPath();
+        ctx.ellipse(0, -2, 8 * c.scale, 4.5 * c.scale, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+      continue;
+    }
+
+    if (
+      c.kind === 'animal' &&
+      (c.subKind === 'bear' || c.subKind === 'goat' || c.subKind === 'elk')
+    ) {
+      const quadSpec = QUADRUPED_ANIMAL_SPECS[c.subKind];
+      ctx.translate(c.x, c.y);
+      ctx.globalAlpha = c.alpha * 0.9;
+      const drawn = quadSpec
+        ? drawQuadrupedRig(ctx, {
+            entityId: `corpse_${c.entityId}`,
+            spec: quadSpec,
+            facing: c.facing,
+            state: 'dead',
+            stridePhase: 0,
+            animTime: 0,
+            scaleMult: c.scale,
+          })
+        : false;
+      if (!drawn) {
+        ctx.fillStyle =
+          c.subKind === 'bear' ? '#5A3B28' : c.subKind === 'goat' ? '#D6CFC4' : '#6A4D36';
+        ctx.beginPath();
+        ctx.ellipse(
+          0,
+          -3,
+          (c.subKind === 'goat' ? 11 : 15) * c.scale,
+          (c.subKind === 'goat' ? 6 : 8.5) * c.scale,
+          0,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+      }
+      ctx.restore();
+      continue;
+    }
+
     ctx.translate(c.x, c.y - 2);
     ctx.rotate(c.rotation);
 

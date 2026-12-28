@@ -1950,8 +1950,86 @@ export function generateValley(
     fruitTreeCount++;
   }
 
-  // 5. Fauna viva do vale: Cervos (primeiro para manter índice base), Coelhos em prados e Javalis nas bordas
+  // 5. Fauna viva do vale & biomas (v0.41.3 Corte 1B: orçamento neutro substituindo parte dos chunks periféricos)
   const animals: Animal[] = [];
+  const createGeneratedAnimal = (
+    species: Animal['species'],
+    x: number,
+    y: number,
+    forceAntlers = false
+  ): Animal => {
+    const isBear = species === 'bear';
+    const isElk = species === 'elk';
+    const isGoat = species === 'goat';
+    const isDuck = species === 'duck';
+    const isPheasant = species === 'pheasant';
+    const isBoar = species === 'boar';
+    const isRabbit = species === 'rabbit';
+    const maxHealth = isBear
+      ? 55
+      : isElk
+        ? 34
+        : isBoar
+          ? 30
+          : isGoat
+            ? 18
+            : isDuck || isPheasant
+              ? 6
+              : isRabbit
+                ? 7
+                : 20;
+    const armorClass = isBear ? 12 : isRabbit || isDuck || isPheasant ? 10 : 11;
+    const coatTones = ['#AE7549', '#9F663C', '#BA8153', '#935F3A'];
+    const coatColor = isBear
+      ? '#4A3426'
+      : isElk
+        ? '#7D5B3E'
+        : isGoat
+          ? '#D8D0C0'
+          : isDuck
+            ? '#3B6E4C'
+            : isPheasant
+              ? '#9E532E'
+              : isBoar
+                ? '#5D4432'
+                : isRabbit
+                  ? '#C29A70'
+                  : coatTones[Math.floor(rng() * coatTones.length)];
+    const scale = isRabbit || isDuck || isPheasant
+      ? 0.9 + rng() * 0.18
+      : isBear || isElk
+        ? 0.96 + rng() * 0.1
+        : 0.94 + rng() * 0.16;
+    const base: Animal = {
+      id: `ani_${nextId++}`,
+      species,
+      x,
+      y,
+      vx: 0,
+      vy: 0,
+      facing: rng() > 0.5 ? 1 : -1,
+      walkPhase: rng() * Math.PI * 2,
+      state: 'grazing',
+      stateTimer: 1.5 + rng() * 4,
+      targetPos: null,
+      health: maxHealth,
+      maxHealth,
+      armorClass,
+      combatCooldown: 0,
+      aggroTargetId: null,
+      chargeTimer: 0,
+      hasAntlers: isElk || (species === 'deer' && (forceAntlers || rng() > 0.55)),
+      scale,
+      coatColor,
+      fadeTimer: 0,
+    };
+    if (isBear) {
+      base.homeX = x;
+      base.homeY = y;
+    }
+    return base;
+  };
+
   const herdCenters = is7x7
     ? [
         { x: villageCenter.x - 290, y: villageCenter.y - 235 },
@@ -1998,39 +2076,39 @@ export function generateValley(
           { x: 5000, y: 3800 },
         ];
 
-  const coatTones = ['#AE7549', '#9F663C', '#BA8153', '#935F3A'];
-  for (const herd of herdCenters) {
-    for (let i = 0; i < 3; i++) {
+  for (let hIdx = 0; hIdx < herdCenters.length; hIdx++) {
+    const herd = herdCenters[hIdx];
+    const biomeTheme = getChunkBiomeAt(herd.x, herd.y, mapCore)?.theme;
+    let herdSpecies: Animal['species'] = 'deer';
+    let herdSize = 3;
+    if (hIdx >= 4) {
+      if (biomeTheme === 'northern_mountains' || biomeTheme === 'rocky_ridges') {
+        herdSpecies = 'goat';
+        herdSize = 3;
+      } else if (biomeTheme === 'pine_highlands') {
+        herdSpecies = hIdx % 2 === 0 ? 'goat' : 'elk';
+        herdSize = herdSpecies === 'elk' ? 2 : 3;
+      } else if (biomeTheme === 'whispering_woods' || biomeTheme === 'ancient_wilds') {
+        herdSpecies = 'elk';
+        herdSize = 2;
+      } else if (biomeTheme === 'sunken_marshes' || biomeTheme === 'south_coast') {
+        herdSpecies = 'duck';
+        herdSize = 3;
+      } else if (biomeTheme === 'beast_plains' && hIdx % 2 === 1) {
+        herdSpecies = 'pheasant';
+        herdSize = 3;
+      }
+    }
+    const waterPad = herdSpecies === 'duck' ? 14 : 45;
+    for (let i = 0; i < herdSize; i++) {
       for (let tries = 0; tries < 8; tries++) {
         const x = Math.max(130, Math.min(mapWidth - 130, herd.x + (rng() - 0.5) * 165));
         const y = Math.max(
           MOUNTAIN_BAND_Y + 85,
           Math.min(mapHeight - 130, herd.y + (rng() - 0.5) * 135)
         );
-        if (isPointInWater(x, y, mapCore, 45)) continue;
-        animals.push({
-          id: `ani_${nextId++}`,
-          species: 'deer',
-          x,
-          y,
-          vx: 0,
-          vy: 0,
-          facing: rng() > 0.5 ? 1 : -1,
-          walkPhase: rng() * Math.PI * 2,
-          state: 'grazing',
-          stateTimer: 1.5 + rng() * 4,
-          targetPos: null,
-          health: 20,
-          maxHealth: 20,
-          armorClass: 11,
-          combatCooldown: 0,
-          aggroTargetId: null,
-          chargeTimer: 0,
-          hasAntlers: i === 0 || rng() > 0.55,
-          scale: 0.94 + rng() * 0.16,
-          coatColor: coatTones[Math.floor(rng() * coatTones.length)],
-          fadeTimer: 0,
-        });
+        if (isPointInWater(x, y, mapCore, waterPad)) continue;
+        animals.push(createGeneratedAnimal(herdSpecies, x, y, i === 0));
         break;
       }
     }
@@ -2050,33 +2128,11 @@ export function generateValley(
       y < mapHeight - 120 &&
       !isPointInWater(x, y, mapCore, 44)
     ) {
-      animals.push({
-        id: `ani_${nextId++}`,
-        species: 'deer',
-        x,
-        y,
-        vx: 0,
-        vy: 0,
-        facing: rng() > 0.5 ? 1 : -1,
-        walkPhase: rng() * Math.PI * 2,
-        state: 'grazing',
-        stateTimer: 2 + rng() * 3,
-        targetPos: null,
-        health: 20,
-        maxHealth: 20,
-        armorClass: 11,
-        combatCooldown: 0,
-        aggroTargetId: null,
-        chargeTimer: 0,
-        hasAntlers: rng() > 0.5,
-        scale: 1,
-        coatColor: coatTones[Math.floor(rng() * coatTones.length)],
-        fadeTimer: 0,
-      });
+      animals.push(createGeneratedAnimal('deer', x, y));
     }
   }
 
-  // Coelhos em prados e clareiras (menores, mais rápidos, saltitantes)
+  // Coelhos, faisões e patos em prados, bordas de floresta e várzeas (orçamento neutro)
   const rabbitSpots = is7x7
     ? [
         { x: villageCenter.x - 165, y: villageCenter.y + 110 },
@@ -2124,42 +2180,64 @@ export function generateValley(
           { x: 3400, y: 3700 },
           { x: 4800, y: 1200 },
         ];
-  for (const spot of rabbitSpots) {
+  for (let sIdx = 0; sIdx < rabbitSpots.length; sIdx++) {
+    const spot = rabbitSpots[sIdx];
+    const theme = getChunkBiomeAt(spot.x, spot.y, mapCore)?.theme;
+    let sp: Animal['species'] = 'rabbit';
+    if (sIdx === 5 || sIdx === 6) {
+      sp = 'pheasant';
+    } else if (sIdx >= 7) {
+      if (theme === 'sunken_marshes' || theme === 'south_coast') {
+        sp = 'duck';
+      } else if (
+        theme === 'northern_mountains' ||
+        theme === 'pine_highlands' ||
+        theme === 'rocky_ridges'
+      ) {
+        sp = 'goat';
+      } else if (theme === 'whispering_woods' || theme === 'beast_plains') {
+        sp = sIdx % 2 === 0 ? 'pheasant' : 'rabbit';
+      }
+    }
+    const waterPad = sp === 'duck' ? 14 : 36;
     for (let tries = 0; tries < 8; tries++) {
       const x = Math.max(120, Math.min(mapWidth - 120, spot.x + (rng() - 0.5) * 95));
       const y = Math.max(
         MOUNTAIN_BAND_Y + 80,
         Math.min(mapHeight - 120, spot.y + (rng() - 0.5) * 85)
       );
-      if (isPointInWater(x, y, mapCore, 36)) continue;
-      animals.push({
-        id: `ani_${nextId++}`,
-        species: 'rabbit',
-        x,
-        y,
-        vx: 0,
-        vy: 0,
-        facing: rng() > 0.5 ? 1 : -1,
-        walkPhase: rng() * Math.PI * 2,
-        state: 'grazing',
-        stateTimer: 1.2 + rng() * 3.2,
-        targetPos: null,
-        health: 7,
-        maxHealth: 7,
-        armorClass: 10,
-        combatCooldown: 0,
-        aggroTargetId: null,
-        chargeTimer: 0,
-        hasAntlers: false,
-        scale: 0.88 + rng() * 0.22,
-        coatColor: '#C29A70',
-        fadeTimer: 0,
-      });
+      if (isPointInWater(x, y, mapCore, waterPad)) continue;
+      animals.push(createGeneratedAnimal(sp, x, y));
       break;
     }
   }
 
-  // Javalis próximos às bordas de floresta (mais robustos e rendem mais carne)
+  // Patos na margem do rio/lago do vale (substituindo 0 extras pesados — no máximo 2 aves aquáticas no vale)
+  const duckAnchors: Vec2[] = [];
+  if (mapCore.river.length >= 4) {
+    const rPt = mapCore.river[Math.floor(mapCore.river.length * 0.45)];
+    duckAnchors.push({ x: rPt.x + (rPt.width + 26), y: rPt.y });
+    const rPt2 = mapCore.river[Math.floor(mapCore.river.length * 0.68)];
+    duckAnchors.push({ x: rPt2.x - (rPt2.width + 26), y: rPt2.y });
+  } else if (mapCore.lakes.length > 0) {
+    const lk = mapCore.lakes[0];
+    duckAnchors.push({ x: lk.x + lk.rx + 22, y: lk.y });
+    duckAnchors.push({ x: lk.x - lk.rx - 22, y: lk.y + 14 });
+  }
+  for (const dAnchor of duckAnchors) {
+    for (let tries = 0; tries < 8; tries++) {
+      const x = Math.max(120, Math.min(mapWidth - 120, dAnchor.x + (rng() - 0.5) * 60));
+      const y = Math.max(
+        MOUNTAIN_BAND_Y + 85,
+        Math.min(mapHeight - 120, dAnchor.y + (rng() - 0.5) * 60)
+      );
+      if (isPointInWater(x, y, mapCore, 12)) continue;
+      animals.push(createGeneratedAnimal('duck', x, y));
+      break;
+    }
+  }
+
+  // Javalis perto da borda do vale e Ursos territoriais apenas nos biomas periféricos (>= 650px da vila inicial e fora do chunk central)
   const boarSpots = is7x7
     ? [
         { x: villageCenter.x - 350, y: villageCenter.y - 110 },
@@ -2201,7 +2279,17 @@ export function generateValley(
           { x: 3800, y: 4100 },
           { x: 5300, y: 3500 },
         ];
-  for (const spot of boarSpots) {
+  const maxNaturalBears = is7x7 ? 4 : is5x5 ? 3 : 2;
+  let naturalBearsSpawned = 0;
+
+  for (let bIdx = 0; bIdx < boarSpots.length; bIdx++) {
+    const spot = boarSpots[bIdx];
+    const theme = getChunkBiomeAt(spot.x, spot.y, mapCore)?.theme;
+    const isBearBiome =
+      theme === 'whispering_woods' ||
+      theme === 'pine_highlands' ||
+      theme === 'northern_mountains' ||
+      theme === 'ancient_wilds';
     for (let tries = 0; tries < 10; tries++) {
       const x = Math.max(125, Math.min(mapWidth - 125, spot.x + (rng() - 0.5) * 140));
       const y = Math.max(
@@ -2209,29 +2297,22 @@ export function generateValley(
         Math.min(mapHeight - 125, spot.y + (rng() - 0.5) * 120)
       );
       if (isPointInWater(x, y, mapCore, 44)) continue;
-      animals.push({
-        id: `ani_${nextId++}`,
-        species: 'boar',
-        x,
-        y,
-        vx: 0,
-        vy: 0,
-        facing: rng() > 0.5 ? 1 : -1,
-        walkPhase: rng() * Math.PI * 2,
-        state: 'grazing',
-        stateTimer: 1.8 + rng() * 3.8,
-        targetPos: null,
-        health: 30,
-        maxHealth: 30,
-        armorClass: 11,
-        combatCooldown: 0,
-        aggroTargetId: null,
-        chargeTimer: 0,
-        hasAntlers: false,
-        scale: 0.92 + rng() * 0.18,
-        coatColor: '#5D4432',
-        fadeTimer: 0,
-      });
+      const farFromVillage = Math.hypot(x - villageCenter.x, y - villageCenter.y) >= 650;
+      const outsideCentralChunk = !isPointInCentralChunk(x, y, 0, mapCore);
+      let sp: Animal['species'] = 'boar';
+      if (
+        bIdx >= 5 &&
+        isBearBiome &&
+        farFromVillage &&
+        outsideCentralChunk &&
+        naturalBearsSpawned < maxNaturalBears
+      ) {
+        sp = 'bear';
+        naturalBearsSpawned += 1;
+      } else if (bIdx >= 5 && (theme === 'sunken_marshes' || theme === 'south_coast')) {
+        sp = 'duck';
+      }
+      animals.push(createGeneratedAnimal(sp, x, y));
       break;
     }
   }

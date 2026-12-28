@@ -3037,15 +3037,21 @@ export function renderWorld(
         drawBiomeDecorProp(ctx, entry.item, renderer.animTime, world.time.season);
         break;
       case 'animal': {
+        const animalAltitude = entry.item.altitude ?? 0;
         if (
           world.speed > 0 &&
           entry.item.state !== 'dead' &&
+          animalAltitude <= 2 &&
           (entry.item.state === 'wandering' ||
             entry.item.state === 'fleeing' ||
             entry.item.state === 'fighting')
         ) {
           const inWater = isPointInWater(entry.item.x, entry.item.y, world.map, 2);
-          if (inWater || entry.item.species === 'boar') {
+          const isHeavyAnimal =
+            entry.item.species === 'boar' ||
+            entry.item.species === 'bear' ||
+            entry.item.species === 'elk';
+          if (inWater || isHeavyAnimal) {
             emitFootstepDustOrSplash(
               renderer.footstepDustPool,
               `an_${entry.item.id}`,

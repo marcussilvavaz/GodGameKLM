@@ -253,6 +253,18 @@ const MAX_MONSTER_COMBAT_COOLDOWN_SEC = 60;
 const MAX_MONSTER_ANIM_TIMER_SEC = 10;
 const MAX_ANIMAL_COMBAT_COOLDOWN_SEC = 60;
 const MAX_ANIMAL_CHARGE_TIMER_SEC = 30;
+const MAX_ANIMAL_ALTITUDE_PX = 80;
+const MAX_ANIMAL_FLIGHT_TIMER_SEC = 15;
+const VALID_ANIMAL_SPECIES_SET = new Set<Animal['species']>([
+  'deer',
+  'rabbit',
+  'boar',
+  'bear',
+  'goat',
+  'elk',
+  'duck',
+  'pheasant',
+]);
 const MAX_CARAVAN_COMBAT_COOLDOWN_SEC = 60;
 const MAX_GOBLIN_DISORDER_TIMER_SEC = 30;
 
@@ -735,14 +747,37 @@ export function sanitizeWorldForSave(
   });
 
   const animals = Array.isArray(world.animals)
-    ? world.animals.map((animal) => ({
-        ...animal,
-        combatCooldown: sanitizeNonNegativeTimer(
-          animal.combatCooldown,
-          MAX_ANIMAL_COMBAT_COOLDOWN_SEC
-        ),
-        chargeTimer: sanitizeNonNegativeTimer(animal.chargeTimer, MAX_ANIMAL_CHARGE_TIMER_SEC),
-      }))
+    ? world.animals.map((animal) => {
+        const {
+          altitude: rawAlt,
+          flightTimer: rawFlight,
+          homeX: rawHomeX,
+          homeY: rawHomeY,
+          isDivineSummon: rawDivine,
+          ...baseAnimal
+        } = animal;
+        const cleanAlt = sanitizeNonNegativeTimer(rawAlt, MAX_ANIMAL_ALTITUDE_PX);
+        const cleanFlight = sanitizeNonNegativeTimer(rawFlight, MAX_ANIMAL_FLIGHT_TIMER_SEC);
+        const hasHome = isFiniteNumber(rawHomeX) && isFiniteNumber(rawHomeY);
+        const savedAnimal: Animal = {
+          ...baseAnimal,
+          combatCooldown: sanitizeNonNegativeTimer(
+            animal.combatCooldown,
+            MAX_ANIMAL_COMBAT_COOLDOWN_SEC
+          ),
+          chargeTimer: sanitizeNonNegativeTimer(animal.chargeTimer, MAX_ANIMAL_CHARGE_TIMER_SEC),
+          ...(cleanAlt > 0 ? { altitude: roundForCompact(cleanAlt, 1) } : {}),
+          ...(cleanFlight > 0 ? { flightTimer: roundForCompact(cleanFlight, 2) } : {}),
+          ...(hasHome
+            ? {
+                homeX: roundForCompact(rawHomeX as number, 1),
+                homeY: roundForCompact(rawHomeY as number, 1),
+              }
+            : {}),
+          ...(rawDivine === true ? { isDivineSummon: true } : {}),
+        };
+        return savedAnimal;
+      })
     : world.animals;
 
   const monsters = Array.isArray(world.monsters)
@@ -3005,16 +3040,27 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       migrated = true;
       continue;
     }
-    const baseAnimal = rawAnimal as unknown as Animal;
-    const species =
-      baseAnimal.species === 'boar' ||
-      baseAnimal.species === 'rabbit' ||
-      baseAnimal.species === 'deer'
-        ? baseAnimal.species
-        : 'deer';
+    const {
+      altitude: _rawAlt,
+      flightTimer: _rawFlight,
+      homeX: _rawHomeX,
+      homeY: _rawHomeY,
+      isDivineSummon: _rawDivine,
+      ...baseAnimal
+    } = rawAnimal as unknown as Animal;
+    const rawSpecies = baseAnimal.species;
+    const species: Animal['species'] = VALID_ANIMAL_SPECIES_SET.has(rawSpecies)
+      ? rawSpecies
+      : 'deer';
     const profile = getAnimalCombatProfile(species);
     const hasAc = isFiniteNumber(rawAnimal.armorClass) && rawAnimal.armorClass > 0;
     if (!hasAc) migrated = true;
+    const cleanAlt = sanitizeNonNegativeTimer(rawAnimal.altitude, MAX_ANIMAL_ALTITUDE_PX);
+    const cleanFlight = sanitizeNonNegativeTimer(
+      rawAnimal.flightTimer,
+      MAX_ANIMAL_FLIGHT_TIMER_SEC
+    );
+    const hasHome = isFiniteNumber(rawAnimal.homeX) && isFiniteNumber(rawAnimal.homeY);
     normalizedAnimals.push({
       ...baseAnimal,
       x: baseAnimal.x + shiftX,
@@ -3034,6 +3080,15 @@ function validateAndMigrateWorld(rawWorld: unknown): {
       ),
       aggroTargetId: typeof rawAnimal.aggroTargetId === 'string' ? rawAnimal.aggroTargetId : null,
       chargeTimer: sanitizeNonNegativeTimer(rawAnimal.chargeTimer, MAX_ANIMAL_CHARGE_TIMER_SEC),
+      ...(cleanAlt > 0 ? { altitude: cleanAlt } : {}),
+      ...(cleanFlight > 0 ? { flightTimer: cleanFlight } : {}),
+      ...(hasHome
+        ? {
+            homeX: (rawAnimal.homeX as number) + shiftX,
+            homeY: (rawAnimal.homeY as number) + shiftY,
+          }
+        : {}),
+      ...(rawAnimal.isDivineSummon === true ? { isDivineSummon: true } : {}),
     });
   }
 

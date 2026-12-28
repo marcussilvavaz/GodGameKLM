@@ -25,6 +25,7 @@ import {
   resolveHumanoidRigProfile,
 } from './villagerRig';
 import { drawAnimalQuadrupedRig } from './quadrupedRig';
+import { drawGroundBirdRig, type GroundBirdAnimState } from './birdRig';
 import { getNemesisRankVisualTheme, getNemesisVisualScale } from './nemesisVisuals';
 
 const INK = '#3b2f24';
@@ -2381,6 +2382,11 @@ export const ANIMAL_TARGET_HEIGHT: Record<Animal['species'], number> = {
   deer: 42,
   boar: 34,
   rabbit: 17,
+  bear: 52,
+  goat: 36,
+  elk: 54,
+  duck: 24,
+  pheasant: 27,
 };
 
 export interface AnimalMotionProfile {
@@ -2471,15 +2477,127 @@ export function drawAnimal(
   const isMoving = state === 'wandering' || state === 'fleeing' || state === 'fighting';
   const isFleeing = state === 'fleeing' || state === 'fighting';
 
-  // v0.33.8: Quadrúpedes articulados (`RIG_TEMPLATE_QUADRUPED` de 7 peças para Cervo e Javali)
-  if (species === 'deer' || species === 'boar') {
-    const shadowRx = (species === 'boar' ? 14.0 : 14.5) * scale;
-    const shadowRy = (species === 'boar' ? 5.6 : 5.8) * scale;
+  // v0.41.3 (Corte 1B): Aves caçáveis híbridas chão/voo (7 peças: duck e pheasant)
+  if (species === 'duck' || species === 'pheasant') {
+    const altitude = Math.max(0, animal.altitude ?? 0);
+    let birdState: GroundBirdAnimState = 'idle';
+    if (state === 'dead') birdState = 'dead';
+    else if ((animal.hitAnimTimer ?? 0) > 0) birdState = 'hit';
+    else if (altitude > 2 || (animal.flightTimer ?? 0) > 0) birdState = 'fly';
+    else if (state === 'wandering' || state === 'fleeing') birdState = 'walk';
+    else if (state === 'grazing') birdState = 'graze';
+
+    if (
+      drawGroundBirdRig(ctx, {
+        entityId: `gbird_${animal.id}`,
+        species,
+        facing,
+        state: birdState,
+        stridePhase: walkPhase,
+        animTime,
+        altitudePx: altitude,
+        scaleMult: scale,
+        drawShadow: true,
+      })
+    ) {
+      ctx.restore();
+      return;
+    }
+
+    // Fallback vetorial seguro enquanto o rigsheet decodifica (nunca tenta SpriteKey estático inexistente)
+    const heightAtten = altitude > 2 ? Math.max(0.45, 1 - altitude * 0.009) : 1;
+    ctx.fillStyle = `rgba(34, 40, 22, ${(0.24 * heightAtten).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.ellipse(0, 2, 7.6 * scale * heightAtten, 3.2 * scale * heightAtten, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(0, -altitude);
+    ctx.scale(scale * facing, scale);
+    if (state === 'dead') {
+      ctx.rotate(Math.PI * 0.45);
+    }
+    ctx.fillStyle = coatColor || (species === 'duck' ? '#6D7F5E' : '#9E5835');
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.ellipse(0, -7, 7.5, 4.6, -0.08, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(6.5, -11, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    if (altitude > 2 && state !== 'dead') {
+      const flap = Math.sin(animTime * 16 + walkPhase) * 6.5;
+      ctx.beginPath();
+      ctx.moveTo(-2, -8);
+      ctx.lineTo(-7, -14 - flap);
+      ctx.lineTo(2, -10);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+
+  // v0.33.8 + v0.41.3: Quadrúpedes articulados (`RIG_TEMPLATE_QUADRUPED` de 7 peças)
+  if (
+    species === 'deer' ||
+    species === 'boar' ||
+    species === 'bear' ||
+    species === 'goat' ||
+    species === 'elk'
+  ) {
+    const shadowRx =
+      (species === 'bear'
+        ? 17.5
+        : species === 'elk'
+          ? 16.5
+          : species === 'goat'
+            ? 12.2
+            : species === 'boar'
+              ? 14.0
+              : 14.5) * scale;
+    const shadowRy =
+      (species === 'bear'
+        ? 6.8
+        : species === 'elk'
+          ? 6.4
+          : species === 'goat'
+            ? 4.8
+            : species === 'boar'
+              ? 5.6
+              : 5.8) * scale;
     ctx.fillStyle = 'rgba(34, 40, 22, 0.25)';
     ctx.beginPath();
     ctx.ellipse(0, 2.2, shadowRx, shadowRy, 0, 0, Math.PI * 2);
     ctx.fill();
     if (drawAnimalQuadrupedRig(ctx, animal, animTime)) {
+      ctx.restore();
+      return;
+    }
+
+    // Bear, goat e elk existem apenas via rigsheet; fallback vetorial se ainda estiver decodificando
+    if (species === 'bear' || species === 'goat' || species === 'elk') {
+      ctx.scale(scale * facing, scale);
+      if (state === 'dead') {
+        ctx.rotate(Math.PI * 0.45);
+      }
+      ctx.fillStyle =
+        coatColor || (species === 'bear' ? '#5A3B28' : species === 'goat' ? '#D6CFC4' : '#6A4D36');
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 1.4;
+      const bodyRx = species === 'bear' ? 14.5 : species === 'elk' ? 14 : 10.5;
+      const bodyRy = species === 'bear' ? 9.5 : species === 'elk' ? 8.2 : 6.5;
+      ctx.beginPath();
+      ctx.ellipse(0, -12, bodyRx, bodyRy, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(bodyRx * 0.85, species === 'elk' ? -20 : -15, species === 'bear' ? 6.2 : 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
       ctx.restore();
       return;
     }

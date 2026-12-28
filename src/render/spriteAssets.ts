@@ -333,7 +333,16 @@ export type SpriteKey =
   | 'robe_priest_nature_rigsheet'
   | 'robe_priest_shadow_rigsheet'
   // v0.38.0 — Fase 8A / Cut 1: Santuário da Fé (lazy, 292/295)
-  | 'shrine_sanctuary';
+  | 'shrine_sanctuary'
+  // v0.41.3 — Corte 1B (Passo A): 8 rigsheets de fauna e aves vivas (lazy, 300/320)
+  | 'bird_woodland_rigsheet'
+  | 'bird_eagle_rigsheet'
+  | 'bird_crow_rigsheet'
+  | 'duck_rigsheet'
+  | 'pheasant_rigsheet'
+  | 'bear_rigsheet'
+  | 'goat_rigsheet'
+  | 'elk_rigsheet';
 
 export type ForageVisualPhase = 'full' | 'half' | 'empty';
 
@@ -676,8 +685,17 @@ export const LAZY_SPRITE_FALLBACK_PATHS: Partial<Record<SpriteKey, string>> = {
   robe_priest_flame_rigsheet: '/assets/characters/robe_priest_flame_rigsheet.webp',
   robe_priest_nature_rigsheet: '/assets/characters/robe_priest_nature_rigsheet.webp',
   robe_priest_shadow_rigsheet: '/assets/characters/robe_priest_shadow_rigsheet.webp',
-  // v0.38.0 — Santuário da Fé (lazy, 292/295)
+  // v0.38.0 — Santuário da Fé (lazy)
   shrine_sanctuary: '/sprites/shrine_sanctuary.webp',
+  // v0.41.3 — Corte 1B (Passo A): Fauna & Aves Vivas (lazy, 300/320)
+  bird_woodland_rigsheet: '/assets/characters/bird_woodland_rigsheet.webp',
+  bird_eagle_rigsheet: '/assets/characters/bird_eagle_rigsheet.webp',
+  bird_crow_rigsheet: '/assets/characters/bird_crow_rigsheet.webp',
+  duck_rigsheet: '/assets/characters/duck_rigsheet.webp',
+  pheasant_rigsheet: '/assets/characters/pheasant_rigsheet.webp',
+  bear_rigsheet: '/assets/characters/bear_rigsheet.webp',
+  goat_rigsheet: '/assets/characters/goat_rigsheet.webp',
+  elk_rigsheet: '/assets/characters/elk_rigsheet.webp',
 };
 
 /**
@@ -765,7 +783,7 @@ export const INTERIOR_HOLE_SPRITES = new Set<SpriteKey>([
   'hat_elf_hood',
 ]);
 
-const MAX_LOADED_SPRITES = 295;
+const MAX_LOADED_SPRITES = 320;
 const loadedSprites = new Map<SpriteKey, ProcessedSprite>();
 const spriteUrls = new Map<SpriteKey, string>();
 const manifestUrls = new Map<SpriteKey, string>();

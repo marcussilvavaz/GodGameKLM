@@ -291,6 +291,14 @@
     "robe_priest_flame_rigsheet": "/assets/characters/robe_priest_flame_rigsheet.webp",
     "robe_priest_nature_rigsheet": "/assets/characters/robe_priest_nature_rigsheet.webp",
     "robe_priest_shadow_rigsheet": "/assets/characters/robe_priest_shadow_rigsheet.webp",
-    "shrine_sanctuary": "/sprites/shrine_sanctuary.webp"
+    "shrine_sanctuary": "/sprites/shrine_sanctuary.webp",
+    "bird_woodland_rigsheet": "/assets/characters/bird_woodland_rigsheet.webp",
+    "bird_eagle_rigsheet": "/assets/characters/bird_eagle_rigsheet.webp",
+    "bird_crow_rigsheet": "/assets/characters/bird_crow_rigsheet.webp",
+    "duck_rigsheet": "/assets/characters/duck_rigsheet.webp",
+    "pheasant_rigsheet": "/assets/characters/pheasant_rigsheet.webp",
+    "bear_rigsheet": "/assets/characters/bear_rigsheet.webp",
+    "goat_rigsheet": "/assets/characters/goat_rigsheet.webp",
+    "elk_rigsheet": "/assets/characters/elk_rigsheet.webp"
   }
 }

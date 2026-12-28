@@ -971,7 +971,15 @@ export interface DeathSavesState {
 
 export type AnimalState = 'grazing' | 'wandering' | 'fleeing' | 'fighting' | 'dead';
 
-export type AnimalSpecies = 'deer' | 'rabbit' | 'boar';
+export type AnimalSpecies =
+  | 'deer'
+  | 'rabbit'
+  | 'boar'
+  | 'bear'
+  | 'goat'
+  | 'elk'
+  | 'duck'
+  | 'pheasant';
 
 export interface Animal {
   id: string;
@@ -992,6 +1000,15 @@ export interface Animal {
   aggroTargetId?: string | null;
   chargeTimer?: number;
   hitAnimTimer?: number;
+  /** v0.41.3: Altura visual em voo (px) para aves híbridas (omitida no save quando 0) */
+  altitude?: number;
+  /** v0.41.3: Tempo restante de voo (s) para aves híbridas (omitido no save quando 0) */
+  flightTimer?: number;
+  /** v0.41.3: Âncora territorial opcional (urso natural) */
+  homeX?: number;
+  homeY?: number;
+  /** v0.41.3: Marca invocação divina pela Gaveta WorldBox (isenta de restrições naturais) */
+  isDivineSummon?: boolean;
   hasAntlers: boolean;
   scale: number;
   coatColor: string;

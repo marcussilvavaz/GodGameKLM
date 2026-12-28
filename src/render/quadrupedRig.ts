@@ -17,6 +17,9 @@ export type QuadrupedRigSheetKey =
   | 'alpha_wolf_rigsheet'
   | 'deer_rigsheet'
   | 'boar_rigsheet'
+  | 'bear_rigsheet'
+  | 'goat_rigsheet'
+  | 'elk_rigsheet'
   | 'pet_dog_rigsheet'
   | 'pet_cat_rigsheet'
   | 'pet_fox_rigsheet';
@@ -168,7 +171,9 @@ export const QUADRUPED_MONSTER_SPECS: Partial<Record<MonsterSpecies, QuadrupedRi
   },
 };
 
-export const QUADRUPED_ANIMAL_SPECS: Partial<Record<Animal['species'], QuadrupedRigSpec>> = {
+export type QuadrupedAnimalSpeciesKey = Animal['species'] | 'bear' | 'goat' | 'elk';
+
+export const QUADRUPED_ANIMAL_SPECS: Partial<Record<QuadrupedAnimalSpeciesKey, QuadrupedRigSpec>> = {
   deer: {
     sheetKey: 'deer_rigsheet',
     baseHeightPx: 44,
@@ -192,6 +197,53 @@ export const QUADRUPED_ANIMAL_SPECS: Partial<Record<Animal['species'], Quadruped
     tailOffsetY: 12,
     tailWagRate: 5.4,
     tailWagAmp: 0.22,
+  },
+  // v0.41.3 — Corte 1B (Passo A): Fauna selvagem por bioma (altura 48–54px preserva nitidez do 256×256)
+  bear: {
+    sheetKey: 'bear_rigsheet',
+    baseHeightPx: 52,
+    scaleX: 1.05,
+    scaleY: 1.0,
+    neckOffsetX: -6,
+    neckOffsetY: 10,
+    tailOffsetX: 14,
+    tailOffsetY: 8,
+    partPivots: {
+      head: { pivotX: 0.28, pivotY: 0.72 },
+    },
+    tailWagRate: 2.2,
+    tailWagAmp: 0.10,
+  },
+  goat: {
+    sheetKey: 'goat_rigsheet',
+    baseHeightPx: 36,
+    scaleX: 1.0,
+    scaleY: 1.0,
+    neckOffsetX: -4,
+    neckOffsetY: 8,
+    tailOffsetX: 12,
+    tailOffsetY: 6,
+    partPivots: {
+      head: { pivotX: 0.30, pivotY: 0.72 },
+    },
+    tailWagRate: 4.4,
+    tailWagAmp: 0.18,
+  },
+  elk: {
+    sheetKey: 'elk_rigsheet',
+    baseHeightPx: 54,
+    scaleX: 1.02,
+    scaleY: 1.0,
+    neckOffsetX: -2,
+    neckOffsetY: 6,
+    tailOffsetX: 12,
+    tailOffsetY: 4,
+    partPivots: {
+      // Galhada larga desloca o centro do pescoço ligeiramente à direita dentro do slot 156px
+      head: { pivotX: 0.44, pivotY: 0.74 },
+    },
+    tailWagRate: 2.8,
+    tailWagAmp: 0.12,
   },
 };
 
