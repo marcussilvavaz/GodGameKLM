@@ -18,6 +18,7 @@ import {
 import { isBridgeActive, isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
 import { addDiaryEntry } from './traits';
 import { getDiseaseSusceptibilityMultiplier } from './races';
+import { recordLedgerFlow, withBackstageCause } from './backstageHistory';
 
 export const HERBALIST_HUT_WOOD_COST = 12;
 export const HERBALIST_HUT_MIN_POP = 7;
@@ -137,7 +138,12 @@ export function startHerbalistHutConstruction(
   const site = findHerbalistHutSite(world, village, rng);
   if (!site) return null;
 
+  const prevWood = village.wood;
   village.wood = Math.max(0, village.wood - HERBALIST_HUT_WOOD_COST);
+  recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', prevWood - village.wood, 'build_herbalist_hut', {
+    villageId: village.id,
+    time: world.time,
+  });
   if (site.needsClear) {
     clearNaturalObstaclesInFootprint(world, site.x, site.y, 'herbalist_hut', village);
   }
@@ -287,6 +293,12 @@ export function brewMedicineAtHerbalistHut(hut: Structure): number {
   while (hut.herbStock >= HERBS_PER_MEDICINE && hut.medicineStock < MIN_CLINIC_MEDICINE_RESERVE) {
     hut.herbStock -= HERBS_PER_MEDICINE;
     hut.medicineStock += 1;
+    recordLedgerFlow('herbs', 'consumed', 'apothecary', 'external', HERBS_PER_MEDICINE, 'brew_medicine', {
+      villageId: hut.villageId,
+    });
+    recordLedgerFlow('medicine', 'created', 'external', 'apothecary', 1, 'brew_medicine', {
+      villageId: hut.villageId,
+    });
     brewed += 1;
   }
 
@@ -298,6 +310,9 @@ export function brewMedicineAtHerbalistHut(hut: Structure): number {
   ) {
     hut.herbStock -= HERBS_PER_POTION;
     hut.potionStock += 1;
+    recordLedgerFlow('herbs', 'consumed', 'apothecary', 'external', HERBS_PER_POTION, 'brew_potion', {
+      villageId: hut.villageId,
+    });
     brewed += 1;
   }
 
@@ -305,6 +320,12 @@ export function brewMedicineAtHerbalistHut(hut: Structure): number {
   while (hut.herbStock >= HERBS_PER_MEDICINE && hut.medicineStock < MAX_HERBALIST_MEDICINE) {
     hut.herbStock -= HERBS_PER_MEDICINE;
     hut.medicineStock += 1;
+    recordLedgerFlow('herbs', 'consumed', 'apothecary', 'external', HERBS_PER_MEDICINE, 'brew_medicine', {
+      villageId: hut.villageId,
+    });
+    recordLedgerFlow('medicine', 'created', 'external', 'apothecary', 1, 'brew_medicine', {
+      villageId: hut.villageId,
+    });
     brewed += 1;
   }
   return brewed;
@@ -368,8 +389,20 @@ export function updateSeasonalDiseasesDaily(
     if (a.condition.daysLeft <= 0) {
       const curedLabel = getConditionLabel(a.condition.kind);
       a.condition = null;
-      addMoodMemory(a, 'recovered_illness', world.time.totalDays);
-      addDiaryEntry(a, world.time, `Recuperou-se de ${curedLabel.toLowerCase()}.`, 'milestone');
+      withBackstageCause(
+        'medicine',
+        'disease_recovered',
+        {
+          actorId: a.id,
+          villageId: a.villageId,
+          summary: `${a.name} recuperou-se de ${curedLabel}`,
+          time: world.time,
+        },
+        () => {
+          addMoodMemory(a, 'recovered_illness', world.time.totalDays);
+          addDiaryEntry(a, world.time, `Recuperou-se de ${curedLabel.toLowerCase()}.`, 'milestone');
+        }
+      );
     }
   }
 
@@ -400,15 +433,28 @@ export function updateSeasonalDiseasesDaily(
           severity: 45,
           daysLeft: 3,
         };
-        addMoodMemory(a, 'injured', world.time.totalDays, {
-          label: 'Febre de Inverno',
-          delta: -10,
-          durationDays: 3,
-        });
-        emitEvent?.(
-          'season',
-          `${a.name} contraiu Febre de Inverno e precisa de cuidados.`,
-          { agentId: a.id, x: a.x, y: a.y }
+        withBackstageCause(
+          'medicine',
+          'disease_infected',
+          {
+            actorId: a.id,
+            villageId: a.villageId,
+            summary: `${a.name} contraiu Febre de Inverno`,
+            data: { kind: 'winter_fever' },
+            time: world.time,
+          },
+          () => {
+            addMoodMemory(a, 'injured', world.time.totalDays, {
+              label: 'Febre de Inverno',
+              delta: -10,
+              durationDays: 3,
+            });
+            emitEvent?.(
+              'season',
+              `${a.name} contraiu Febre de Inverno e precisa de cuidados.`,
+              { agentId: a.id, x: a.x, y: a.y }
+            );
+          }
         );
         break;
       }
@@ -425,15 +471,28 @@ export function updateSeasonalDiseasesDaily(
         severity: 50,
         daysLeft: 3,
       };
-      addMoodMemory(a, 'injured', world.time.totalDays, {
-        label: 'Praga do Pântano',
-        delta: -11,
-        durationDays: 3,
-      });
-      emitEvent?.(
-        'season',
-        `${a.name} contraiu Praga do Pântano ao cruzar as brumas.`,
-        { agentId: a.id, x: a.x, y: a.y }
+      withBackstageCause(
+        'medicine',
+        'disease_infected',
+        {
+          actorId: a.id,
+          villageId: a.villageId,
+          summary: `${a.name} contraiu Praga do Pântano`,
+          data: { kind: 'swamp_rot' },
+          time: world.time,
+        },
+        () => {
+          addMoodMemory(a, 'injured', world.time.totalDays, {
+            label: 'Praga do Pântano',
+            delta: -11,
+            durationDays: 3,
+          });
+          emitEvent?.(
+            'season',
+            `${a.name} contraiu Praga do Pântano ao cruzar as brumas.`,
+            { agentId: a.id, x: a.x, y: a.y }
+          );
+        }
       );
       break;
     }

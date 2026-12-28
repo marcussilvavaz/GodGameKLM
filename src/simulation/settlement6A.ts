@@ -20,6 +20,7 @@ import {
   MOUNTAIN_BAND_Y,
 } from './mapGenerator';
 import { getHouseDoorPosition, pushVillageHistory } from './villages';
+import { recordLedgerFlow, withBackstageCause } from './backstageHistory';
 import {
   clearNaturalObstaclesInFootprint,
   evaluateNaturalObstacles,
@@ -155,7 +156,14 @@ export function startWatchtowerConstruction(
   const site = findWatchtowerSite(world, village, rng);
   if (!site) return null;
 
+  const prevWood = village.wood;
   village.wood = Math.max(0, village.wood - WATCHTOWER_WOOD_COST);
+  const spent = prevWood - village.wood;
+  if (spent > 0) {
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', spent, 'build_watchtower', {
+      villageId: village.id,
+    });
+  }
   if (site.needsClear) {
     clearNaturalObstaclesInFootprint(world, site.x, site.y, 'watchtower_wood', village);
   }
@@ -517,10 +525,23 @@ export function checkWatchtowerEarlyDetection(
       if (!raid.alertedVillage) {
         raid.alertedVillage = true;
         raid.phase = 'skirmishing';
-        emitEvent?.(
-          'raid',
-          'A Torre de Vigia avistou invasores goblins ao longe e alertou os defensores antecipadamente!',
-          { agentId: spottedRaider.id, x: spottedRaider.x, y: spottedRaider.y }
+        withBackstageCause(
+          'combat',
+          'watchtower_raid_alert',
+          {
+            actorId: spottedRaider.id,
+            targetId: spottingTower?.id,
+            villageId: spottingTower?.villageId,
+            time: world.time,
+            summary: 'Torre de Vigia alertou invasão goblin',
+          },
+          () => {
+            emitEvent?.(
+              'raid',
+              'A Torre de Vigia avistou invasores goblins ao longe e alertou os defensores antecipadamente!',
+              { agentId: spottedRaider.id, x: spottedRaider.x, y: spottedRaider.y }
+            );
+          }
         );
       }
       // Sinergia "Recolher Crianças": ordena apenas que crianças/jovens da vila em alerta (ou < 900px) corram para dentro das casas
@@ -646,7 +667,14 @@ export function buildOutpostShelter(
 
   if (options?.consumeWood) {
     if (village.wood < OUTPOST_WOOD_COST) return null;
+    const prevWood = village.wood;
     village.wood = Math.max(0, village.wood - OUTPOST_WOOD_COST);
+    const spent = prevWood - village.wood;
+    if (spent > 0) {
+      recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', spent, 'build_outpost', {
+        villageId: village.id,
+      });
+    }
   }
 
   const obs = evaluateNaturalObstacles(rx, ry, 'outpost_shelter', world.resources, world.map.decor);
@@ -763,9 +791,22 @@ export function tryEstablishOutpostOnExpedition(
   });
   if (!outpost) return null;
 
-  pushVillageHistory(
-    village,
-    `Ano ${world.time.year}: ${agent.name} ergueu ${outpost.name} nas terras periféricas.`
+  withBackstageCause(
+    'economy',
+    'outpost_established',
+    {
+      actorId: agent.id,
+      targetId: outpost.id,
+      villageId: village.id,
+      time: world.time,
+      summary: `${agent.name} ergueu ${outpost.name}`,
+    },
+    () => {
+      pushVillageHistory(
+        village,
+        `Ano ${world.time.year}: ${agent.name} ergueu ${outpost.name} nas terras periféricas.`
+      );
+    }
   );
   return outpost;
 }
@@ -1376,10 +1417,23 @@ export function startSeasonalFestival(
     });
   }
 
-  emitEvent?.(
+  withBackstageCause(
     'social',
-    `A aldeia celebrou o Festival de ${world.time.season} ao redor da fogueira (+${FESTIVAL_FAITH_BONUS} Fé e espírito festivo)!`,
-    { structureId: primaryCampfire.id, x: primaryCampfire.x, y: primaryCampfire.y }
+    'seasonal_festival',
+    {
+      targetId: primaryCampfire.id,
+      villageId: primaryCampfire.villageId,
+      time: world.time,
+      summary: `Festival de ${world.time.season} (${participants} participantes)`,
+      data: { season: world.time.season, participants, faithBonus: FESTIVAL_FAITH_BONUS },
+    },
+    () => {
+      emitEvent?.(
+        'social',
+        `A aldeia celebrou o Festival de ${world.time.season} ao redor da fogueira (+${FESTIVAL_FAITH_BONUS} Fé e espírito festivo)!`,
+        { structureId: primaryCampfire.id, x: primaryCampfire.x, y: primaryCampfire.y }
+      );
+    }
   );
 
   return true;

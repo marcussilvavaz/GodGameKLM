@@ -14,6 +14,7 @@ import type {
 } from '../types/world';
 import { getAgentVillage } from './villages';
 import { getMarshalMilitiaBonus } from './council';
+import { recordCoinDelta, recordLedgerFlow } from './backstageHistory';
 
 export const BACKYARD_KINDS: readonly BackyardKind[] = ['coop', 'garden', 'apiary'];
 export const MILITIA_RALLY_MAX_SEC = 3.5;
@@ -130,6 +131,10 @@ export function runDailyBackyardProduction(
       if (credit > 0) {
         village.food += credit;
         totalFood += credit;
+        recordLedgerFlow('food', 'created', 'external', 'village_stock', credit, 'backyard_production', {
+          villageId: village.id,
+          time: world.time,
+        });
       }
     }
 
@@ -139,14 +144,18 @@ export function runDailyBackyardProduction(
         villageAgents.find((a) => a.lifeStage === 'elder') ??
         villageAgents.find((a) => a.lifeStage !== 'child');
       if (beneficiary) {
-        beneficiary.coins = Math.min(9999, (beneficiary.coins ?? 0) + coinsProduced);
+        const prev = beneficiary.coins ?? 0;
+        beneficiary.coins = Math.min(9999, prev + coinsProduced);
+        recordCoinDelta('lifecycle_spawn', beneficiary.coins - prev);
         totalCoins += coinsProduced;
       } else {
         const stall = world.structures.find(
           (s) => s.kind === 'market_stall' && s.complete && s.villageId === village.id
         );
         if (stall) {
-          stall.stallCoins = Math.min(9999, (stall.stallCoins ?? 0) + coinsProduced);
+          const prev = stall.stallCoins ?? 0;
+          stall.stallCoins = Math.min(9999, prev + coinsProduced);
+          recordCoinDelta('lifecycle_spawn', stall.stallCoins - prev);
           totalCoins += coinsProduced;
         }
       }

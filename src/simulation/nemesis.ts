@@ -22,6 +22,12 @@ import {
   isPointInWater,
 } from './mapGenerator';
 import {
+  recordBackstageAttachment,
+  recordCoinDelta,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
+import {
   applyAgentHpDelta,
   computeAgentArmorClass,
   computeAgentMaxHp,
@@ -1148,18 +1154,38 @@ export function expireHuntQuestsOnNemesisEscape(
       party.state = 'returning';
       party.retreatReason = 'alvo desapareceu sem deixar provas';
     }
-    if (guildParty && guildParty.activeQuestId === quest.id) {
-      guildParty.status = 'retreating';
-      guildParty.history = [
-        ...(guildParty.history ?? []).slice(-11),
-        `Dia ${world.time.totalDays}: "${quest.title}" encerrado sem prova (alvo dado como morto).`,
-      ];
-    }
+    const contractExpireMsg = `Sem provas nem corpo, o contrato "${quest.title}" foi encerrado sem recompensa — ${getNemesisDisplayName(nemesisAgent)} foi dado como morto.`;
+    withBackstageCause(
+      'nemesis',
+      'nemesis_contract_expired_unproven',
+      {
+        actorId: nemesisAgent.id,
+        targetId: guildParty?.id ?? quest.id,
+        time: world.time,
+        summary: contractExpireMsg,
+        data: { questId: quest.id },
+      },
+      () => {
+        if (guildParty && guildParty.activeQuestId === quest.id) {
+          guildParty.status = 'retreating';
+          const histLine = `Dia ${world.time.totalDays}: "${quest.title}" encerrado sem prova (alvo dado como morto).`;
+          guildParty.history = [
+            ...(guildParty.history ?? []).slice(-11),
+            histLine,
+          ];
+          recordBackstageAttachment('guildParty.history', histLine, {
+            actorId: nemesisAgent.id,
+            targetId: guildParty.id,
+            time: world.time,
+          });
+        }
 
-    emitEvent?.(
-      'guild',
-      `Sem provas nem corpo, o contrato "${quest.title}" foi encerrado sem recompensa — ${getNemesisDisplayName(nemesisAgent)} foi dado como morto.`,
-      { x: nemesisAgent.x, y: nemesisAgent.y }
+        emitEvent?.(
+          'guild',
+          contractExpireMsg,
+          { x: nemesisAgent.x, y: nemesisAgent.y }
+        );
+      }
     );
   }
 }
@@ -2406,6 +2432,7 @@ export function grantNemesisKillRewards(
       Math.floor(rng() * (rankCfg.maxCoins - rankCfg.minCoins + 1));
     xpAwarded = rankCfg.xp;
     validSlayer.coins += coinsAwarded;
+    recordCoinDelta('loot_and_dungeons', coinsAwarded);
     grantCharacterXp(
       validSlayer,
       xpAwarded,
@@ -2414,11 +2441,25 @@ export function grantNemesisKillRewards(
         ? (type, msg, target) => options.emitEvent?.(type, msg, target)
         : undefined
     );
-    addDiaryEntry(
-      validSlayer,
-      world.time,
-      `Algoz de ${getNemesisDisplayName(deadNemesis)}: pôs fim definitivo à ameaça em combate.`,
-      'milestone'
+    withBackstageCause(
+      'nemesis',
+      'nemesis_slain',
+      {
+        actorId: validSlayer.id,
+        targetId: deadNemesis.id,
+        villageId: validSlayer.villageId,
+        time: world.time,
+        summary: `Algoz de ${getNemesisDisplayName(deadNemesis)}`,
+        data: { rank, coinsAwarded, xpAwarded },
+      },
+      () => {
+        addDiaryEntry(
+          validSlayer,
+          world.time,
+          `Algoz de ${getNemesisDisplayName(deadNemesis)}: pôs fim definitivo à ameaça em combate.`,
+          'milestone'
+        );
+      }
     );
   }
 
@@ -2446,10 +2487,29 @@ export function grantNemesisKillRewards(
     if (topUp > 0) {
       gp.fame += topUp;
       fameTopUpTotal += topUp;
+      const histLine = `Dia ${world.time.totalDays}: Abate do Nêmesis ${getNemesisDisplayName(deadNemesis)} (+${topUp} Fama).`;
       gp.history = [
         ...(gp.history ?? []).slice(-11),
-        `Dia ${world.time.totalDays}: Abate do Nêmesis ${getNemesisDisplayName(deadNemesis)} (+${topUp} Fama).`,
+        histLine,
       ];
+      withBackstageCause(
+        'nemesis',
+        'nemesis_fame_awarded',
+        {
+          actorId: validSlayer?.id ?? deadNemesis.id,
+          targetId: gp.id,
+          time: world.time,
+          summary: histLine,
+          data: { rank, topUp },
+        },
+        () => {
+          recordBackstageAttachment('guildParty.history', histLine, {
+            actorId: validSlayer?.id ?? deadNemesis.id,
+            targetId: gp.id,
+            time: world.time,
+          });
+        }
+      );
     }
   }
 
@@ -2521,6 +2581,9 @@ export function grantNemesisKillRewards(
           claimed: false,
           sourceName: pouchParams.sourceName,
         });
+        recordLedgerFlow('pouch_count', 'created', 'external', 'loot_pouch', 1, 'nemesis_direct_pouch', {
+          time: world.time,
+        });
       }
     }
   }
@@ -2582,28 +2645,46 @@ export function grantNemesisKillRewards(
     const msg = `Feito Lendário: ${
       validSlayer ? validSlayer.name : 'a defesa do vale'
     } abateu definitivamente o Flagelo ${getNemesisDisplayName(deadNemesis)}!`;
-    if (options?.emitEvent) {
-      options.emitEvent(
-        'raid',
-        msg,
-        { agentId: validSlayer?.id ?? deadNemesis.id, x: deadNemesis.x, y: deadNemesis.y },
-        { isMilestone: true }
-      );
-      if (world.events[0] && world.events[0].message === msg) {
-        world.events[0].isMilestone = true;
+    withBackstageCause(
+      'nemesis',
+      'nemesis_kill_rewards',
+      {
+        actorId: validSlayer?.id ?? deadNemesis.id,
+        targetId: deadNemesis.id,
+        summary: msg,
+        data: { rank, coinsAwarded, xpAwarded, isMilestone: true },
+        time: world.time,
+      },
+      () => {
+        if (options?.emitEvent) {
+          options.emitEvent(
+            'raid',
+            msg,
+            { agentId: validSlayer?.id ?? deadNemesis.id, x: deadNemesis.x, y: deadNemesis.y },
+            { isMilestone: true }
+          );
+          if (world.events[0] && world.events[0].message === msg) {
+            world.events[0].isMilestone = true;
+          }
+        } else {
+          world.events.unshift({
+            id: `evt_${world.nextId++}`,
+            day: world.time.dayOfSeason,
+            year: world.time.year,
+            season: world.time.season,
+            type: 'raid',
+            message: msg,
+            isMilestone: true,
+            target: { agentId: validSlayer?.id ?? deadNemesis.id, x: deadNemesis.x, y: deadNemesis.y },
+          });
+          recordBackstageAttachment('world.events', msg, {
+            actorId: validSlayer?.id ?? deadNemesis.id,
+            data: { type: 'raid', isMilestone: true },
+            time: world.time,
+          });
+        }
       }
-    } else {
-      world.events.unshift({
-        id: `evt_${world.nextId++}`,
-        day: world.time.dayOfSeason,
-        year: world.time.year,
-        season: world.time.season,
-        type: 'raid',
-        message: msg,
-        isMilestone: true,
-        target: { agentId: validSlayer?.id ?? deadNemesis.id, x: deadNemesis.x, y: deadNemesis.y },
-      });
-    }
+    );
     chronicleHighlighted = true;
   }
 

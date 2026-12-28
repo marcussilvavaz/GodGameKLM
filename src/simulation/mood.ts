@@ -11,6 +11,7 @@ import type {
 } from '../types/world';
 import { addDiaryEntry } from './traits';
 import { isSacredProphet } from './lostGod';
+import { withBackstageCause } from './backstageHistory';
 
 export const MAX_MOOD_MEMORIES = 6;
 export const MENTAL_BREAK_MOOD_THRESHOLD = 22;
@@ -216,10 +217,23 @@ export function updateAgentMoodDaily(
       rng() < 0.24
     ) {
       const insp = grantInspiration(agent, world);
-      emitEvent?.(
+      withBackstageCause(
         'social',
-        `${agent.name} está inspirado (${getInspirationLabel(insp.kind)})!`,
-        { agentId: agent.id, x: agent.x, y: agent.y }
+        'agent_inspired',
+        {
+          actorId: agent.id,
+          villageId: agent.villageId,
+          time: world.time,
+          summary: `${agent.name} inspirado (${getInspirationLabel(insp.kind)})`,
+          data: { kind: insp.kind },
+        },
+        () => {
+          emitEvent?.(
+            'social',
+            `${agent.name} está inspirado (${getInspirationLabel(insp.kind)})!`,
+            { agentId: agent.id, x: agent.x, y: agent.y }
+          );
+        }
       );
     }
   }

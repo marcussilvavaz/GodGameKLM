@@ -113,6 +113,16 @@ import {
   resetRelentlessEndurance,
 } from './races';
 import {
+  beginBackstageStep,
+  endBackstageStep,
+  notifyBackstageYearClose,
+  recordBackstageAttachment,
+  recordCoinDelta,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
+import { closeBackstageLedgerDay } from './backstageLedger';
+import {
   getNaturalWeatherSpeedMultiplier,
   stepNaturalWeather,
   updateNaturalWeatherDaily,
@@ -544,23 +554,36 @@ export function createWorldState(
   world.pendingEffects.length = 0;
   world.pendingSounds.length = 0;
 
-  if (isGenesis) {
-    pushWorldEvent(
-      world,
-      'divine',
-      `Modo Gênesis iniciado no ${valley.valleyName} (${valley.map.archetypeLabel}): um continente virgem aguarda sua criação com Fé Livre e Olho Divino.`,
-      { x: mapCenterX, y: mapCenterY }
-    );
-  } else {
-    pushWorldEvent(
-      world,
-      'settlement',
-      isFourKingdoms && world.villages.length >= 2
-        ? `Quatro Reinos despertaram no ${valley.valleyName} (${valley.map.archetypeLabel}): Humanos, Elfos, Anões e Orcs iniciam sua história.`
-        : `Um bando fundador de 5 humanos chegou ao ${valley.valleyName} (${valley.map.archetypeLabel}) na Era Primitiva.`,
-      { x: bundle!.village.centerX, y: bundle!.village.centerY }
-    );
-  }
+  withBackstageCause(
+    'engine',
+    isGenesis ? 'world_genesis_created' : 'world_settlement_founded',
+    {
+      time: world.time,
+      summary: isGenesis
+        ? `Modo Gênesis iniciado no ${valley.valleyName}`
+        : `Mundo iniciado no ${valley.valleyName}`,
+      data: { startingMode: isGenesis ? 'genesis' : 'standard', isFourKingdoms },
+    },
+    () => {
+      if (isGenesis) {
+        pushWorldEvent(
+          world,
+          'divine',
+          `Modo Gênesis iniciado no ${valley.valleyName} (${valley.map.archetypeLabel}): um continente virgem aguarda sua criação com Fé Livre e Olho Divino.`,
+          { x: mapCenterX, y: mapCenterY }
+        );
+      } else {
+        pushWorldEvent(
+          world,
+          'settlement',
+          isFourKingdoms && world.villages.length >= 2
+            ? `Quatro Reinos despertaram no ${valley.valleyName} (${valley.map.archetypeLabel}): Humanos, Elfos, Anões e Orcs iniciam sua história.`
+            : `Um bando fundador de 5 humanos chegou ao ${valley.valleyName} (${valley.map.archetypeLabel}) na Era Primitiva.`,
+          { x: bundle!.village.centerX, y: bundle!.village.centerY }
+        );
+      }
+    }
+  );
 
   return world;
 }
@@ -745,6 +768,12 @@ export function pushWorldEvent(
   if (world.events.length > 100) {
     world.events = trimWorldEvents(world.events, 95);
   }
+  recordBackstageAttachment('world.events', message, {
+    actorId: target?.agentId,
+    targetId: target?.structureId,
+    data: { type, ...(isMilestone ? { isMilestone: true } : {}) },
+    time: world.time,
+  });
   classifyAndRecordWorldRumor(world, type, message, target);
 }
 
@@ -1552,6 +1581,11 @@ function tryAssignBuilding(
     }
 
     village.wood -= actualWoodCost;
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', actualWoodCost, 'build_house', {
+      villageId: village.id,
+      entityId: agent.id,
+      time: world.time,
+    });
     clearNaturalObstaclesInFootprint(world, site.x, site.y, 'house', village);
     const houseNum = village.nextHouseNumber++;
     const style = pickHouseStyle(houseNum - 1);
@@ -1615,6 +1649,11 @@ function tryAssignBuilding(
       initialProgress = 18;
     }
     village.wood -= cost;
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', cost, 'upgrade_house_lv2', {
+      villageId: village.id,
+      entityId: agent.id,
+      time: world.time,
+    });
     upgradeCandidate.upgrading = true;
     upgradeCandidate.complete = false;
     upgradeCandidate.targetLevel = 2;
@@ -1661,6 +1700,11 @@ function tryAssignBuilding(
       initialProgress = 16;
     }
     village.wood -= cost;
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', cost, 'build_water_well', {
+      villageId: village.id,
+      entityId: agent.id,
+      time: world.time,
+    });
     clearNaturalObstaclesInFootprint(world, wellSite.x, wellSite.y, 'water_well', village);
     const newWell: Structure = {
       id: `str_${world.nextId++}`,
@@ -1717,6 +1761,11 @@ function tryAssignBuilding(
       initialProgress = 16;
     }
     village.wood -= cost;
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', cost, 'build_market_stall', {
+      villageId: village.id,
+      entityId: agent.id,
+      time: world.time,
+    });
     clearNaturalObstaclesInFootprint(world, marketSite.x, marketSite.y, 'market_stall', village);
     const newStall: Structure = {
       id: `str_${world.nextId++}`,
@@ -1773,6 +1822,11 @@ function tryAssignBuilding(
     );
     if (!forgeSite) return false;
     village.wood -= FORGE_LV1_WOOD_COST;
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', FORGE_LV1_WOOD_COST, 'build_forge_lv1', {
+      villageId: village.id,
+      entityId: agent.id,
+      time: world.time,
+    });
     consumeVillageMaterials(village, STRUCTURE_ECONOMY_COSTS.blacksmith_forge_lv1.materials);
     clearNaturalObstaclesInFootprint(world, forgeSite.x, forgeSite.y, 'blacksmith_forge', village);
     const newForge: Structure = {
@@ -1817,6 +1871,11 @@ function tryAssignBuilding(
   const startUpgradeForgeLv2 = (): boolean => {
     if (!canUpgradeForgeLv2 || !existingForge) return false;
     village.wood -= FORGE_LV2_WOOD_COST;
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', FORGE_LV2_WOOD_COST, 'upgrade_forge_lv2', {
+      villageId: village.id,
+      entityId: agent.id,
+      time: world.time,
+    });
     consumeVillageMaterials(village, STRUCTURE_ECONOMY_COSTS.blacksmith_forge_lv2.materials);
     existingForge.upgrading = true;
     existingForge.complete = false;
@@ -1853,6 +1912,11 @@ function tryAssignBuilding(
     );
     if (!guildSite) return false;
     village.wood -= GUILD_LV1_WOOD_COST;
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', GUILD_LV1_WOOD_COST, 'build_guild_lv1', {
+      villageId: village.id,
+      entityId: agent.id,
+      time: world.time,
+    });
     consumeVillageMaterials(village, STRUCTURE_ECONOMY_COSTS.adventurer_guild_lv1.materials);
     clearNaturalObstaclesInFootprint(world, guildSite.x, guildSite.y, 'adventurer_guild', village);
     const newGuild: Structure = {
@@ -1899,6 +1963,11 @@ function tryAssignBuilding(
   const startUpgradeGuildLv2 = (): boolean => {
     if (!canUpgradeGuildLv2 || !existingGuild) return false;
     village.wood -= GUILD_LV2_WOOD_COST;
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', GUILD_LV2_WOOD_COST, 'upgrade_guild_lv2', {
+      villageId: village.id,
+      entityId: agent.id,
+      time: world.time,
+    });
     consumeVillageMaterials(village, STRUCTURE_ECONOMY_COSTS.adventurer_guild_lv2.materials);
     existingGuild.upgrading = true;
     existingGuild.complete = false;
@@ -2162,6 +2231,11 @@ function tryAssignBuilding(
       initialProgress = 18;
     }
     village.wood -= cost;
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', cost, 'upgrade_house_lv3', {
+      villageId: village.id,
+      entityId: agent.id,
+      time: world.time,
+    });
     stoneUpgradeCandidate.upgrading = true;
     stoneUpgradeCandidate.complete = false;
     stoneUpgradeCandidate.targetLevel = 3;
@@ -2286,7 +2360,13 @@ function performCampLongRestMeal(world: WorldState, agent: Agent): void {
   if (agent.needs.hunger < 28 && agent.needs.health > 82) return;
 
   if (agent.carryingFood > 0 && agent.carryingMeat) {
-    agent.carryingFood = Math.max(0, agent.carryingFood - 1);
+    const prevCF = agent.carryingFood;
+    agent.carryingFood = Math.max(0, prevCF - 1);
+    recordLedgerFlow('food', 'consumed', 'agent_carry', 'external', prevCF - agent.carryingFood, 'camp_meal_meat', {
+      entityId: agent.id,
+      villageId: agent.villageId,
+      time: world.time,
+    });
     if (agent.carryingFood === 0) agent.carryingMeat = false;
     agent.activeCamp.cookedMeal = true;
     agent.needs.hunger = Math.max(0, agent.needs.hunger - 60);
@@ -2322,7 +2402,13 @@ function performCampLongRestMeal(world: WorldState, agent: Agent): void {
   }
 
   if (agent.carryingFood > 0) {
-    agent.carryingFood = Math.max(0, agent.carryingFood - 1);
+    const prevCF = agent.carryingFood;
+    agent.carryingFood = Math.max(0, prevCF - 1);
+    recordLedgerFlow('food', 'consumed', 'agent_carry', 'external', prevCF - agent.carryingFood, 'camp_meal_simple', {
+      entityId: agent.id,
+      villageId: agent.villageId,
+      time: world.time,
+    });
     agent.activeCamp.cookedMeal = true;
     agent.needs.hunger = Math.max(0, agent.needs.hunger - 45);
     agent.needs.health = Math.min(100, agent.needs.health + 8);
@@ -4314,35 +4400,48 @@ function updateAgent(
         y: agent.y,
       });
       const cause = agent.downedByLabel || 'ferimentos graves';
-      addDiaryEntry(
-        agent,
-        world.time,
-        `Não resistiu aos ferimentos após cair diante de ${cause}.`,
-        'loss'
-      );
-      notifyProtagonistEvent(
-        world,
-        agent,
-        'death',
-        `${agent.name} sucumbiu aos ferimentos (${cause}).`
-      );
-      handleAgentLoss(
-        agent,
-        world,
-        (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
-        { deathCause: 'downed', rng }
-      );
-      handleGuildPartyMemberLoss(world, agent.id, cause, (type, msg, target) =>
-        pushWorldEvent(world, type, msg, target)
-      );
-      updateVillageProfessions(world, (type, msg, target) =>
-        pushWorldEvent(world, type, msg, target)
-      );
-      pushWorldEvent(
-        world,
-        'death',
-        `${agent.name} sucumbiu aos ferimentos (${cause}).`,
-        { agentId: agent.id, x: agent.x, y: agent.y }
+      withBackstageCause(
+        'combat',
+        'agent_died_downed',
+        {
+          actorId: agent.id,
+          villageId: agent.villageId,
+          time: world.time,
+          summary: `${agent.name} sucumbiu aos ferimentos (${cause})`,
+          data: { cause },
+        },
+        () => {
+          addDiaryEntry(
+            agent,
+            world.time,
+            `Não resistiu aos ferimentos após cair diante de ${cause}.`,
+            'loss'
+          );
+          notifyProtagonistEvent(
+            world,
+            agent,
+            'death',
+            `${agent.name} sucumbiu aos ferimentos (${cause}).`
+          );
+          handleAgentLoss(
+            agent,
+            world,
+            (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+            { deathCause: 'downed', rng }
+          );
+          handleGuildPartyMemberLoss(world, agent.id, cause, (type, msg, target) =>
+            pushWorldEvent(world, type, msg, target)
+          );
+          updateVillageProfessions(world, (type, msg, target) =>
+            pushWorldEvent(world, type, msg, target)
+          );
+          pushWorldEvent(
+            world,
+            'death',
+            `${agent.name} sucumbiu aos ferimentos (${cause}).`,
+            { agentId: agent.id, x: agent.x, y: agent.y }
+          );
+        }
       );
       return;
     }
@@ -4382,53 +4481,67 @@ function updateAgent(
   if (newStage !== agent.lifeStage) {
     const prevStage = agent.lifeStage;
     agent.lifeStage = newStage;
-    if (prevStage === 'child' && newStage === 'youth') {
-      agent.maxHp = computeAgentMaxHp(agent);
-      syncAgentHpFromHealthPct(agent);
-      addDiaryEntry(
-        agent,
-        world.time,
-        'Cresceu e tornou-se um jovem aprendiz da aldeia.',
-        'milestone'
-      );
-    } else if ((prevStage === 'child' || prevStage === 'youth') && newStage === 'adult') {
-      agent.stats.vig = Math.min(10, agent.stats.vig + 1);
-      agent.stats.cor = Math.min(10, agent.stats.cor + 1);
-      agent.maxHp = computeAgentMaxHp(agent);
-      syncAgentHpFromHealthPct(agent);
-      agent.coins = (agent.coins ?? 0) + COMING_OF_AGE_COINS;
-      if (agent.gender === 'male' && agent.appearance.beardStyle === 'none') {
-        const beardRng = createRng(
-          (world.seed ^ (agent.id.length * 2654435761) ^ Math.floor(world.time.totalDays * 97)) >>> 0
-        );
-        agent.appearance.beardStyle = rollAdultBeardStyle(agent.appearance.hairStyle, beardRng);
+    withBackstageCause(
+      'social',
+      'life_stage_transition',
+      {
+        actorId: agent.id,
+        villageId: agent.villageId,
+        time: world.time,
+        summary: `${agent.name}: ${prevStage} → ${newStage}`,
+        data: { prevStage, newStage, age: Math.floor(agent.age) },
+      },
+      () => {
+        if (prevStage === 'child' && newStage === 'youth') {
+          agent.maxHp = computeAgentMaxHp(agent);
+          syncAgentHpFromHealthPct(agent);
+          addDiaryEntry(
+            agent,
+            world.time,
+            'Cresceu e tornou-se um jovem aprendiz da aldeia.',
+            'milestone'
+          );
+        } else if ((prevStage === 'child' || prevStage === 'youth') && newStage === 'adult') {
+          agent.stats.vig = Math.min(10, agent.stats.vig + 1);
+          agent.stats.cor = Math.min(10, agent.stats.cor + 1);
+          agent.maxHp = computeAgentMaxHp(agent);
+          syncAgentHpFromHealthPct(agent);
+          agent.coins = (agent.coins ?? 0) + COMING_OF_AGE_COINS;
+          recordCoinDelta('lifecycle_spawn', COMING_OF_AGE_COINS);
+          if (agent.gender === 'male' && agent.appearance.beardStyle === 'none') {
+            const beardRng = createRng(
+              (world.seed ^ (agent.id.length * 2654435761) ^ Math.floor(world.time.totalDays * 97)) >>> 0
+            );
+            agent.appearance.beardStyle = rollAdultBeardStyle(agent.appearance.hairStyle, beardRng);
+          }
+          ensureAgentEquipment(agent);
+          assignOrSwitchProfession(agent, world, 'coming_of_age', (type, msg, target) =>
+            pushWorldEvent(world, type, msg, target)
+          );
+          triggerVillageRite(
+            world,
+            getAgentVillage(world, agent),
+            'coming_of_age',
+            `Maioridade de ${agent.name}`
+          );
+        } else if (newStage === 'elder') {
+          agent.appearance.hairColor = ELDER_SILVER_HAIR;
+          agent.maxHp = computeAgentMaxHp(agent);
+          agent.hp = Math.min(agent.maxHp, agent.hp);
+          syncAgentHealthPct(agent);
+          if (agent.profession === 'Caçador') {
+            assignOrSwitchProfession(agent, world, 'retirement', (type, msg, target) =>
+              pushWorldEvent(world, type, msg, target)
+            );
+          }
+          if (agent.guildMember) {
+            handleGuildPartyMemberLoss(world, agent.id, 'aposentadoria', (type, msg, target) =>
+              pushWorldEvent(world, type, msg, target)
+            );
+          }
+        }
       }
-      ensureAgentEquipment(agent);
-      assignOrSwitchProfession(agent, world, 'coming_of_age', (type, msg, target) =>
-        pushWorldEvent(world, type, msg, target)
-      );
-      triggerVillageRite(
-        world,
-        getAgentVillage(world, agent),
-        'coming_of_age',
-        `Maioridade de ${agent.name}`
-      );
-    } else if (newStage === 'elder') {
-      agent.appearance.hairColor = ELDER_SILVER_HAIR;
-      agent.maxHp = computeAgentMaxHp(agent);
-      agent.hp = Math.min(agent.maxHp, agent.hp);
-      syncAgentHealthPct(agent);
-      if (agent.profession === 'Caçador') {
-        assignOrSwitchProfession(agent, world, 'retirement', (type, msg, target) =>
-          pushWorldEvent(world, type, msg, target)
-        );
-      }
-      if (agent.guildMember) {
-        handleGuildPartyMemberLoss(world, agent.id, 'aposentadoria', (type, msg, target) =>
-          pushWorldEvent(world, type, msg, target)
-        );
-      }
-    }
+    );
   }
 
   // Pensamento vivo, falas contextuais, rotina/hobbies v0.29.1 e marcos v0.29.2 (sub-RNG isolado)
@@ -4547,7 +4660,18 @@ function updateAgent(
 
   // Humor RimWorld, inspirações e colapsos leves (com proteção para Dias 1–7 e <= 6 vivos)
   stepAgentMoodAndMentalBreak(agent, world, simDt, rng, aliveHumansCount, (type, msg, target) =>
-    pushWorldEvent(world, type, msg, target)
+    withBackstageCause(
+      'social',
+      'mood_or_mental_event',
+      {
+        actorId: agent.id,
+        villageId: agent.villageId,
+        time: world.time,
+        summary: msg,
+        data: { eventType: type },
+      },
+      () => pushWorldEvent(world, type, msg, target)
+    )
   );
 
   // Morte por velhice ou fome extrema — dispara Luto nos entes queridos, sucessão de clã e reposição de vagas
@@ -4563,35 +4687,48 @@ function updateAgent(
     });
     agent.vx = 0;
     agent.vy = 0;
-    addDiaryEntry(
-      agent,
-      world.time,
-      `Partiu em paz após uma longa vida aos ${Math.floor(agent.age)} anos.`,
-      'loss'
-    );
-    notifyProtagonistEvent(
-      world,
-      agent,
-      'death',
-      `${agent.name} descansou em paz aos ${Math.floor(agent.age)} anos.`
-    );
-    handleAgentLoss(
-      agent,
-      world,
-      (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
-      { deathCause: 'natural', rng }
-    );
-    handleGuildPartyMemberLoss(world, agent.id, 'velhice', (type, msg, target) =>
-      pushWorldEvent(world, type, msg, target)
-    );
-    updateVillageProfessions(world, (type, msg, target) =>
-      pushWorldEvent(world, type, msg, target)
-    );
-    pushWorldEvent(
-      world,
-      'death',
-      `${agent.name} descansou em paz aos ${Math.floor(agent.age)} anos.`,
-      { agentId: agent.id, x: agent.x, y: agent.y }
+    withBackstageCause(
+      'social',
+      'agent_died_old_age',
+      {
+        actorId: agent.id,
+        villageId: agent.villageId,
+        time: world.time,
+        summary: `${agent.name} descansou em paz aos ${Math.floor(agent.age)} anos`,
+        data: { age: Math.floor(agent.age) },
+      },
+      () => {
+        addDiaryEntry(
+          agent,
+          world.time,
+          `Partiu em paz após uma longa vida aos ${Math.floor(agent.age)} anos.`,
+          'loss'
+        );
+        notifyProtagonistEvent(
+          world,
+          agent,
+          'death',
+          `${agent.name} descansou em paz aos ${Math.floor(agent.age)} anos.`
+        );
+        handleAgentLoss(
+          agent,
+          world,
+          (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+          { deathCause: 'natural', rng }
+        );
+        handleGuildPartyMemberLoss(world, agent.id, 'velhice', (type, msg, target) =>
+          pushWorldEvent(world, type, msg, target)
+        );
+        updateVillageProfessions(world, (type, msg, target) =>
+          pushWorldEvent(world, type, msg, target)
+        );
+        pushWorldEvent(
+          world,
+          'death',
+          `${agent.name} descansou em paz aos ${Math.floor(agent.age)} anos.`,
+          { agentId: agent.id, x: agent.x, y: agent.y }
+        );
+      }
     );
     return;
   }
@@ -4633,43 +4770,56 @@ function updateAgent(
     });
     agent.vx = 0;
     agent.vy = 0;
-    addDiaryEntry(
-      agent,
-      world.time,
-      `${diaryCause} aos ${Math.floor(agent.age)} anos.`,
-      'loss'
-    );
-    notifyProtagonistEvent(
-      world,
-      agent,
-      'death',
-      `${agent.name} faleceu de ${deathCause} aos ${Math.floor(agent.age)} anos.`
-    );
-    handleAgentLoss(
-      agent,
-      world,
-      (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+    withBackstageCause(
+      condKind ? 'medicine' : 'social',
+      isStarvation ? 'agent_died_starvation' : 'agent_died_illness',
       {
-        deathCause:
-          condKind === 'wound_severe'
-            ? 'downed'
-            : isStarvation
-              ? 'starvation'
-              : 'disease',
-        rng,
+        actorId: agent.id,
+        villageId: agent.villageId,
+        time: world.time,
+        summary: `${agent.name} faleceu de ${deathCause} aos ${Math.floor(agent.age)} anos`,
+        data: { deathCause, condKind: condKind ?? null },
+      },
+      () => {
+        addDiaryEntry(
+          agent,
+          world.time,
+          `${diaryCause} aos ${Math.floor(agent.age)} anos.`,
+          'loss'
+        );
+        notifyProtagonistEvent(
+          world,
+          agent,
+          'death',
+          `${agent.name} faleceu de ${deathCause} aos ${Math.floor(agent.age)} anos.`
+        );
+        handleAgentLoss(
+          agent,
+          world,
+          (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+          {
+            deathCause:
+              condKind === 'wound_severe'
+                ? 'downed'
+                : isStarvation
+                  ? 'starvation'
+                  : 'disease',
+            rng,
+          }
+        );
+        handleGuildPartyMemberLoss(world, agent.id, deathCause, (type, msg, target) =>
+          pushWorldEvent(world, type, msg, target)
+        );
+        updateVillageProfessions(world, (type, msg, target) =>
+          pushWorldEvent(world, type, msg, target)
+        );
+        pushWorldEvent(
+          world,
+          'death',
+          `${agent.name} faleceu de ${deathCause} aos ${Math.floor(agent.age)} anos.`,
+          { agentId: agent.id, x: agent.x, y: agent.y }
+        );
       }
-    );
-    handleGuildPartyMemberLoss(world, agent.id, deathCause, (type, msg, target) =>
-      pushWorldEvent(world, type, msg, target)
-    );
-    updateVillageProfessions(world, (type, msg, target) =>
-      pushWorldEvent(world, type, msg, target)
-    );
-    pushWorldEvent(
-      world,
-      'death',
-      `${agent.name} faleceu de ${deathCause} aos ${Math.floor(agent.age)} anos.`,
-      { agentId: agent.id, x: agent.x, y: agent.y }
     );
     return;
   }
@@ -4811,11 +4961,17 @@ function updateAgent(
               ? targetStruct
               : getCompletedMarketStall(world, eatingVillage.id);
           if (agent.carryingFood > 0) {
+            const eatAmt = Math.min(1, agent.carryingFood);
             agent.carryingFood -= 1;
             if (agent.carryingFood <= 0) {
               agent.carryingFood = 0;
               agent.carryingMeat = false;
             }
+            recordLedgerFlow('food', 'consumed', 'agent_carry', 'external', eatAmt, 'eat_carry', {
+              entityId: agent.id,
+              villageId: agent.villageId,
+              time: world.time,
+            });
             agent.heldItem = 'food';
             agent.actionLabel = 'Comendo';
             agent.actionTimer = 2.4;
@@ -4831,7 +4987,13 @@ function updateAgent(
             agent.needs.health = Math.min(100, agent.needs.health + 5);
             syncAgentHpFromHealthPct(agent);
           } else if (eatingVillage.food > 0) {
+            const eatV = Math.min(1, eatingVillage.food);
             eatingVillage.food -= 1;
+            recordLedgerFlow('food', 'consumed', 'village_stock', 'external', eatV, 'eat_village', {
+              entityId: agent.id,
+              villageId: eatingVillage.id,
+              time: world.time,
+            });
             agent.heldItem = 'food';
             agent.actionLabel =
               eatingVillage.id === village.id
@@ -5174,9 +5336,16 @@ function updateAgent(
       }
       if (agent.actionTimer <= 0) {
         if ((stall.stallPelts ?? 0) > 0 && rng() < 0.55) {
-          stall.stallPelts = Math.max(0, (stall.stallPelts ?? 0) - 1);
+          const prevSP = stall.stallPelts ?? 0;
+          stall.stallPelts = Math.max(0, prevSP - 1);
+          recordLedgerFlow('pelts', 'consumed', 'stall', 'external', prevSP - stall.stallPelts, 'stall_merchant_sell_pelt', {
+            entityId: agent.id,
+            villageId: stall.villageId,
+            time: world.time,
+          });
           stall.stallCoins = (stall.stallCoins ?? 0) + 4;
           agent.coins = (agent.coins ?? 0) + 1;
+          recordCoinDelta('stall_trade', 5);
         }
         grantMasteryXp(agent, 4, world, (t, msg, tgt) => pushWorldEvent(world, t, msg, tgt));
         tryAutonomousGearUpgrade(agent, stall, world, rng, (t, msg, tgt) =>
@@ -5219,7 +5388,13 @@ function updateAgent(
           node.amount = Math.max(0, node.amount - 1);
           node.hitFlash = 0.28;
           node.shakeTimer = 0.3;
-          agent.carryingFood += isFruitTree ? 3 : 2;
+          const forageYield = isFruitTree ? 3 : 2;
+          agent.carryingFood += forageYield;
+          recordLedgerFlow('food', 'created', 'external', 'agent_carry', forageYield, 'forage', {
+            entityId: agent.id,
+            villageId: agent.villageId,
+            time: world.time,
+          });
           if (rng() < 0.32) {
             addMaterialToBag(agent, 'fiber', 1);
           }
@@ -5277,6 +5452,11 @@ function updateAgent(
           const baseFishYield = agent.profession === 'Pescador' ? 3 : 2;
           const fishYield = isWinter ? Math.max(1, baseFishYield - 1) : baseFishYield;
           agent.carryingFood += fishYield;
+          recordLedgerFlow('food', 'created', 'external', 'agent_carry', fishYield, 'fishing', {
+            entityId: agent.id,
+            villageId: agent.villageId,
+            time: world.time,
+          });
           world.pendingSounds.push('splash');
           if (agent.profession === 'Pescador') {
             grantMasteryXp(agent, 4, world, (type, msg, target) =>
@@ -5318,6 +5498,11 @@ function updateAgent(
             const cropYield = agent.profession === 'Fazendeiro' ? 5 : 3;
             const cropKinds: Array<'wheat' | 'greens' | 'roots'> = ['wheat', 'greens', 'roots'];
             agent.carryingFood += cropYield;
+            recordLedgerFlow('food', 'created', 'external', 'agent_carry', cropYield, 'farming_harvest', {
+              entityId: agent.id,
+              villageId: agent.villageId,
+              time: world.time,
+            });
             plot.stage = world.time.season === 'Inverno' ? 'empty' : 'planted';
             plot.growth = world.time.season === 'Inverno' ? 0 : 10;
             plot.tended = 75;
@@ -5330,11 +5515,24 @@ function updateAgent(
                 pushWorldEvent(world, type, msg, target)
               );
             }
-            pushWorldEvent(
-              world,
-              'harvest',
-              `${agent.name} colheu uma safra farta na horta da aldeia.`,
-              { agentId: agent.id, x: plot.x, y: plot.y }
+            withBackstageCause(
+              'economy',
+              'farming_harvest',
+              {
+                actorId: agent.id,
+                villageId: agent.villageId,
+                time: world.time,
+                summary: `${agent.name} colheu safra (${cropYield} comida)`,
+                data: { cropYield, profession: agent.profession },
+              },
+              () => {
+                pushWorldEvent(
+                  world,
+                  'harvest',
+                  `${agent.name} colheu uma safra farta na horta da aldeia.`,
+                  { agentId: agent.id, x: plot.x, y: plot.y }
+                );
+              }
             );
             chooseNextAction(world, agent, rng);
           } else if (plot.stage === 'empty') {
@@ -5456,7 +5654,13 @@ function updateAgent(
 
           if (needsNaturalMed && hasMedicine && hut) {
             // Medicina Natural (Botica): cura doenças/ferimentos graves e restaura bastante HP (sem exigir Afinidade Mágica)
-            hut.medicineStock = Math.max(0, (hut.medicineStock ?? 0) - 1);
+            const prevMed = hut.medicineStock ?? 0;
+            hut.medicineStock = Math.max(0, prevMed - 1);
+            recordLedgerFlow('medicine', 'consumed', 'apothecary', 'external', prevMed - hut.medicineStock, 'heal_use_medicine', {
+              entityId: patient.id,
+              villageId: hut.villageId,
+              time: world.time,
+            });
             if (patient.condition) {
               patient.condition = null;
               addMoodMemory(patient, 'recovered_illness', world.time.totalDays);
@@ -5548,6 +5752,11 @@ function updateAgent(
           tree.hitFlash = 0.34;
           tree.shakeTimer = 0.36;
           agent.carryingWood += woodYield;
+          recordLedgerFlow('wood', 'created', 'external', 'agent_carry', woodYield, 'chop_wood', {
+            entityId: agent.id,
+            villageId: agent.villageId,
+            time: world.time,
+          });
           const chopBiome = getChunkBiomeAt(tree.x, tree.y, world.map)?.theme;
           if (getBiomeTier(chopBiome) >= 2 && rng() < 0.45) {
             addMaterialToBag(agent, 'hardwood', 1);
@@ -5747,8 +5956,18 @@ function updateAgent(
           const meatYield = getSeasonalMeatYield(prey.species, world.time.season) + huntBonus;
           const peltYield = getAnimalPeltYield(prey.species, huntBonus);
           agent.carryingFood += meatYield;
+          recordLedgerFlow('food', 'created', 'external', 'agent_carry', meatYield, 'hunt', {
+            entityId: agent.id,
+            villageId: agent.villageId,
+            time: world.time,
+          });
           if (peltYield > 0) {
             agent.carryingPelts = (agent.carryingPelts ?? 0) + peltYield;
+            recordLedgerFlow('pelts', 'created', 'external', 'agent_carry', peltYield, 'hunt', {
+              entityId: agent.id,
+              villageId: agent.villageId,
+              time: world.time,
+            });
           }
           agent.carryingMeat = true;
           world.pendingSounds.push('hunt');
@@ -5765,40 +5984,54 @@ function updateAgent(
           );
 
           // Troféu raro ao abater um javali bravo ou urso feroz
-          ensureAgentEquipment(agent);
-          if (
-            (prey.species === 'boar' || prey.species === 'bear') &&
-            agent.equipment &&
-            !agent.equipment.specialItem &&
-            rng() < (prey.species === 'bear' ? 0.16 : 0.08)
-          ) {
-            const trophy = rollSpecialItem(world, rng);
-            agent.equipment.specialItem = trophy;
-            if (trophy.weaponKind && !isRangedHunt) {
-              agent.equipment.weaponKind = trophy.weaponKind;
-            }
-            if (trophy.effect === 'thorns' && !isRangedHunt) {
-              agent.equipment.hasShield = true;
-            }
-            addDiaryEntry(
-              agent,
-              world.time,
-              `Encontrou a relíquia ${trophy.name} após abater um ${stats.label} feroz.`,
-              'milestone'
-            );
-            notifyProtagonistEvent(
-              world,
-              agent,
-              'milestone',
-              `${agent.name} conquistou a relíquia ${trophy.name}!`
-            );
-          }
+          withBackstageCause(
+            'fauna',
+            'hunt_kill',
+            {
+              actorId: agent.id,
+              targetId: prey.id,
+              villageId: agent.villageId,
+              time: world.time,
+              summary: `${agent.name} caçou um ${stats.label} (+${meatYield} carne, +${peltYield} peles)`,
+              data: { species: prey.species, meatYield, peltYield, ranged: isRangedHunt },
+            },
+            () => {
+              ensureAgentEquipment(agent);
+              if (
+                (prey.species === 'boar' || prey.species === 'bear') &&
+                agent.equipment &&
+                !agent.equipment.specialItem &&
+                rng() < (prey.species === 'bear' ? 0.16 : 0.08)
+              ) {
+                const trophy = rollSpecialItem(world, rng);
+                agent.equipment.specialItem = trophy;
+                if (trophy.weaponKind && !isRangedHunt) {
+                  agent.equipment.weaponKind = trophy.weaponKind;
+                }
+                if (trophy.effect === 'thorns' && !isRangedHunt) {
+                  agent.equipment.hasShield = true;
+                }
+                addDiaryEntry(
+                  agent,
+                  world.time,
+                  `Encontrou a relíquia ${trophy.name} após abater um ${stats.label} feroz.`,
+                  'milestone'
+                );
+                notifyProtagonistEvent(
+                  world,
+                  agent,
+                  'milestone',
+                  `${agent.name} conquistou a relíquia ${trophy.name}!`
+                );
+              }
 
-          pushWorldEvent(
-            world,
-            'hunt',
-            `${agent.name} caçou um ${stats.label} e trouxe carne (+${meatYield}) e peles (+${peltYield}) para o bando.`,
-            { agentId: agent.id, x: agent.x, y: agent.y }
+              pushWorldEvent(
+                world,
+                'hunt',
+                `${agent.name} caçou um ${stats.label} e trouxe carne (+${meatYield}) e peles (+${peltYield}) para o bando.`,
+                { agentId: agent.id, x: agent.x, y: agent.y }
+              );
+            }
           );
           chooseNextAction(world, agent, rng);
         }
@@ -6159,247 +6392,273 @@ function updateAgent(
           structure.upgrading = false;
           structure.buildProgress = 100;
 
-          if (agent.profession === 'Construtor') {
-            grantMasteryXp(agent, 18, world, (type, msg, target) =>
-              pushWorldEvent(world, type, msg, target)
-            );
-          }
-
-          if (structure.kind === 'house') {
-            structure.level = structure.targetLevel;
-            structure.capacity =
-              structure.level >= 3
-                ? STONE_HOUSE_CAPACITY
-                : structure.level === 2
-                  ? HOUSE_CAPACITY
-                  : HUT_CAPACITY;
-            if (structure.level >= 2) {
-              assignHouseBackyardKind(structure);
-            }
-
-            const structVillage =
-              world.villages.find((v) => v.id === structure.villageId) ??
-              getAgentVillage(world, agent);
-            if (wasUpgrade && structure.level >= 3) {
-              const numMatch = structure.name.match(/\d+/);
-              const num = numMatch ? numMatch[0] : '';
-              structure.name = num ? `Casa de Pedra ${num}` : 'Casa de Pedra';
-              addDiaryEntry(
-                agent,
-                world.time,
-                `Ergueu as paredes de pedra de ${structure.name}, ampliando a moradia.`,
-                'milestone'
-              );
-              pushVillageHistory(
-                structVillage,
-                `Ano ${world.time.year}: ${structure.name} reformada em pedra por ${agent.name}.`
-              );
-            } else if (wasUpgrade && structure.level === 2) {
-              const numMatch = structure.name.match(/\d+/);
-              const num = numMatch ? numMatch[0] : '';
-              structure.name = num ? `Casa de Madeira ${num}` : 'Casa de Madeira';
-              if (!world.discoveries.agriculture) {
-                world.eraLabel = 'Aldeia de Madeira';
+          withBackstageCause(
+            'economy',
+            wasUpgrade ? 'structure_upgraded' : 'structure_completed',
+            {
+              actorId: agent.id,
+              targetId: structure.id,
+              villageId: structure.villageId,
+              time: world.time,
+              summary: `${structure.name} (${structure.kind}) ${wasUpgrade ? 'reformada' : 'concluída'} por ${agent.name}`,
+              data: { kind: structure.kind, level: structure.targetLevel, wasUpgrade },
+            },
+            () => {
+              if (agent.profession === 'Construtor') {
+                grantMasteryXp(agent, 18, world, (type, msg, target) =>
+                  pushWorldEvent(world, type, msg, target)
+                );
               }
-              addDiaryEntry(
-                agent,
-                world.time,
-                `Concluiu a reforma de ${structure.name} para madeira firme.`,
-                'milestone'
-              );
-              pushVillageHistory(
-                structVillage,
-                `Ano ${world.time.year}: ${structure.name} reformada em madeira por ${agent.name}.`
-              );
-            } else {
-              if (structure.level === 2 && !world.discoveries.agriculture) {
-                world.eraLabel = 'Aldeia de Madeira';
-              }
-              addDiaryEntry(
-                agent,
-                world.time,
-                `Ergueu ${structure.name} para abrigar os moradores da aldeia.`,
-                'milestone'
-              );
-              pushVillageHistory(
-                structVillage,
-                `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
-              );
-            }
 
-            assignHomelessToHouse(world, structure);
-          } else if (structure.kind === 'water_well') {
-            const structVillage =
-              world.villages.find((v) => v.id === structure.villageId) ??
-              getAgentVillage(world, agent);
-            addDiaryEntry(
-              agent,
-              world.time,
-              `Concluiu o ${structure.name}, trazendo água fresca e vigor às hortas.`,
-              'milestone'
-            );
-            pushVillageHistory(
-              structVillage,
-              `Ano ${world.time.year}: ${structure.name} concluído por ${agent.name}.`
-            );
-          } else if (structure.kind === 'market_stall') {
-            const structVillage =
-              world.villages.find((v) => v.id === structure.villageId) ??
-              getAgentVillage(world, agent);
-            initializeMarketStallInventory(structure, world, rng);
-            addDiaryEntry(
-              agent,
-              world.time,
-              `Inaugurou a ${structure.name}, abrindo o comércio na praça da aldeia.`,
-              'milestone'
-            );
-            pushVillageHistory(
-              structVillage,
-              `Ano ${world.time.year}: ${structure.name} inaugurada por ${agent.name}.`
-            );
-            updateVillageProfessions(world, (type, msg, target) =>
-              pushWorldEvent(world, type, msg, target)
-            );
-          } else if (structure.kind === 'blacksmith_forge') {
-            const structVillage =
-              world.villages.find((v) => v.id === structure.villageId) ??
-              getAgentVillage(world, agent);
-            structure.level = structure.targetLevel;
-            if (wasUpgrade && structure.level >= 2) {
-              structure.name = 'Forja Rúnica';
-              addDiaryEntry(
-                agent,
-                world.time,
-                `Ampliou a forja da aldeia em uma ${structure.name} capaz de trabalhar aço e cristal arcano.`,
-                'milestone'
-              );
-              pushVillageHistory(
-                structVillage,
-                `Ano ${world.time.year}: ${structure.name} (Nv.2) concluída por ${agent.name}.`
-              );
-              pushWorldEvent(
-                world,
-                'construction',
-                `${structure.name} (Nv.2) foi concluída por ${agent.name}!`,
-                { structureId: structure.id, x: structure.x, y: structure.y }
-              );
-            } else {
-              addDiaryEntry(
-                agent,
-                world.time,
-                `Ergueu a ${structure.name}, inaugurando o ofício de Ferreiro na aldeia.`,
-                'milestone'
-              );
-              pushVillageHistory(
-                structVillage,
-                `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
-              );
-              pushWorldEvent(
-                world,
-                'construction',
-                `${structure.name} foi concluída por ${agent.name}!`,
-                { structureId: structure.id, x: structure.x, y: structure.y }
-              );
+              if (structure.kind === 'house') {
+                structure.level = structure.targetLevel;
+                structure.capacity =
+                  structure.level >= 3
+                    ? STONE_HOUSE_CAPACITY
+                    : structure.level === 2
+                      ? HOUSE_CAPACITY
+                      : HUT_CAPACITY;
+                if (structure.level >= 2) {
+                  assignHouseBackyardKind(structure);
+                }
+
+                const structVillage =
+                  world.villages.find((v) => v.id === structure.villageId) ??
+                  getAgentVillage(world, agent);
+                if (wasUpgrade && structure.level >= 3) {
+                  const numMatch = structure.name.match(/\d+/);
+                  const num = numMatch ? numMatch[0] : '';
+                  structure.name = num ? `Casa de Pedra ${num}` : 'Casa de Pedra';
+                  addDiaryEntry(
+                    agent,
+                    world.time,
+                    `Ergueu as paredes de pedra de ${structure.name}, ampliando a moradia.`,
+                    'milestone'
+                  );
+                  pushVillageHistory(
+                    structVillage,
+                    `Ano ${world.time.year}: ${structure.name} reformada em pedra por ${agent.name}.`
+                  );
+                } else if (wasUpgrade && structure.level === 2) {
+                  const numMatch = structure.name.match(/\d+/);
+                  const num = numMatch ? numMatch[0] : '';
+                  structure.name = num ? `Casa de Madeira ${num}` : 'Casa de Madeira';
+                  if (!world.discoveries.agriculture) {
+                    world.eraLabel = 'Aldeia de Madeira';
+                  }
+                  addDiaryEntry(
+                    agent,
+                    world.time,
+                    `Concluiu a reforma de ${structure.name} para madeira firme.`,
+                    'milestone'
+                  );
+                  pushVillageHistory(
+                    structVillage,
+                    `Ano ${world.time.year}: ${structure.name} reformada em madeira por ${agent.name}.`
+                  );
+                } else {
+                  if (structure.level === 2 && !world.discoveries.agriculture) {
+                    world.eraLabel = 'Aldeia de Madeira';
+                  }
+                  addDiaryEntry(
+                    agent,
+                    world.time,
+                    `Ergueu ${structure.name} para abrigar os moradores da aldeia.`,
+                    'milestone'
+                  );
+                  pushVillageHistory(
+                    structVillage,
+                    `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
+                  );
+                }
+
+                assignHomelessToHouse(world, structure);
+              } else if (structure.kind === 'water_well') {
+                const structVillage =
+                  world.villages.find((v) => v.id === structure.villageId) ??
+                  getAgentVillage(world, agent);
+                addDiaryEntry(
+                  agent,
+                  world.time,
+                  `Concluiu o ${structure.name}, trazendo água fresca e vigor às hortas.`,
+                  'milestone'
+                );
+                pushVillageHistory(
+                  structVillage,
+                  `Ano ${world.time.year}: ${structure.name} concluído por ${agent.name}.`
+                );
+              } else if (structure.kind === 'market_stall') {
+                const structVillage =
+                  world.villages.find((v) => v.id === structure.villageId) ??
+                  getAgentVillage(world, agent);
+                initializeMarketStallInventory(structure, world, rng);
+                addDiaryEntry(
+                  agent,
+                  world.time,
+                  `Inaugurou a ${structure.name}, abrindo o comércio na praça da aldeia.`,
+                  'milestone'
+                );
+                pushVillageHistory(
+                  structVillage,
+                  `Ano ${world.time.year}: ${structure.name} inaugurada por ${agent.name}.`
+                );
+                updateVillageProfessions(world, (type, msg, target) =>
+                  pushWorldEvent(world, type, msg, target)
+                );
+              } else if (structure.kind === 'blacksmith_forge') {
+                const structVillage =
+                  world.villages.find((v) => v.id === structure.villageId) ??
+                  getAgentVillage(world, agent);
+                structure.level = structure.targetLevel;
+                if (wasUpgrade && structure.level >= 2) {
+                  structure.name = 'Forja Rúnica';
+                  addDiaryEntry(
+                    agent,
+                    world.time,
+                    `Ampliou a forja da aldeia em uma ${structure.name} capaz de trabalhar aço e cristal arcano.`,
+                    'milestone'
+                  );
+                  pushVillageHistory(
+                    structVillage,
+                    `Ano ${world.time.year}: ${structure.name} (Nv.2) concluída por ${agent.name}.`
+                  );
+                  pushWorldEvent(
+                    world,
+                    'construction',
+                    `${structure.name} (Nv.2) foi concluída por ${agent.name}!`,
+                    { structureId: structure.id, x: structure.x, y: structure.y }
+                  );
+                } else {
+                  addDiaryEntry(
+                    agent,
+                    world.time,
+                    `Ergueu a ${structure.name}, inaugurando o ofício de Ferreiro na aldeia.`,
+                    'milestone'
+                  );
+                  pushVillageHistory(
+                    structVillage,
+                    `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
+                  );
+                  pushWorldEvent(
+                    world,
+                    'construction',
+                    `${structure.name} foi concluída por ${agent.name}!`,
+                    { structureId: structure.id, x: structure.x, y: structure.y }
+                  );
+                }
+                updateVillageProfessions(world, (type, msg, target) =>
+                  pushWorldEvent(world, type, msg, target)
+                );
+              } else if (structure.kind === 'adventurer_guild') {
+                const structVillage =
+                  world.villages.find((v) => v.id === structure.villageId) ??
+                  getAgentVillage(world, agent);
+                structure.level = structure.targetLevel;
+                structure.guildVault = structure.guildVault ?? [];
+                structure.guildVaultRelics = structure.guildVaultRelics ?? [];
+                if (wasUpgrade && structure.level >= 2) {
+                  structure.name = 'Salão da Guilda';
+                  addDiaryEntry(
+                    agent,
+                    world.time,
+                    `Ampliou a guilda da aldeia para o imponente ${structure.name} (Nv.2)!`,
+                    'milestone'
+                  );
+                  pushVillageHistory(
+                    structVillage,
+                    `Ano ${world.time.year}: ${structure.name} (Nv.2) concluído por ${agent.name}.`
+                  );
+                  pushWorldEvent(
+                    world,
+                    'guild',
+                    `${structure.name} (Nv.2) foi concluído por ${agent.name}!`,
+                    { structureId: structure.id, x: structure.x, y: structure.y }
+                  );
+                } else {
+                  addDiaryEntry(
+                    agent,
+                    world.time,
+                    `Fundou a ${structure.name}, abrindo missões e expedições organizadas.`,
+                    'milestone'
+                  );
+                  pushVillageHistory(
+                    structVillage,
+                    `Ano ${world.time.year}: ${structure.name} inaugurada por ${agent.name}.`
+                  );
+                  pushWorldEvent(
+                    world,
+                    'guild',
+                    `${structure.name} foi inaugurada por ${agent.name}!`,
+                    { structureId: structure.id, x: structure.x, y: structure.y }
+                  );
+                }
+                syncVillageGuildMembership(world);
+                refreshGuildQuestBoard(world, rng, (t, msg, tgt) => pushWorldEvent(world, t, msg, tgt));
+              } else if (structure.kind === 'watchtower_wood') {
+                const structVillage =
+                  world.villages.find((v) => v.id === structure.villageId) ??
+                  getAgentVillage(world, agent);
+                addDiaryEntry(
+                  agent,
+                  world.time,
+                  `Concluiu a ${structure.name}, fortalecendo a vigilância do perímetro.`,
+                  'milestone'
+                );
+                pushVillageHistory(
+                  structVillage,
+                  `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
+                );
+                assignOrRotateWatchtowerGuards(world);
+              } else if (structure.kind === 'herbalist_hut') {
+                const structVillage =
+                  world.villages.find((v) => v.id === structure.villageId) ??
+                  getAgentVillage(world, agent);
+                if (!wasUpgrade) {
+                  if ((structure.herbStock ?? 0) > 0) {
+                    recordLedgerFlow('herbs', 'created', 'external', 'apothecary', structure.herbStock!, 'herbalist_hut_initial_stock', {
+                      villageId: structVillage?.id,
+                    });
+                  }
+                  if ((structure.medicineStock ?? 0) > 0) {
+                    recordLedgerFlow('medicine', 'created', 'external', 'apothecary', structure.medicineStock!, 'herbalist_hut_initial_stock', {
+                      villageId: structVillage?.id,
+                    });
+                  }
+                }
+                addDiaryEntry(
+                  agent,
+                  world.time,
+                  `Concluiu a ${structure.name}, ampliando os cuidados e ervas medicinais da aldeia.`,
+                  'milestone'
+                );
+                pushVillageHistory(
+                  structVillage,
+                  `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
+                );
+                updateVillageProfessions(world, (type, msg, target) =>
+                  pushWorldEvent(world, type, msg, target)
+                );
+              } else if (structure.kind === 'faith_shrine') {
+                const structVillage =
+                  world.villages.find((v) => v.id === structure.villageId) ??
+                  getAgentVillage(world, agent);
+                if (!structure.shrineAspect) {
+                  const anchored = getVillageAnchoredFaith(world, structVillage);
+                  if (anchored) structure.shrineAspect = anchored;
+                }
+                addDiaryEntry(
+                  agent,
+                  world.time,
+                  `Consagrou o ${structure.name}, oferecendo um local seguro de recolhimento.`,
+                  'milestone'
+                );
+                pushVillageHistory(
+                  structVillage,
+                  `Ano ${world.time.year}: ${structure.name} concluído por ${agent.name}.`
+                );
+              }
             }
-            updateVillageProfessions(world, (type, msg, target) =>
-              pushWorldEvent(world, type, msg, target)
-            );
-          } else if (structure.kind === 'adventurer_guild') {
-            const structVillage =
-              world.villages.find((v) => v.id === structure.villageId) ??
-              getAgentVillage(world, agent);
-            structure.level = structure.targetLevel;
-            structure.guildVault = structure.guildVault ?? [];
-            structure.guildVaultRelics = structure.guildVaultRelics ?? [];
-            if (wasUpgrade && structure.level >= 2) {
-              structure.name = 'Salão da Guilda';
-              addDiaryEntry(
-                agent,
-                world.time,
-                `Ampliou a guilda da aldeia para o imponente ${structure.name} (Nv.2)!`,
-                'milestone'
-              );
-              pushVillageHistory(
-                structVillage,
-                `Ano ${world.time.year}: ${structure.name} (Nv.2) concluído por ${agent.name}.`
-              );
-              pushWorldEvent(
-                world,
-                'guild',
-                `${structure.name} (Nv.2) foi concluído por ${agent.name}!`,
-                { structureId: structure.id, x: structure.x, y: structure.y }
-              );
-            } else {
-              addDiaryEntry(
-                agent,
-                world.time,
-                `Fundou a ${structure.name}, abrindo missões e expedições organizadas.`,
-                'milestone'
-              );
-              pushVillageHistory(
-                structVillage,
-                `Ano ${world.time.year}: ${structure.name} inaugurada por ${agent.name}.`
-              );
-              pushWorldEvent(
-                world,
-                'guild',
-                `${structure.name} foi inaugurada por ${agent.name}!`,
-                { structureId: structure.id, x: structure.x, y: structure.y }
-              );
-            }
-            syncVillageGuildMembership(world);
-            refreshGuildQuestBoard(world, rng, (t, msg, tgt) => pushWorldEvent(world, t, msg, tgt));
-          } else if (structure.kind === 'watchtower_wood') {
-            const structVillage =
-              world.villages.find((v) => v.id === structure.villageId) ??
-              getAgentVillage(world, agent);
-            addDiaryEntry(
-              agent,
-              world.time,
-              `Concluiu a ${structure.name}, fortalecendo a vigilância do perímetro.`,
-              'milestone'
-            );
-            pushVillageHistory(
-              structVillage,
-              `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
-            );
-            assignOrRotateWatchtowerGuards(world);
-          } else if (structure.kind === 'herbalist_hut') {
-            const structVillage =
-              world.villages.find((v) => v.id === structure.villageId) ??
-              getAgentVillage(world, agent);
-            addDiaryEntry(
-              agent,
-              world.time,
-              `Concluiu a ${structure.name}, ampliando os cuidados e ervas medicinais da aldeia.`,
-              'milestone'
-            );
-            pushVillageHistory(
-              structVillage,
-              `Ano ${world.time.year}: ${structure.name} concluída por ${agent.name}.`
-            );
-            updateVillageProfessions(world, (type, msg, target) =>
-              pushWorldEvent(world, type, msg, target)
-            );
-          } else if (structure.kind === 'faith_shrine') {
-            const structVillage =
-              world.villages.find((v) => v.id === structure.villageId) ??
-              getAgentVillage(world, agent);
-            if (!structure.shrineAspect) {
-              const anchored = getVillageAnchoredFaith(world, structVillage);
-              if (anchored) structure.shrineAspect = anchored;
-            }
-            addDiaryEntry(
-              agent,
-              world.time,
-              `Consagrou o ${structure.name}, oferecendo um local seguro de recolhimento.`,
-              'milestone'
-            );
-            pushVillageHistory(
-              structVillage,
-              `Ano ${world.time.year}: ${structure.name} concluído por ${agent.name}.`
-            );
-          }
+          );
 
           chooseNextAction(world, agent, rng);
         }
@@ -6727,7 +6986,18 @@ function updateAgent(
           agent.vy = 0;
           agent.heldItem = 'basket';
           if ((agent.carryingHerbs ?? 0) > 0) {
-            hut.herbStock = Math.min(MAX_HERBALIST_HERBS, (hut.herbStock ?? 0) + (agent.carryingHerbs ?? 0));
+            const carriedHerbs = agent.carryingHerbs ?? 0;
+            const prevHerbs = hut.herbStock ?? 0;
+            const nextHerbs = Math.min(MAX_HERBALIST_HERBS, prevHerbs + carriedHerbs);
+            hut.herbStock = nextHerbs;
+            const acceptedHerbs = nextHerbs - prevHerbs;
+            if (acceptedHerbs > 0) {
+              recordLedgerFlow('herbs', 'created', 'external', 'apothecary', acceptedHerbs, 'herbalist_deposit_herbs', {
+                entityId: agent.id,
+                villageId: hut.villageId,
+                time: world.time,
+              });
+            }
             agent.carryingHerbs = 0;
           }
           agent.actionTimer += simDt * workMult;
@@ -6821,6 +7091,11 @@ function updateAgent(
           agent.vy = 0;
           if (village.food > 0 && agent.needs.hunger > 10) {
             village.food -= 1;
+            recordLedgerFlow('food', 'consumed', 'village_stock', 'external', 1, 'binge_eat_mental_break', {
+              entityId: agent.id,
+              villageId: village.id,
+              time: world.time,
+            });
             agent.needs.hunger = Math.max(0, agent.needs.hunger - 35);
             addMoodMemory(agent, 'good_meal', world.time.totalDays);
             agent.mentalBreak = null;
@@ -7060,36 +7335,50 @@ function applyCombatHitConsequences(
     });
     target.vx = 0;
     target.vy = 0;
-    addDiaryEntry(
-      target,
-      world.time,
-      `Caiu em combate ao enfrentar um ${speciesLabel} no vale.`,
-      'loss'
-    );
-    notifyProtagonistEvent(
-      world,
-      target,
-      'death',
-      `${target.name} morreu enfrentando um ${speciesLabel}.`
-    );
-    target.lastAttackerId = null;
-    handleAgentLoss(
-      target,
-      world,
-      (type, msg, t, crest) => pushWorldEvent(world, type, msg, t, crest),
-      { deathCause: 'animal', rng }
-    );
-    handleGuildPartyMemberLoss(world, target.id, `combate contra ${speciesLabel}`, (type, msg, t) =>
-      pushWorldEvent(world, type, msg, t)
-    );
-    updateVillageProfessions(world, (type, msg, t) =>
-      pushWorldEvent(world, type, msg, t)
-    );
-    pushWorldEvent(
-      world,
-      'death',
-      `${target.name} caiu em combate contra um ${speciesLabel}.`,
-      { agentId: target.id, x: target.x, y: target.y }
+    withBackstageCause(
+      'fauna',
+      'animal_killed_agent',
+      {
+        actorId: animal.id,
+        targetId: target.id,
+        villageId: target.villageId,
+        time: world.time,
+        summary: `${target.name} caiu em combate contra um ${speciesLabel}`,
+        data: { species: animal.species },
+      },
+      () => {
+        addDiaryEntry(
+          target,
+          world.time,
+          `Caiu em combate ao enfrentar um ${speciesLabel} no vale.`,
+          'loss'
+        );
+        notifyProtagonistEvent(
+          world,
+          target,
+          'death',
+          `${target.name} morreu enfrentando um ${speciesLabel}.`
+        );
+        target.lastAttackerId = null;
+        handleAgentLoss(
+          target,
+          world,
+          (type, msg, t, crest) => pushWorldEvent(world, type, msg, t, crest),
+          { deathCause: 'animal', rng }
+        );
+        handleGuildPartyMemberLoss(world, target.id, `combate contra ${speciesLabel}`, (type, msg, t) =>
+          pushWorldEvent(world, type, msg, t)
+        );
+        updateVillageProfessions(world, (type, msg, t) =>
+          pushWorldEvent(world, type, msg, t)
+        );
+        pushWorldEvent(
+          world,
+          'death',
+          `${target.name} caiu em combate contra um ${speciesLabel}.`,
+          { agentId: target.id, x: target.x, y: target.y }
+        );
+      }
     );
     animal.aggroTargetId = null;
     animal.chargeTimer = 0;
@@ -8815,7 +9104,7 @@ function handleNewDayEcosystem(world: WorldState, rng: () => number): void {
       handleAgentLoss(
         dead,
         world,
-        (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+        (type, msg, target, crest, opts) => pushWorldEvent(world, type, msg, target, crest, opts),
         { deathCause: 'combat', rng }
       )
   );
@@ -9299,8 +9588,18 @@ function updateHumanDefenseVsMonsters(
             const meatYield = getSeasonalMeatYield(targetAnimal.species, world.time.season) + huntBonus;
             const peltYield = getAnimalPeltYield(targetAnimal.species, huntBonus);
             h.carryingFood += meatYield;
+            recordLedgerFlow('food', 'created', 'external', 'agent_carry', meatYield, 'hunter_defend_kill', {
+              entityId: h.id,
+              villageId: h.villageId,
+              time: world.time,
+            });
             if (peltYield > 0) {
               h.carryingPelts = (h.carryingPelts ?? 0) + peltYield;
+              recordLedgerFlow('pelts', 'created', 'external', 'agent_carry', peltYield, 'hunter_defend_kill', {
+                entityId: h.id,
+                villageId: h.villageId,
+                time: world.time,
+              });
             }
             h.carryingMeat = true;
             h.action = 'wandering';
@@ -9381,8 +9680,18 @@ function updateHumanDefenseVsMonsters(
             const peltYield = getAnimalPeltYield(targetAnimal.species, huntBonus);
             const animalStats = getAnimalSpeciesStats(targetAnimal.species);
             h.carryingFood += meatYield;
+            recordLedgerFlow('food', 'created', 'external', 'agent_carry', meatYield, 'hunter_attack_kill', {
+              entityId: h.id,
+              villageId: h.villageId,
+              time: world.time,
+            });
             if (peltYield > 0) {
               h.carryingPelts = (h.carryingPelts ?? 0) + peltYield;
+              recordLedgerFlow('pelts', 'created', 'external', 'agent_carry', peltYield, 'hunter_attack_kill', {
+                entityId: h.id,
+                villageId: h.villageId,
+                time: world.time,
+              });
             }
             h.carryingMeat = true;
             world.pendingSounds.push('hunt');
@@ -9620,6 +9929,8 @@ export function stepWorld(world: WorldState, rawDt: number): void {
 
   const simDt = clampedDt * world.speed;
   world.elapsedRealSeconds += clampedDt;
+  beginBackstageStep(world);
+  try {
 
   if (world.divineWeather) {
     world.divineWeather.remainingSeconds -= simDt;
@@ -9641,18 +9952,39 @@ export function stepWorld(world: WorldState, rawDt: number): void {
     world.time.totalDays += 1;
     world.time.dayOfSeason += 1;
 
+    let ledgerClosedForDay = false;
     if (world.time.dayOfSeason > DAYS_PER_SEASON) {
       world.time.dayOfSeason = 1;
       world.time.seasonIndex = (world.time.seasonIndex + 1) % SEASONS.length;
       world.time.season = SEASONS[world.time.seasonIndex];
       if (world.time.seasonIndex === 0) {
         const completedYear = world.time.year;
-        world.chronicles = world.chronicles ?? [];
-        if (!world.chronicles.some((c) => c.year === completedYear)) {
-          world.chronicles.push(buildDeterministicChronicleChapter(world, completedYear));
-        }
-        world.time.year += 1;
-        pruneWorldHistoryDaily(world);
+        // Pré-fecha o ledger ANTES de pruneWorldHistoryDaily para liquidar mortos/acampamentos antes da poda
+        closeBackstageLedgerDay(world, { checkpoint: true });
+        ledgerClosedForDay = true;
+        withBackstageCause(
+          'engine',
+          'year_rollover',
+          {
+            summary: `Virada do Ano ${completedYear} -> ${completedYear + 1}`,
+            data: { completedYear, nextYear: completedYear + 1 },
+            time: world.time,
+          },
+          () => {
+            world.chronicles = world.chronicles ?? [];
+            if (!world.chronicles.some((c) => c.year === completedYear)) {
+              const chapter = buildDeterministicChronicleChapter(world, completedYear);
+              world.chronicles.push(chapter);
+              recordBackstageAttachment('world.chronicles', chapter.title, {
+                data: { year: completedYear },
+                time: world.time,
+              });
+            }
+            world.time.year += 1;
+            pruneWorldHistoryDaily(world);
+          }
+        );
+        notifyBackstageYearClose(completedYear, world);
       }
       const centerVillage = world.villages[0];
       pushWorldEvent(
@@ -9666,6 +9998,9 @@ export function stepWorld(world: WorldState, rawDt: number): void {
     }
 
     handleNewDayEcosystem(world, rng);
+    if (!ledgerClosedForDay) {
+      closeBackstageLedgerDay(world);
+    }
   }
   world.time.dayPhase = getDayPhase(world.time.dayProgress);
 
@@ -9704,26 +10039,40 @@ export function stepWorld(world: WorldState, rawDt: number): void {
     deadAgent.vx = 0;
     deadAgent.vy = 0;
     const deathMsg = `${deadAgent.name} tombou em combate contra ${killerMonster.name} aos ${Math.floor(deadAgent.age)} anos.`;
-    addDiaryEntry(deadAgent, world.time, deathMsg, 'loss');
-    notifyProtagonistEvent(world, deadAgent, 'death', deathMsg);
-    handleAgentLoss(
-      deadAgent,
-      world,
-      (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
-      { deathCause: 'monster', rng }
+    withBackstageCause(
+      'monsters',
+      'monster_killed_agent',
+      {
+        actorId: killerMonster.id,
+        targetId: deadAgent.id,
+        villageId: deadAgent.villageId,
+        time: world.time,
+        summary: deathMsg,
+        data: { monsterSpecies: killerMonster.species, dangerTier: killerMonster.dangerTier },
+      },
+      () => {
+        addDiaryEntry(deadAgent, world.time, deathMsg, 'loss');
+        notifyProtagonistEvent(world, deadAgent, 'death', deathMsg);
+        handleAgentLoss(
+          deadAgent,
+          world,
+          (type, msg, target, crest) => pushWorldEvent(world, type, msg, target, crest),
+          { deathCause: 'monster', rng }
+        );
+        handleGuildPartyMemberLoss(world, deadAgent.id, `combate contra ${killerMonster.name}`, (type, msg, target) =>
+          pushWorldEvent(world, type, msg, target)
+        );
+        updateVillageProfessions(world, (type, msg, target) =>
+          pushWorldEvent(world, type, msg, target)
+        );
+        pushWorldEvent(world, 'death', deathMsg, {
+          agentId: deadAgent.id,
+          monsterId: killerMonster.id,
+          x: deadAgent.x,
+          y: deadAgent.y,
+        });
+      }
     );
-    handleGuildPartyMemberLoss(world, deadAgent.id, `combate contra ${killerMonster.name}`, (type, msg, target) =>
-      pushWorldEvent(world, type, msg, target)
-    );
-    updateVillageProfessions(world, (type, msg, target) =>
-      pushWorldEvent(world, type, msg, target)
-    );
-    pushWorldEvent(world, 'death', deathMsg, {
-      agentId: deadAgent.id,
-      monsterId: killerMonster.id,
-      x: deadAgent.x,
-      y: deadAgent.y,
-    });
 
     const nearbyWitness = world.agents.find(
       (a) =>
@@ -9947,8 +10296,8 @@ export function stepWorld(world: WorldState, rawDt: number): void {
   stepValleyLife(world, simDt, (type, message, target) =>
     pushWorldEvent(world, type, message, target)
   );
-  stepMerchantCaravan(world, simDt, (type, message, target) =>
-    pushWorldEvent(world, type, message, target)
+  stepMerchantCaravan(world, simDt, (type, message, target, opts) =>
+    pushWorldEvent(world, type, message, target, undefined, opts)
   );
   if (
     world.merchantCaravan &&
@@ -10007,6 +10356,9 @@ export function stepWorld(world: WorldState, rawDt: number): void {
     fogUpdateAccumByWorld.set(world, 0);
   } else {
     fogUpdateAccumByWorld.set(world, nextAccum);
+  }
+  } finally {
+    endBackstageStep();
   }
 }
 

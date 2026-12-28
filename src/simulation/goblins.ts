@@ -27,6 +27,12 @@ import {
   getCenterChunk,
   getMapGridDims,
 } from '../types/world';
+import {
+  recordBackstageAttachment,
+  recordCoinDelta,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
 import { handleBanditDefeatedByHuman } from './bandits';
 import {
   computeSafeRepelStep,
@@ -262,7 +268,8 @@ export function getGoblinCarcassDragSpeedMult(species: AnimalSpecies): number {
 export type GoblinEventEmitter = (
   type: WorldEventType,
   message: string,
-  target?: WorldEventTarget
+  target?: WorldEventTarget,
+  options?: { isMilestone?: boolean }
 ) => void;
 
 /**
@@ -306,7 +313,14 @@ export function collectLootPouchByGoblin(
   pouch.claimed = true;
   if (Array.isArray(world.lootPouches)) {
     const idx = world.lootPouches.indexOf(pouch);
-    if (idx >= 0) world.lootPouches.splice(idx, 1);
+    if (idx >= 0) {
+      world.lootPouches.splice(idx, 1);
+      recordLedgerFlow('pouch_count', 'consumed', 'loot_pouch', 'external', 1, 'goblin_collect_pouch', {
+        entityId: goblin.id,
+        campId: camp?.id,
+        time: world.time,
+      });
+    }
   }
 
   const preserved = equipValuableLootOnNpc(goblin, pouch);
@@ -329,8 +343,22 @@ export function collectLootPouchByGoblin(
   if (plunderGain > 0) {
     if (camp) {
       camp.plunder += plunderGain;
+      recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', plunderGain, 'goblin_pouch_plunder', {
+        campId: camp.id,
+        entityId: goblin.id,
+        time: world.time,
+      });
       if (options?.mode === 'camp') {
+        const prevFood = camp.food;
         camp.food = Math.min(80, camp.food + 2);
+        const accepted = camp.food - prevFood;
+        if (accepted > 0) {
+          recordLedgerFlow('food', 'created', 'external', 'camp_stock', accepted, 'goblin_pouch_food', {
+            campId: camp.id,
+            entityId: goblin.id,
+            time: world.time,
+          });
+        }
       }
     }
     if (options?.raid) {
@@ -338,12 +366,31 @@ export function collectLootPouchByGoblin(
     }
     if (options?.mode === 'raid' && goblin.goblinRole === 'scavenger' && !preserved.triggersGoblinAscension) {
       goblin.carryingFood += 3;
+      recordLedgerFlow('food', 'created', 'external', 'agent_carry', 3, 'goblin_raid_pouch_food', {
+        entityId: goblin.id,
+        campId: camp?.id,
+        time: world.time,
+      });
     }
   } else if (!preserved.equippedCrafted && !preserved.equippedRelic) {
     if (camp) {
       camp.plunder += 1;
+      recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', 1, 'goblin_pouch_plunder_min', {
+        campId: camp.id,
+        entityId: goblin.id,
+        time: world.time,
+      });
       if (options?.mode === 'camp') {
+        const prevFood = camp.food;
         camp.food = Math.min(80, camp.food + 2);
+        const accepted = camp.food - prevFood;
+        if (accepted > 0) {
+          recordLedgerFlow('food', 'created', 'external', 'camp_stock', accepted, 'goblin_pouch_food', {
+            campId: camp.id,
+            entityId: goblin.id,
+            time: world.time,
+          });
+        }
       }
     }
     if (options?.raid) {
@@ -351,6 +398,11 @@ export function collectLootPouchByGoblin(
     }
     if (options?.mode === 'raid' && goblin.goblinRole === 'scavenger') {
       goblin.carryingFood += 3;
+      recordLedgerFlow('food', 'created', 'external', 'agent_carry', 3, 'goblin_raid_pouch_food', {
+        entityId: goblin.id,
+        campId: camp?.id,
+        time: world.time,
+      });
     }
   }
 
@@ -432,7 +484,32 @@ export function collectLootPouchByGoblin(
     if (!Array.isArray(world.chronicles)) {
       world.chronicles = [];
     }
-    world.chronicles.push(chapter);
+    const chronicles = world.chronicles;
+    withBackstageCause(
+      'goblins',
+      'goblin_relic_ascension',
+      {
+        actorId: goblin.id,
+        campId: camp?.id,
+        summary: `${goblin.name} ascendeu a Hobgoblin com ${artifactName}`,
+        data: { artifactName, campName },
+        time: world.time,
+      },
+      () => {
+        chronicles.push(chapter);
+        recordBackstageAttachment('world.chronicles', chapter.title, {
+          actorId: goblin.id,
+          campId: camp?.id,
+          data: { year: chapter.year, artifactName },
+          time: world.time,
+        });
+        options?.emitEvent?.(
+          'raid',
+          `${goblin.name} apoderou-se de ${artifactName} e ascendeu a Hobgoblin (${campName})!`,
+          { agentId: goblin.id, x: goblin.x, y: goblin.y }
+        );
+      }
+    );
 
     pushCombatTextCue(world, {
       x: goblin.x,
@@ -447,11 +524,6 @@ export function collectLootPouchByGoblin(
       y: goblin.y - 16,
       color: '#F59E0B',
     });
-    options?.emitEvent?.(
-      'raid',
-      `${goblin.name} apoderou-se de ${artifactName} e ascendeu a Hobgoblin (${campName})!`,
-      { agentId: goblin.id, x: goblin.x, y: goblin.y }
-    );
   } else {
     const label = preserved.equippedCrafted?.name ?? preserved.equippedRelic?.name;
     pushCombatTextCue(world, {
@@ -517,7 +589,16 @@ export function dropGoblinCarriedCarcass(goblin: Agent, world: WorldState): bool
   const carried = goblinCarcassCarryMap.get(goblin);
   if (!carried) return false;
   goblinCarcassCarryMap.delete(goblin);
-  goblin.carryingFood = Math.max(0, (goblin.carryingFood ?? 0) - carried.meat);
+  const prevCarry = goblin.carryingFood ?? 0;
+  goblin.carryingFood = Math.max(0, prevCarry - carried.meat);
+  const droppedMeat = prevCarry - goblin.carryingFood;
+  if (droppedMeat > 0) {
+    recordLedgerFlow('food', 'discarded_overflow', 'agent_carry', 'external', droppedMeat, 'carcass_dropped', {
+      entityId: goblin.id,
+      campId: goblin.goblinCampId ?? undefined,
+      time: world.time,
+    });
+  }
   if (goblin.carryingFood <= 0) {
     goblin.carryingFood = 0;
     goblin.carryingMeat = false;
@@ -1296,6 +1377,24 @@ export function foundGoblinCamp(
   }
 
   world.goblinCamps.push(camp);
+  if (camp.food > 0) {
+    recordLedgerFlow('food', 'created', 'external', 'camp_stock', camp.food, 'goblin_camp_initial_stock', {
+      campId: camp.id,
+      time: world.time,
+    });
+  }
+  if (camp.wood > 0) {
+    recordLedgerFlow('wood', 'created', 'external', 'camp_stock', camp.wood, 'goblin_camp_initial_stock', {
+      campId: camp.id,
+      time: world.time,
+    });
+  }
+  if (camp.plunder > 0) {
+    recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', camp.plunder, 'goblin_camp_initial_stock', {
+      campId: camp.id,
+      time: world.time,
+    });
+  }
   emitEvent?.(
     'raid',
     `Um bando nômade ergueu o ${camp.name} nas terras distantes.`,
@@ -1433,6 +1532,7 @@ export function trySplitGoblinCamp(
   const transferredWood = Math.floor(Math.max(0, sourceCamp.wood) / 2);
   sourceCamp.food = Math.max(0, sourceCamp.food - transferredFood);
   sourceCamp.wood = Math.max(0, sourceCamp.wood - transferredWood);
+  // Transferência interna entre acampamentos (net 0 no compartimento camp_stock)
 
   const newCamp: GoblinCamp = {
     id: campId,
@@ -1624,6 +1724,18 @@ export function summonSingleDivineGoblin(
       isDivineAnchor: true,
     };
     world.goblinCamps.push(targetCamp);
+    if (targetCamp.food > 0) {
+      recordLedgerFlow('food', 'created', 'external', 'camp_stock', targetCamp.food, 'divine_goblin_anchor_initial', {
+        campId: targetCamp.id,
+        time: world.time,
+      });
+    }
+    if (targetCamp.wood > 0) {
+      recordLedgerFlow('wood', 'created', 'external', 'camp_stock', targetCamp.wood, 'divine_goblin_anchor_initial', {
+        campId: targetCamp.id,
+        time: world.time,
+      });
+    }
     createdAnchorCamp = true;
   }
 
@@ -2740,7 +2852,7 @@ export function resolveAgentVsAgentAttack(
       defender.vx = 0;
       defender.vy = 0;
       defender.speech = null;
-      handleAgentLoss(defender, world, emitEvent, { deathCause: 'downed', rng });
+      handleAgentLoss(defender, world, emitEvent ? (t, m, tgt, _crest, opts) => emitEvent(t, m, tgt, opts) : undefined, { deathCause: 'downed', rng });
       if (defender.species === 'human') {
         options?.onHumanKilled?.(defender, attacker);
       }
@@ -2875,7 +2987,7 @@ export function resolveAgentVsAgentAttack(
       const cheated = tryTriggerNemesisCheatedDeath(defender, world, rng, {
         isLeadershipDuel: options?.isLeadershipDuel,
         isDivineKill: options?.isDivineKill,
-        emitEvent: (type, msg, target) => emitEvent?.(type, msg, target),
+        emitEvent: (type, msg, target, opts) => emitEvent?.(type, msg, target, opts),
       });
       if (cheated) {
         return { hit: true, damage: totalDamage, died: false };
@@ -2910,23 +3022,54 @@ export function resolveAgentVsAgentAttack(
           ? 14 + Math.floor(rng() * 10)
           : 5 + Math.floor(rng() * 6);
       attacker.coins = (attacker.coins ?? 0) + lootCoins;
+      recordCoinDelta('loot_and_dungeons', lootCoins);
       addDungeonLootToBag(attacker, defender.goblinRole === 'hobgoblin' ? 2 : 1);
-      addDiaryEntry(
-        attacker,
-        world.time,
-        `Derrotou ${defender.name} (${getGoblinRoleLabel(defender.goblinRole)}) em combate.`,
-        'milestone'
+      withBackstageCause(
+        'goblins',
+        'goblin_slain',
+        {
+          actorId: attacker.id,
+          targetId: defender.id,
+          villageId: attacker.villageId,
+          campId: defender.goblinCampId ?? undefined,
+          time: world.time,
+          summary: `${attacker.name} derrotou ${defender.name}`,
+          data: { role: defender.goblinRole, lootCoins },
+        },
+        () => {
+          addDiaryEntry(
+            attacker,
+            world.time,
+            `Derrotou ${defender.name} (${getGoblinRoleLabel(defender.goblinRole)}) em combate.`,
+            'milestone'
+          );
+        }
       );
     } else if (defender.species === 'bandit' && attacker.species === 'human') {
       // Drop de bandidos derrotados por humanos (~15% Mapa Rasgado em loot_pouch)
-      handleBanditDefeatedByHuman(world, defender, rng, false, (t, msg, tgt) =>
-        emitEvent?.(t, msg, tgt)
-      );
-      addDiaryEntry(
-        attacker,
-        world.time,
-        `Derrotou o salteador ${defender.name} em combate.`,
-        'milestone'
+      withBackstageCause(
+        'bandits',
+        'bandit_slain',
+        {
+          actorId: attacker.id,
+          targetId: defender.id,
+          villageId: attacker.villageId,
+          campId: defender.banditCampId ?? undefined,
+          time: world.time,
+          summary: `${attacker.name} derrotou salteador ${defender.name}`,
+          data: { role: defender.banditRole },
+        },
+        () => {
+          handleBanditDefeatedByHuman(world, defender, rng, false, (t, msg, tgt) =>
+            emitEvent?.(t, msg, tgt)
+          );
+          addDiaryEntry(
+            attacker,
+            world.time,
+            `Derrotou o salteador ${defender.name} em combate.`,
+            'milestone'
+          );
+        }
       );
     }
 
@@ -2977,7 +3120,7 @@ export function resolveAgentVsAgentAttack(
       );
     }
 
-    handleAgentLoss(defender, world, emitEvent, {
+    handleAgentLoss(defender, world, emitEvent ? (t, m, tgt, _crest, opts) => emitEvent(t, m, tgt, opts) : undefined, {
       deathCause: 'combat',
       killerAgent: attacker,
       rng,
@@ -3235,14 +3378,27 @@ function stepGoblinRaid(
   ) {
     raid.alertedVillage = true;
     raid.phase = 'skirmishing';
-    pushVillageHistory(
-      village,
-      `Ano ${world.time.year}: Incursão do ${camp.name} avançou sobre ${village.name}.`
-    );
-    emitEvent?.(
-      'raid',
-      `Alerta na aldeia! Invasores do ${camp.name} avançam sobre ${village.name}!`,
-      { agentId: aliveRaiders[0].id, x: aliveRaiders[0].x, y: aliveRaiders[0].y }
+    withBackstageCause(
+      'goblins',
+      'goblin_raid_alert',
+      {
+        actorId: aliveRaiders[0].id,
+        villageId: village.id,
+        campId: camp.id,
+        time: world.time,
+        summary: `Incursão do ${camp.name} avançou sobre ${village.name}`,
+      },
+      () => {
+        pushVillageHistory(
+          village,
+          `Ano ${world.time.year}: Incursão do ${camp.name} avançou sobre ${village.name}.`
+        );
+        emitEvent?.(
+          'raid',
+          `Alerta na aldeia! Invasores do ${camp.name} avançam sobre ${village.name}!`,
+          { agentId: aliveRaiders[0].id, x: aliveRaiders[0].x, y: aliveRaiders[0].y }
+        );
+      }
     );
   }
 
@@ -3341,10 +3497,48 @@ function stepGoblinRaid(
         raider.thought = 'Espólio garantido! Voltando para o acampamento!';
         const dCamp = moveGoblinToward(raider, camp.centerX, camp.centerY, 70, dt, world);
         if (dCamp <= 120) {
-          camp.food = Math.min(80, camp.food + raider.carryingFood);
-          camp.wood = Math.min(60, camp.wood + raider.carryingWood);
-          raider.carryingFood = 0;
-          raider.carryingWood = 0;
+          if (raider.carryingFood > 0) {
+            const carried = raider.carryingFood;
+            const prevFood = camp.food;
+            camp.food = Math.min(80, camp.food + carried);
+            const accepted = camp.food - prevFood;
+            if (accepted > 0) {
+              recordLedgerFlow('food', 'transfer', 'agent_carry', 'camp_stock', accepted, 'goblin_raid_scav_deliver', {
+                entityId: raider.id,
+                campId: camp.id,
+                time: world.time,
+              });
+            }
+            if (carried - accepted > 0) {
+              recordLedgerFlow('food', 'discarded_overflow', 'agent_carry', 'external', carried - accepted, 'goblin_camp_food_cap', {
+                entityId: raider.id,
+                campId: camp.id,
+                time: world.time,
+              });
+            }
+            raider.carryingFood = 0;
+          }
+          if (raider.carryingWood > 0) {
+            const carriedW = raider.carryingWood;
+            const prevWood = camp.wood;
+            camp.wood = Math.min(60, camp.wood + carriedW);
+            const acceptedW = camp.wood - prevWood;
+            if (acceptedW > 0) {
+              recordLedgerFlow('wood', 'transfer', 'agent_carry', 'camp_stock', acceptedW, 'goblin_raid_scav_deliver', {
+                entityId: raider.id,
+                campId: camp.id,
+                time: world.time,
+              });
+            }
+            if (carriedW - acceptedW > 0) {
+              recordLedgerFlow('wood', 'discarded_overflow', 'agent_carry', 'external', carriedW - acceptedW, 'goblin_camp_wood_cap', {
+                entityId: raider.id,
+                campId: camp.id,
+                time: world.time,
+              });
+            }
+            raider.carryingWood = 0;
+          }
           raider.action = 'raiding';
         }
         continue;
@@ -3626,8 +3820,46 @@ function stepGoblinRaid(
               r.goblinRaidState = 'retreating';
             }
           } else {
-            if (stolenFood > 0) village.food = Math.max(0, village.food - stolenFood);
-            if (stolenWood > 0) village.wood = Math.max(0, village.wood - stolenWood);
+            if (stolenFood > 0) {
+              const prevVFood = village.food;
+              village.food = Math.max(0, village.food - stolenFood);
+              const actualFood = prevVFood - village.food;
+              if (actualFood > 0) {
+                recordLedgerFlow('food', 'transfer', 'village_stock', 'agent_carry', actualFood, 'goblin_raid_steal', {
+                  entityId: raider.id,
+                  villageId: village.id,
+                  campId: camp.id,
+                  time: world.time,
+                });
+              }
+              if (stolenFood - actualFood > 0) {
+                recordLedgerFlow('food', 'created', 'external', 'agent_carry', stolenFood - actualFood, 'goblin_raid_steal_clamp_diff', {
+                  entityId: raider.id,
+                  campId: camp.id,
+                  time: world.time,
+                });
+              }
+            }
+            if (stolenWood > 0) {
+              const prevVWood = village.wood;
+              village.wood = Math.max(0, village.wood - stolenWood);
+              const actualWood = prevVWood - village.wood;
+              if (actualWood > 0) {
+                recordLedgerFlow('wood', 'transfer', 'village_stock', 'agent_carry', actualWood, 'goblin_raid_steal', {
+                  entityId: raider.id,
+                  villageId: village.id,
+                  campId: camp.id,
+                  time: world.time,
+                });
+              }
+              if (stolenWood - actualWood > 0) {
+                recordLedgerFlow('wood', 'created', 'external', 'agent_carry', stolenWood - actualWood, 'goblin_raid_steal_clamp_diff', {
+                  entityId: raider.id,
+                  campId: camp.id,
+                  time: world.time,
+                });
+              }
+            }
             raid.lootStolen += Math.min(8, total);
             raider.carryingFood += stolenFood;
             raider.carryingWood += stolenWood;
@@ -3644,8 +3876,17 @@ function stepGoblinRaid(
 
   if (raid.phase === 'retreating' && allReturned) {
     if (raid.lootStolen > 0) {
-      camp.food += Math.ceil(raid.lootStolen * 0.6);
+      const gainedRaidFood = Math.ceil(raid.lootStolen * 0.6);
+      camp.food += gainedRaidFood;
       camp.plunder += raid.lootStolen;
+      recordLedgerFlow('food', 'created', 'external', 'camp_stock', gainedRaidFood, 'goblin_raid_return_bonus', {
+        campId: camp.id,
+        time: world.time,
+      });
+      recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', raid.lootStolen, 'goblin_raid_return_plunder', {
+        campId: camp.id,
+        time: world.time,
+      });
       const raidLeader =
         aliveRaiders.find((r) => r.goblinRole === 'hobgoblin') ??
         [...aliveRaiders].sort((a, b) => (b.level ?? 1) - (a.level ?? 1))[0];
@@ -3664,6 +3905,20 @@ function stepGoblinRaid(
       r.goblinRaidState = 'idle';
       r.action = 'wandering';
       r.actionLabel = 'Patrulhando o acampamento';
+      if (r.carryingFood > 0) {
+        recordLedgerFlow('food', 'discarded_overflow', 'agent_carry', 'external', r.carryingFood, 'goblin_raid_return_carry_clear', {
+          entityId: r.id,
+          campId: camp.id,
+          time: world.time,
+        });
+      }
+      if (r.carryingWood > 0) {
+        recordLedgerFlow('wood', 'discarded_overflow', 'agent_carry', 'external', r.carryingWood, 'goblin_raid_return_carry_clear', {
+          entityId: r.id,
+          campId: camp.id,
+          time: world.time,
+        });
+      }
       r.carryingFood = 0;
       r.carryingWood = 0;
       r.targetPos = null;
@@ -4590,6 +4845,11 @@ export function stepGoblinWorld(
     // Alimentação autônoma no estoque do acampamento antes da checagem de inanição
     if (goblin.needs.hunger >= 68 && goblinCamp && goblinCamp.state === 'active' && goblinCamp.food >= 1) {
       goblinCamp.food -= 1;
+      recordLedgerFlow('food', 'consumed', 'camp_stock', 'external', 1, 'goblin_eat_camp', {
+        entityId: goblin.id,
+        campId: goblinCamp.id,
+        time: world.time,
+      });
       goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 48);
     }
 
@@ -4628,7 +4888,7 @@ export function stepGoblinWorld(
         goblin.vy = 0;
         goblin.hp = 0;
         goblin.needs.health = 0;
-        handleAgentLoss(goblin, world, emitEvent, {
+        handleAgentLoss(goblin, world, emitEvent ? (t, m, tgt, _crest, opts) => emitEvent(t, m, tgt, opts) : undefined, {
           deathCause: 'starvation',
           rng,
         });
@@ -5054,6 +5314,11 @@ export function stepGoblinWorld(
           const tSite = findGoblinTentSite(camp, world, rng);
           if (tSite) {
             camp.wood -= GOBLIN_TENT_WOOD_COST;
+            recordLedgerFlow('wood', 'consumed', 'camp_stock', 'external', GOBLIN_TENT_WOOD_COST, 'goblin_build_tent', {
+              entityId: goblin.id,
+              campId: camp.id,
+              time: world.time,
+            });
             clearNaturalObstaclesInFootprint(world, tSite.x, tSite.y, 'goblin_tent');
             world.structures.push({
               id: `str_${world.nextId++}`,
@@ -5130,14 +5395,48 @@ export function stepGoblinWorld(
         const dHome = moveGoblinToward(goblin, camp.centerX, camp.centerY + 16, moveSpeed, simDt, world);
         if (dHome <= 36) {
           if (goblin.carryingFood > 0) {
-            camp.food = Math.min(80, camp.food + goblin.carryingFood);
+            const carriedF = goblin.carryingFood;
+            const prevFood = camp.food;
+            camp.food = Math.min(80, camp.food + carriedF);
+            const acceptedF = camp.food - prevFood;
+            if (acceptedF > 0) {
+              recordLedgerFlow('food', 'transfer', 'agent_carry', 'camp_stock', acceptedF, 'goblin_deliver_food', {
+                entityId: goblin.id,
+                campId: camp.id,
+                time: world.time,
+              });
+            }
+            if (carriedF - acceptedF > 0) {
+              recordLedgerFlow('food', 'discarded_overflow', 'agent_carry', 'external', carriedF - acceptedF, 'goblin_camp_food_cap', {
+                entityId: goblin.id,
+                campId: camp.id,
+                time: world.time,
+              });
+            }
             goblin.carryingFood = 0;
             goblin.carryingMeat = false;
           }
           goblinCarcassCarryMap.delete(goblin);
           goblinExtendedHuntMap.delete(goblin);
           if (!builderPausedForHunger && goblin.carryingWood > 0) {
-            camp.wood = Math.min(60, camp.wood + goblin.carryingWood);
+            const carriedW = goblin.carryingWood;
+            const prevWood = camp.wood;
+            camp.wood = Math.min(60, camp.wood + carriedW);
+            const acceptedW = camp.wood - prevWood;
+            if (acceptedW > 0) {
+              recordLedgerFlow('wood', 'transfer', 'agent_carry', 'camp_stock', acceptedW, 'goblin_deliver_wood', {
+                entityId: goblin.id,
+                campId: camp.id,
+                time: world.time,
+              });
+            }
+            if (carriedW - acceptedW > 0) {
+              recordLedgerFlow('wood', 'discarded_overflow', 'agent_carry', 'external', carriedW - acceptedW, 'goblin_camp_wood_cap', {
+                entityId: goblin.id,
+                campId: camp.id,
+                time: world.time,
+              });
+            }
             goblin.carryingWood = 0;
           }
           goblin.tasksCompleted += 1;
@@ -5309,6 +5608,11 @@ export function stepGoblinWorld(
                 const heavyCarcass = isGoblinCarcassCarrySpecies(bestAnimal.species);
                 bestAnimal.fadeTimer = heavyCarcass ? 0.2 : 14;
                 goblin.carryingFood += meatGain;
+                recordLedgerFlow('food', 'created', 'external', 'agent_carry', meatGain, 'goblin_hunt', {
+                  entityId: goblin.id,
+                  campId: camp.id,
+                  time: world.time,
+                });
                 goblin.carryingMeat = true;
                 goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 24);
                 goblinExtendedHuntMap.delete(goblin);
@@ -5382,6 +5686,11 @@ export function stepGoblinWorld(
             const corpseMeat = getGoblinCorpseMeatYield(corpse);
             goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 45);
             goblin.carryingFood += corpseMeat;
+            recordLedgerFlow('food', 'created', 'external', 'agent_carry', corpseMeat, 'goblin_corpse_harvest', {
+              entityId: goblin.id,
+              campId: camp.id,
+              time: world.time,
+            });
             goblin.carryingMeat = true;
             pushCombatTextCue(world, {
               x: corpse.x,
@@ -5497,14 +5806,23 @@ export function stepGoblinWorld(
                   captive.vy = 0;
                   captive.hp = 0;
                   captive.needs.health = 0;
-                  handleAgentLoss(captive, world, emitEvent, { deathCause: 'captive', rng });
+                  handleAgentLoss(captive, world, emitEvent ? (t, m, tgt, _crest, opts) => emitEvent(t, m, tgt, opts) : undefined, { deathCause: 'captive', rng });
                   onHumanKilled?.(captive, goblin);
                   emitEvent?.(
                     'death',
                     `Famintos e sem caça, os goblins do ${camp.name} devoraram ${captive.name} na jaula!`,
                     { agentId: captive.id, structureId: cage.id, x: cage.x, y: cage.y }
                   );
+                  const prevCapFood = camp.food;
                   camp.food = Math.min(80, camp.food + GOBLIN_CAPTIVE_DEVOUR_FOOD);
+                  const acceptedCapFood = camp.food - prevCapFood;
+                  if (acceptedCapFood > 0) {
+                    recordLedgerFlow('food', 'created', 'external', 'camp_stock', acceptedCapFood, 'goblin_captive_devour', {
+                      campId: camp.id,
+                      entityId: goblin.id,
+                      time: world.time,
+                    });
+                  }
                   goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 55);
                   for (const ally of goblins) {
                     if (ally.id === goblin.id || !ally.alive) continue;
@@ -5604,14 +5922,30 @@ export function stepGoblinWorld(
                   victim.deathSaves = null;
                   victim.deathYear = world.time.year;
                   victim.lootDroppedOnDeath = true;
+                  if (victim.carryingFood > 0) {
+                    recordLedgerFlow('food', 'discarded_overflow', 'agent_carry', 'external', victim.carryingFood, 'cannibalism_victim_carry', {
+                      entityId: victim.id,
+                      campId: camp.id,
+                      time: world.time,
+                    });
+                  }
                   victim.carryingFood = 0;
                   victim.carryingMeat = false;
                   victim.downedByLabel = `Devorado em fome extrema no ${camp.name}`;
 
+                  const prevCannFood = camp.food;
                   camp.food = Math.min(
                     GOBLIN_CANNIBALISM_FOOD_CAP,
                     camp.food + GOBLIN_CANNIBALISM_FOOD_GAIN
                   );
+                  const gainedCannFood = camp.food - prevCannFood;
+                  if (gainedCannFood > 0) {
+                    recordLedgerFlow('food', 'created', 'external', 'camp_stock', gainedCannFood, 'goblin_cannibalism', {
+                      campId: camp.id,
+                      entityId: goblin.id,
+                      time: world.time,
+                    });
+                  }
                   camp.lastCannibalismDay = world.time.totalDays;
                   goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 55);
                   for (const ally of goblins) {
@@ -5626,10 +5960,23 @@ export function stepGoblinWorld(
                     text: `+${GOBLIN_CANNIBALISM_FOOD_GAIN} carne`,
                     outcome: 'hit',
                   });
-                  emitEvent?.(
-                    'death',
-                    `Em fome extrema e sem caça, o ${camp.name} recorreu ao canibalismo contra ${victim.name} para sobreviver.`,
-                    { x: victim.x, y: victim.y }
+                  withBackstageCause(
+                    'goblins',
+                    'goblin_cannibalism',
+                    {
+                      actorId: goblin.id,
+                      targetId: victim.id,
+                      time: world.time,
+                      summary: `${camp.name} recorreu ao canibalismo contra ${victim.name}`,
+                      data: { campId: camp.id, foodGain: GOBLIN_CANNIBALISM_FOOD_GAIN },
+                    },
+                    () => {
+                      emitEvent?.(
+                        'death',
+                        `Em fome extrema e sem caça, o ${camp.name} recorreu ao canibalismo contra ${victim.name} para sobreviver.`,
+                        { x: victim.x, y: victim.y }
+                      );
+                    }
                   );
                   goblin.action = 'wandering';
                   goblin.actionLabel = 'Patrulhando o acampamento';
@@ -5681,6 +6028,11 @@ export function stepGoblinWorld(
                 goblin.actionTimer = 0;
                 treeRes.amount = Math.max(0, treeRes.amount - 1);
                 goblin.carryingWood += 3;
+                recordLedgerFlow('wood', 'created', 'external', 'agent_carry', 3, 'goblin_chop_wood', {
+                  entityId: goblin.id,
+                  campId: camp.id,
+                  time: world.time,
+                });
               }
             }
             continue;
@@ -5909,10 +6261,17 @@ export function updateGoblinCampsDaily(
                     const gp = (world.guildParties ?? []).find((p) => p.id === assignedId);
                     if (gp) {
                       gp.status = 'retreating';
+                      const histLine = `Dia ${world.time.totalDays}: Prisioneiro libertado com a queda do acampamento em "${q.title}".`;
                       gp.history = [
                         ...(gp.history ?? []).slice(-11),
-                        `Dia ${world.time.totalDays}: Prisioneiro libertado com a queda do acampamento em "${q.title}".`,
+                        histLine,
                       ];
+                      recordBackstageAttachment('guildParty.history', histLine, {
+                        actorId: captive.id,
+                        targetId: gp.id,
+                        campId: camp.id,
+                        time: world.time,
+                      });
                     }
                   }
                 }
@@ -5978,19 +6337,34 @@ export function updateGoblinCampsDaily(
           captive.vy = 0;
           captive.hp = 0;
           captive.needs.health = 0;
-          handleAgentLoss(captive, world, emitEvent, { deathCause: 'captive', rng });
-          emitEvent?.(
-            'death',
-            `Sem resgate após ${daysCaptive} dias na jaula do ${camp.name}, ${captive.name} foi perdida nas terras bárbaras.`,
-            { agentId: captive.id, structureId: cage.id, x: cage.x, y: cage.y }
-          );
-          expireRescueQuestsForLostCage(
-            world,
-            cage,
-            captive.id,
-            captive.name,
-            'cativeiro expirado sem resgate',
-            emitEvent
+          withBackstageCause(
+            'goblins',
+            'captive_expired_death',
+            {
+              actorId: captive.id,
+              targetId: cage.id,
+              campId: camp.id,
+              villageId: captive.villageId,
+              time: world.time,
+              summary: `${captive.name} morreu em cativeiro após ${daysCaptive} dias`,
+              data: { daysCaptive },
+            },
+            () => {
+              handleAgentLoss(captive, world, emitEvent ? (t, m, tgt, _crest, opts) => emitEvent(t, m, tgt, opts) : undefined, { deathCause: 'captive', rng });
+              emitEvent?.(
+                'death',
+                `Sem resgate após ${daysCaptive} dias na jaula do ${camp.name}, ${captive.name} foi perdida nas terras bárbaras.`,
+                { agentId: captive.id, structureId: cage.id, x: cage.x, y: cage.y }
+              );
+              expireRescueQuestsForLostCage(
+                world,
+                cage,
+                captive.id,
+                captive.name,
+                'cativeiro expirado sem resgate',
+                emitEvent
+              );
+            }
           );
         }
       }
@@ -6093,6 +6467,10 @@ export function updateGoblinCampsDaily(
         world.time.totalDays - camp.lastSpawnDay >= 3
       ) {
         camp.food -= 5;
+        recordLedgerFlow('food', 'consumed', 'camp_stock', 'external', 5, 'goblin_recruit', {
+          campId: camp.id,
+          time: world.time,
+        });
         camp.lastSpawnDay = world.time.totalDays;
         const roleCounts: Record<GoblinRole, number> = {
           scavenger: 0,

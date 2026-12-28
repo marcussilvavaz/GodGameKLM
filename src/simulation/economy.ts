@@ -23,6 +23,12 @@ import type {
   WorldMapData,
   WorldState,
 } from '../types/world';
+import {
+  emitBackstageEvent,
+  recordCoinDelta,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
 import { isBridgeActive, isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
 import { clearHeirloomBreakFlag } from './lifeMilestones';
 import { syncAgentEquipmentSlots } from './equipmentSets';
@@ -524,8 +530,15 @@ export function initializeMarketStallInventory(
   rng: () => number
 ): void {
   stall.stallCoins = 35;
+  recordCoinDelta('lifecycle_spawn', 35);
   stall.stallFood = 8;
   stall.stallPelts = 2;
+  recordLedgerFlow('food', 'created', 'external', 'stall', 8, 'stall_initial_stock', {
+    villageId: stall.villageId,
+  });
+  recordLedgerFlow('pelts', 'created', 'external', 'stall', 2, 'stall_initial_stock', {
+    villageId: stall.villageId,
+  });
   stall.stallGearInventory = {
     stoneWeapons: 1,
     ironWeapons: 0,
@@ -554,7 +567,9 @@ export function restockMarketStallDaily(
 
   // Reposição leve de caravana/trocas regionais respeitando os tetos reais da Barraquinha
   if (coins < 26) {
-    stall.stallCoins = Math.min(80, coins + 10);
+    const nextCoins = Math.min(80, coins + 10);
+    stall.stallCoins = nextCoins;
+    recordCoinDelta('stall_trade', nextCoins - coins);
   }
   let gearTotal = getMarketGearInventoryTotal(inv);
   if (gearTotal < MAX_STALL_GEAR_TOTAL) {
@@ -588,14 +603,40 @@ export function restockMarketStallDaily(
     const moved = Math.min(3, Math.floor((village.food - 12) / 2), Math.max(0, MAX_STALL_FOOD - food));
     if (moved > 0) {
       village.food -= moved;
-      stall.stallFood = Math.min(MAX_STALL_FOOD, food + moved);
+      const nextStallFood = Math.min(MAX_STALL_FOOD, food + moved);
+      const accepted = nextStallFood - food;
+      stall.stallFood = nextStallFood;
+      if (accepted > 0) {
+        recordLedgerFlow('food', 'transfer', 'village_stock', 'stall', accepted, 'stall_restock', {
+          villageId: village.id,
+        });
+      }
+      if (moved - accepted > 0) {
+        recordLedgerFlow('food', 'discarded_overflow', 'village_stock', 'external', moved - accepted, 'stall_food_cap', {
+          villageId: village.id,
+        });
+      }
     }
   } else if (food < 3) {
-    stall.stallFood = Math.min(MAX_STALL_FOOD, food + 2);
+    const nextStallFood = Math.min(MAX_STALL_FOOD, food + 2);
+    const added = nextStallFood - food;
+    stall.stallFood = nextStallFood;
+    if (added > 0) {
+      recordLedgerFlow('food', 'created', 'external', 'stall', added, 'stall_regional_restock', {
+        villageId: village.id,
+      });
+    }
   } else if (food > MAX_STALL_FOOD) {
+    recordLedgerFlow('food', 'discarded_overflow', 'stall', 'external', food - MAX_STALL_FOOD, 'stall_food_clamp', {
+      villageId: village.id,
+    });
     stall.stallFood = MAX_STALL_FOOD;
   }
   if ((stall.stallPelts ?? 0) > MAX_STALL_PELTS) {
+    const excessPelts = (stall.stallPelts ?? 0) - MAX_STALL_PELTS;
+    recordLedgerFlow('pelts', 'discarded_overflow', 'stall', 'external', excessPelts, 'stall_pelts_clamp', {
+      villageId: village.id,
+    });
     stall.stallPelts = MAX_STALL_PELTS;
   }
 
@@ -665,14 +706,24 @@ export function settleAgentDelivery(
     if (toCommunal > 0) {
       village.food += toCommunal;
       foodToCommunal = toCommunal;
+      recordLedgerFlow('food', 'transfer', 'agent_carry', 'village_stock', toCommunal, 'agent_delivery', {
+        entityId: agent.id,
+        villageId: village.id,
+      });
     }
 
+    let foodAccounted = toCommunal;
     if (surplus > 0 && marketStall?.complete) {
       const stallFoodRoom = Math.max(0, MAX_STALL_FOOD - (marketStall.stallFood ?? 0));
       const soldToStall = Math.min(surplus, stallFoodRoom);
       if (soldToStall > 0) {
         marketStall.stallFood = (marketStall.stallFood ?? 0) + soldToStall;
         surplusFoodSold = soldToStall;
+        foodAccounted += soldToStall;
+        recordLedgerFlow('food', 'transfer', 'agent_carry', 'stall', soldToStall, 'agent_delivery_surplus_stall', {
+          entityId: agent.id,
+          villageId: village.id,
+        });
         const availableCoins = marketStall.stallCoins ?? 0;
         const payout = Math.min(availableCoins, soldToStall * FOOD_SURPLUS_PRICE);
         marketStall.stallCoins = availableCoins - payout;
@@ -685,14 +736,42 @@ export function settleAgentDelivery(
         if (accepted > 0) {
           village.food += accepted;
           foodToCommunal += accepted;
+          foodAccounted += accepted;
+          recordLedgerFlow('food', 'transfer', 'agent_carry', 'village_stock', accepted, 'agent_delivery_leftover', {
+            entityId: agent.id,
+            villageId: village.id,
+          });
         }
       }
+    }
+    const foodOverflow = carriedFood - foodAccounted;
+    if (foodOverflow > 0) {
+      recordLedgerFlow('food', 'discarded_overflow', 'agent_carry', 'external', foodOverflow, 'delivery_food_cap_overflow', {
+        entityId: agent.id,
+        villageId: village.id,
+      });
+    }
+    if (agent.carryingFood - carriedFood > 0) {
+      recordLedgerFlow('food', 'discarded_overflow', 'agent_carry', 'external', agent.carryingFood - carriedFood, 'delivery_food_fractional_clear', {
+        entityId: agent.id,
+        villageId: village.id,
+      });
     }
     agent.carryingFood = 0;
   }
 
   if (carriedWood > 0) {
     village.wood += carriedWood;
+    recordLedgerFlow('wood', 'transfer', 'agent_carry', 'village_stock', carriedWood, 'agent_delivery', {
+      entityId: agent.id,
+      villageId: village.id,
+    });
+    if (agent.carryingWood - carriedWood > 0) {
+      recordLedgerFlow('wood', 'discarded_overflow', 'agent_carry', 'external', agent.carryingWood - carriedWood, 'delivery_wood_fractional_clear', {
+        entityId: agent.id,
+        villageId: village.id,
+      });
+    }
     agent.carryingWood = 0;
     if (marketStall?.complete && carriedWood >= 2 && (marketStall.stallCoins ?? 0) >= 2) {
       const stipend = Math.min(2, marketStall.stallCoins ?? 0);
@@ -702,11 +781,17 @@ export function settleAgentDelivery(
   }
 
   if (carriedPelts > 0) {
+    let peltsAccounted = 0;
     if (marketStall?.complete) {
       const stallPeltRoom = Math.max(0, MAX_STALL_PELTS - (marketStall.stallPelts ?? 0));
       const soldPelts = Math.min(carriedPelts, stallPeltRoom);
       if (soldPelts > 0) {
         marketStall.stallPelts = (marketStall.stallPelts ?? 0) + soldPelts;
+        peltsAccounted += soldPelts;
+        recordLedgerFlow('pelts', 'transfer', 'agent_carry', 'stall', soldPelts, 'agent_delivery_pelts_stall', {
+          entityId: agent.id,
+          villageId: village.id,
+        });
         const availableCoins = marketStall.stallCoins ?? 0;
         const payout = Math.min(availableCoins, soldPelts * PELT_PRICE);
         marketStall.stallCoins = availableCoins - payout;
@@ -720,6 +805,11 @@ export function settleAgentDelivery(
         if (stored > 0) {
           village.pelts = (village.pelts ?? 0) + stored;
           peltsStored = stored;
+          peltsAccounted += stored;
+          recordLedgerFlow('pelts', 'transfer', 'agent_carry', 'village_stock', stored, 'agent_delivery_pelts_village', {
+            entityId: agent.id,
+            villageId: village.id,
+          });
         }
       }
     } else {
@@ -728,7 +818,25 @@ export function settleAgentDelivery(
       if (stored > 0) {
         village.pelts = (village.pelts ?? 0) + stored;
         peltsStored = stored;
+        peltsAccounted += stored;
+        recordLedgerFlow('pelts', 'transfer', 'agent_carry', 'village_stock', stored, 'agent_delivery_pelts_village', {
+          entityId: agent.id,
+          villageId: village.id,
+        });
       }
+    }
+    const peltOverflow = carriedPelts - peltsAccounted;
+    if (peltOverflow > 0) {
+      recordLedgerFlow('pelts', 'discarded_overflow', 'agent_carry', 'external', peltOverflow, 'delivery_pelts_cap_overflow', {
+        entityId: agent.id,
+        villageId: village.id,
+      });
+    }
+    if ((agent.carryingPelts ?? 0) - carriedPelts > 0) {
+      recordLedgerFlow('pelts', 'discarded_overflow', 'agent_carry', 'external', (agent.carryingPelts ?? 0) - carriedPelts, 'delivery_pelts_fractional_clear', {
+        entityId: agent.id,
+        villageId: village.id,
+      });
     }
     agent.carryingPelts = 0;
   }
@@ -806,10 +914,24 @@ export function settleAgentDelivery(
       marketStall.stallCoins = availableCoins - payout;
       coinsEarned += payout;
       marketStall.stallCraftedItems.push(spare);
-      emitEvent?.(
-        'trade',
-        `${agent.name} negociou ${spare.name} (${spare.rarity}) na barraquinha por ${payout} moedas.`,
-        { agentId: agent.id, structureId: marketStall.id, x: agent.x, y: agent.y }
+      withBackstageCause(
+        'economy',
+        'stall_trade_completed',
+        {
+          actorId: agent.id,
+          targetId: marketStall.id,
+          villageId: village.id,
+          time: world.time,
+          summary: `${agent.name} vendeu ${spare.name} na barraca por ${payout} moedas`,
+          data: { payout, rarity: spare.rarity },
+        },
+        () => {
+          emitEvent?.(
+            'trade',
+            `${agent.name} negociou ${spare.name} (${spare.rarity}) na barraquinha por ${payout} moedas.`,
+            { agentId: agent.id, structureId: marketStall.id, x: agent.x, y: agent.y }
+          );
+        }
       );
     }
   }
@@ -828,10 +950,24 @@ export function settleAgentDelivery(
           : peltsSold > 0
             ? `${peltsSold} pele(s)`
             : `${surplusFoodSold} excedentes`;
-      emitEvent(
-        'trade',
-        `${agent.name} negociou ${what} na barraca e ganhou ${coinsEarned} moedas.`,
-        { agentId: agent.id, structureId: marketStall?.id, x: agent.x, y: agent.y }
+      withBackstageCause(
+        'economy',
+        'stall_trade_completed',
+        {
+          actorId: agent.id,
+          targetId: marketStall?.id,
+          villageId: village.id,
+          time: world.time,
+          summary: `${agent.name} negociou ${what} por ${coinsEarned} moedas`,
+          data: { coinsEarned, lootSold, peltsSold, surplusFoodSold },
+        },
+        () => {
+          emitEvent(
+            'trade',
+            `${agent.name} negociou ${what} na barraca e ganhou ${coinsEarned} moedas.`,
+            { agentId: agent.id, structureId: marketStall?.id, x: agent.x, y: agent.y }
+          );
+        }
       );
     }
   }
@@ -861,6 +997,10 @@ export function tryBuyReinforcedRation(
   agent.coins -= RATION_PRICE;
   marketStall.stallFood = stock - 1;
   marketStall.stallCoins = (marketStall.stallCoins ?? 0) + RATION_PRICE;
+  recordLedgerFlow('food', 'consumed', 'stall', 'external', 1, 'market_ration_bought', {
+    entityId: agent.id,
+    villageId: marketStall.villageId,
+  });
   return true;
 }
 
@@ -888,6 +1028,10 @@ export function tryBuyTravelRationPack(
   agent.coins -= TRAVEL_RATION_PACK_PRICE;
   marketStall.stallFood = stock - TRAVEL_RATION_STALL_FOOD_COST;
   marketStall.stallCoins = (marketStall.stallCoins ?? 0) + TRAVEL_RATION_PACK_PRICE;
+  recordLedgerFlow('food', 'consumed', 'stall', 'external', TRAVEL_RATION_STALL_FOOD_COST, 'travel_ration_pack_bought', {
+    entityId: agent.id,
+    villageId: marketStall.villageId,
+  });
   bag.travelRations = Math.min(MAX_TRAVEL_RATIONS, bag.travelRations + RATION_PACK_CHARGES);
   return true;
 }
@@ -1380,16 +1524,30 @@ export function tryAutonomousGearUpgrade(
       clearEquipmentSlotMetadata(eq, 'shield');
     }
     syncAgentEquipmentSlots(agent, 'weapon');
-    addDiaryEntry(
-      agent,
-      world.time,
-      `Forjou e equipou armamento de ferro de alta qualidade.`,
-      'milestone'
-    );
-    emitEvent?.(
-      'trade',
-      `${agent.name} equipou armamento de ferro na barraca (${IRON_GEAR_COST} moedas).`,
-      { agentId: agent.id, structureId: marketStall.id, x: agent.x, y: agent.y }
+    withBackstageCause(
+      'economy',
+      'stall_gear_upgrade',
+      {
+        actorId: agent.id,
+        targetId: marketStall.id,
+        villageId: agent.villageId,
+        time: world.time,
+        summary: `${agent.name} equipou armamento de ferro (${IRON_GEAR_COST} moedas)`,
+        data: { cost: IRON_GEAR_COST, tier: 'iron' },
+      },
+      () => {
+        addDiaryEntry(
+          agent,
+          world.time,
+          `Forjou e equipou armamento de ferro de alta qualidade.`,
+          'milestone'
+        );
+        emitEvent?.(
+          'trade',
+          `${agent.name} equipou armamento de ferro na barraca (${IRON_GEAR_COST} moedas).`,
+          { agentId: agent.id, structureId: marketStall.id, x: agent.x, y: agent.y }
+        );
+      }
     );
     return { upgraded: true, description: 'Arma de Ferro', spentCoins: IRON_GEAR_COST };
   }
@@ -1658,7 +1816,11 @@ export function craftItemAtForge(
   }
 
   if (chosen.woodCost > 0) {
+    const prevWood = village.wood;
     village.wood = Math.max(0, village.wood - chosen.woodCost);
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', prevWood - village.wood, 'forge_craft', {
+      villageId: village.id,
+    });
   }
   consumeVillageMaterials(village, chosen.materialCost);
 
@@ -1748,17 +1910,39 @@ export function craftItemAtForge(
 
   if (rarity !== 'Comum') {
     const msg = `${blacksmith.name} forjou ${item.name} [${rarity}] na ${forge.name}!`;
-    addDiaryEntry(blacksmith, world.time, msg, 'milestone');
     const forgeVillage = world.villages.find((v) => v.id === forge.villageId) ?? world.villages[0];
-    pushVillageHistory(
-      forgeVillage,
-      `Ano ${world.time.year}: ${blacksmith.name} forjou ${item.name} [${rarity}].`
+    withBackstageCause(
+      'economy',
+      'forge_craft_rare',
+      {
+        actorId: blacksmith.id,
+        targetId: forge.id,
+        villageId: forgeVillage?.id,
+        summary: msg,
+        data: { itemName: item.name, rarity, recipeId: item.recipeId },
+        time: world.time,
+      },
+      () => {
+        addDiaryEntry(blacksmith, world.time, msg, 'milestone');
+        pushVillageHistory(
+          forgeVillage,
+          `Ano ${world.time.year}: ${blacksmith.name} forjou ${item.name} [${rarity}].`
+        );
+        emitEvent?.('construction', msg, {
+          agentId: blacksmith.id,
+          structureId: forge.id,
+          x: forge.x,
+          y: forge.y,
+        });
+      }
     );
-    emitEvent?.('construction', msg, {
-      agentId: blacksmith.id,
-      structureId: forge.id,
-      x: forge.x,
-      y: forge.y,
+  } else {
+    emitBackstageEvent('economy', 'forge_craft_common', {
+      actorId: blacksmith.id,
+      targetId: forge.id,
+      villageId: forge.villageId,
+      data: { recipeId: item.recipeId },
+      time: world.time,
     });
   }
 
@@ -1794,6 +1978,8 @@ export function tryRepairEquipmentAtForge(
     agent.coins -= cost;
     if (stall?.complete) {
       stall.stallCoins = (stall.stallCoins ?? 0) + cost;
+    } else {
+      recordCoinDelta('stall_trade', -cost);
     }
     restore();
     totalCost += cost;

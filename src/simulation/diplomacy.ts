@@ -28,6 +28,11 @@ import {
 } from './mapGenerator';
 import { findNewVillageSite } from './council';
 import {
+  emitBackstageEvent,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
+import {
   buildLegacyVillageFoundingEntry,
   createAppearance,
   findNextHouseSite,
@@ -814,6 +819,7 @@ export function updateDiplomacyDaily(
       }
 
       // Aplica queda passiva com piso -35 durante trégua (nunca sobe trust se já estiver < -35)
+      const trustBeforeDaily = rel.trust;
       if (inTruce && trustDelta < 0) {
         const passiveFloor = Math.min(rel.trust, -35);
         rel.trust = Math.max(passiveFloor, Math.min(100, rel.trust + trustDelta));
@@ -824,6 +830,22 @@ export function updateDiplomacyDaily(
       const totalActiveDelta = activeIncidentTrustDelta + activeSacredTrustDelta;
       if (totalActiveDelta !== 0) {
         rel.trust = Math.max(-100, Math.min(100, rel.trust + totalActiveDelta));
+      }
+      const netTrustDelta = rel.trust - trustBeforeDaily;
+      if (netTrustDelta !== 0) {
+        emitBackstageEvent('diplomacy', 'daily_trust_delta', {
+          villageId: vA.id,
+          targetId: vB.id,
+          data: {
+            state: rel.state,
+            delta: netTrustDelta,
+            passive: trustDelta,
+            borderIncident: activeIncidentTrustDelta,
+            sacredDispute: activeSacredTrustDelta,
+            trustAfter: rel.trust,
+          },
+          time: world.time,
+        });
       }
 
       // 3. Transições de estado diplomático
@@ -843,13 +865,26 @@ export function updateDiplomacyDaily(
           rel.truceUntilDay = world.time.totalDays + 16 + Math.floor(rng() * 8);
           rel.lastStateChangeDay = world.time.totalDays;
           abortWarRaidMissionsForPair(world, vA.id, vB.id);
-          emitEvent?.(
-            'settlement',
-            `Tratado de Paz assinado entre ${vA.name} e ${vB.name}! ${wasHolyWar ? 'A Guerra Santa se encerra' : 'Exaustão de guerra encerra o conflito'} com trégua de ${rel.truceUntilDay - world.time.totalDays} dias.`,
-            { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+          withBackstageCause(
+            'diplomacy',
+            'state_transition_armistice',
+            {
+              villageId: vA.id,
+              targetId: vB.id,
+              summary: `Tratado de Paz: ${vA.name} & ${vB.name}`,
+              data: { from: 'war', to: 'neutral', wasHolyWar, truceUntilDay: rel.truceUntilDay },
+              time: world.time,
+            },
+            () => {
+              emitEvent?.(
+                'settlement',
+                `Tratado de Paz assinado entre ${vA.name} e ${vB.name}! ${wasHolyWar ? 'A Guerra Santa se encerra' : 'Exaustão de guerra encerra o conflito'} com trégua de ${rel.truceUntilDay - world.time.totalDays} dias.`,
+                { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+              );
+              pushVillageHistory(vA, `Ano ${world.time.year}: Tratado de Paz selado com ${vB.name}.`);
+              pushVillageHistory(vB, `Ano ${world.time.year}: Tratado de Paz selado com ${vA.name}.`);
+            }
           );
-          pushVillageHistory(vA, `Ano ${world.time.year}: Tratado de Paz selado com ${vB.name}.`);
-          pushVillageHistory(vB, `Ano ${world.time.year}: Tratado de Paz selado com ${vA.name}.`);
         } else if (
           !rel.holyWar &&
           vA.primaryFaith &&
@@ -904,19 +939,32 @@ export function updateDiplomacyDaily(
               const initiatorV = initiatorId === vA.id ? vA : vB;
               const targetV = initiatorId === vA.id ? vB : vA;
               const reasonText = HOLY_WAR_REASON_LABELS[reason];
-              pushVillageHistory(
-                initiatorV,
-                `Ano ${world.time.year}: Guerra Santa proclamada contra ${targetV.name} (${reasonText}).`.slice(0, 115)
-              );
-              pushVillageHistory(
-                targetV,
-                `Ano ${world.time.year}: ${initiatorV.name} proclamou Guerra Santa (${reasonText}).`.slice(0, 115)
-              );
-              emitEvent?.(
-                'settlement',
-                `Guerra Santa! ${initiatorV.name} convocou fervor sagrado contra ${targetV.name} por ${reasonText}.`,
-                { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 },
-                { isMilestone: true }
+              withBackstageCause(
+                'diplomacy',
+                'holy_war_proclaimed',
+                {
+                  villageId: initiatorV.id,
+                  targetId: targetV.id,
+                  summary: `Guerra Santa: ${initiatorV.name} -> ${targetV.name} (${reason})`,
+                  data: { reason },
+                  time: world.time,
+                },
+                () => {
+                  pushVillageHistory(
+                    initiatorV,
+                    `Ano ${world.time.year}: Guerra Santa proclamada contra ${targetV.name} (${reasonText}).`.slice(0, 115)
+                  );
+                  pushVillageHistory(
+                    targetV,
+                    `Ano ${world.time.year}: ${initiatorV.name} proclamou Guerra Santa (${reasonText}).`.slice(0, 115)
+                  );
+                  emitEvent?.(
+                    'settlement',
+                    `Guerra Santa! ${initiatorV.name} convocou fervor sagrado contra ${targetV.name} por ${reasonText}.`,
+                    { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 },
+                    { isMilestone: true }
+                  );
+                }
               );
             }
           }
@@ -925,13 +973,26 @@ export function updateDiplomacyDaily(
         if (rel.trust >= 25) {
           rel.state = 'trade_pact';
           rel.lastStateChangeDay = world.time.totalDays;
-          emitEvent?.(
-            'settlement',
-            `Pacto Comercial firmado entre ${vA.name} e ${vB.name}! Rotas de troca e caravanas liberadas.`,
-            { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+          withBackstageCause(
+            'diplomacy',
+            'state_transition_trade_pact',
+            {
+              villageId: vA.id,
+              targetId: vB.id,
+              summary: `Pacto Comercial: ${vA.name} & ${vB.name}`,
+              data: { from: 'neutral', to: 'trade_pact', trust: rel.trust },
+              time: world.time,
+            },
+            () => {
+              emitEvent?.(
+                'settlement',
+                `Pacto Comercial firmado entre ${vA.name} e ${vB.name}! Rotas de troca e caravanas liberadas.`,
+                { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+              );
+              pushVillageHistory(vA, `Ano ${world.time.year}: Pacto Comercial firmado com ${vB.name}.`);
+              pushVillageHistory(vB, `Ano ${world.time.year}: Pacto Comercial firmado com ${vA.name}.`);
+            }
           );
-          pushVillageHistory(vA, `Ano ${world.time.year}: Pacto Comercial firmado com ${vB.name}.`);
-          pushVillageHistory(vB, `Ano ${world.time.year}: Pacto Comercial firmado com ${vA.name}.`);
         } else if (
           !inGracePeriod &&
           rel.trust <= -45 &&
@@ -947,38 +1008,83 @@ export function updateDiplomacyDaily(
           rel.lastStateChangeDay = world.time.totalDays;
           rel.lastSkirmishDay = world.time.totalDays;
           cancelInterVillageCaravansForPair(world, vA.id, vB.id);
-          emitEvent?.(
-            'settlement',
-            `Declaração de Guerra! Tensões fronteiriças inflamaram combate entre ${vA.name} e ${vB.name}.`,
-            { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+          withBackstageCause(
+            'diplomacy',
+            'state_transition_war',
+            {
+              villageId: vA.id,
+              targetId: vB.id,
+              summary: `Guerra declarada: ${vA.name} vs ${vB.name}`,
+              data: { from: 'neutral', to: 'war', trust: rel.trust },
+              time: world.time,
+            },
+            () => {
+              emitEvent?.(
+                'settlement',
+                `Declaração de Guerra! Tensões fronteiriças inflamaram combate entre ${vA.name} e ${vB.name}.`,
+                { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+              );
+              pushVillageHistory(vA, `Ano ${world.time.year}: Guerra declarada contra ${vB.name}.`);
+              pushVillageHistory(vB, `Ano ${world.time.year}: Guerra declarada contra ${vA.name}.`);
+            }
           );
-          pushVillageHistory(vA, `Ano ${world.time.year}: Guerra declarada contra ${vB.name}.`);
-          pushVillageHistory(vB, `Ano ${world.time.year}: Guerra declarada contra ${vA.name}.`);
         }
       } else if (rel.state === 'trade_pact') {
         if (rel.trust >= 60) {
           rel.state = 'defensive_alliance';
           rel.lastStateChangeDay = world.time.totalDays;
-          emitEvent?.(
-            'settlement',
-            `Aliança Defensiva selada entre ${vA.name} e ${vB.name}! Reforços militares e socorro mútuo garantidos.`,
-            { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+          withBackstageCause(
+            'diplomacy',
+            'state_transition_alliance',
+            {
+              villageId: vA.id,
+              targetId: vB.id,
+              summary: `Aliança Defensiva: ${vA.name} & ${vB.name}`,
+              data: { from: 'trade_pact', to: 'defensive_alliance', trust: rel.trust },
+              time: world.time,
+            },
+            () => {
+              emitEvent?.(
+                'settlement',
+                `Aliança Defensiva selada entre ${vA.name} e ${vB.name}! Reforços militares e socorro mútuo garantidos.`,
+                { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+              );
+              pushVillageHistory(vA, `Ano ${world.time.year}: Aliança Defensiva selada com ${vB.name}.`);
+              pushVillageHistory(vB, `Ano ${world.time.year}: Aliança Defensiva selada com ${vA.name}.`);
+            }
           );
-          pushVillageHistory(vA, `Ano ${world.time.year}: Aliança Defensiva selada com ${vB.name}.`);
-          pushVillageHistory(vB, `Ano ${world.time.year}: Aliança Defensiva selada com ${vA.name}.`);
         } else if (rel.trust < 15) {
           rel.state = 'neutral';
           rel.lastStateChangeDay = world.time.totalDays;
-          emitEvent?.(
-            'settlement',
-            `Pacto Comercial entre ${vA.name} e ${vB.name} expirou devido ao afastamento entre as comunidades.`,
-            { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+          withBackstageCause(
+            'diplomacy',
+            'state_transition_pact_expired',
+            {
+              villageId: vA.id,
+              targetId: vB.id,
+              summary: `Pacto Comercial expirou: ${vA.name} & ${vB.name}`,
+              data: { from: 'trade_pact', to: 'neutral', trust: rel.trust },
+              time: world.time,
+            },
+            () => {
+              emitEvent?.(
+                'settlement',
+                `Pacto Comercial entre ${vA.name} e ${vB.name} expirou devido ao afastamento entre as comunidades.`,
+                { x: (vA.centerX + vB.centerX) * 0.5, y: (vA.centerY + vB.centerY) * 0.5 }
+              );
+            }
           );
         }
       } else if (rel.state === 'defensive_alliance') {
         if (rel.trust < 40) {
           rel.state = 'trade_pact';
           rel.lastStateChangeDay = world.time.totalDays;
+          emitBackstageEvent('diplomacy', 'state_transition_alliance_downgraded', {
+            villageId: vA.id,
+            targetId: vB.id,
+            data: { from: 'defensive_alliance', to: 'trade_pact', trust: rel.trust },
+            time: world.time,
+          });
         }
       }
     }
@@ -1056,6 +1162,20 @@ export function spawnRacialSettlement(
   };
 
   world.villages.push(village);
+  recordLedgerFlow('food', 'created', 'external', 'village_stock', village.food, 'racial_settlement_initial_stock', {
+    villageId: village.id,
+    time: world.time,
+  });
+  recordLedgerFlow('wood', 'created', 'external', 'village_stock', village.wood, 'racial_settlement_initial_stock', {
+    villageId: village.id,
+    time: world.time,
+  });
+  if ((village.pelts ?? 0) > 0) {
+    recordLedgerFlow('pelts', 'created', 'external', 'village_stock', village.pelts ?? 0, 'racial_settlement_initial_stock', {
+      villageId: village.id,
+      time: world.time,
+    });
+  }
 
   // 1. Fogueira central
   clearNaturalObstaclesInFootprint(world, site.x, site.y, 'campfire', village);
@@ -1920,16 +2040,32 @@ export function stepInterVillageCaravans(
         let extraRacialText = '';
         if (caravan.cargoKind === 'food') {
           toV.food += 15;
+          recordLedgerFlow('food', 'created', 'external', 'village_stock', 15, 'inter_village_caravan_unpaired', {
+            villageId: toV.id,
+            time: world.time,
+          });
         } else if (caravan.cargoKind === 'wood') {
           toV.wood += 15;
+          recordLedgerFlow('wood', 'created', 'external', 'village_stock', 15, 'inter_village_caravan_unpaired', {
+            villageId: toV.id,
+            time: world.time,
+          });
         } else if (caravan.cargoKind === 'herbs') {
           const hut = world.structures.find(
             (s) => s.kind === 'herbalist_hut' && s.complete && s.villageId === toV.id
           );
           if (hut) {
             hut.herbStock = (hut.herbStock ?? 0) + 6;
+            recordLedgerFlow('herbs', 'created', 'external', 'apothecary', 6, 'inter_village_caravan_unpaired', {
+              villageId: toV.id,
+              time: world.time,
+            });
           } else {
             toV.food += 10;
+            recordLedgerFlow('food', 'created', 'external', 'village_stock', 10, 'inter_village_caravan_unpaired', {
+              villageId: toV.id,
+              time: world.time,
+            });
           }
         } else {
           toV.materials = toV.materials ?? {};
@@ -1948,10 +2084,23 @@ export function stepInterVillageCaravans(
         }
 
         const cargoLabelPt = CARGO_KIND_LABELS_PT[caravan.cargoKind] ?? caravan.cargoKind;
-        emitEvent?.(
-          'settlement',
-          `Comboio comercial de ${fromV.name} entregou remessa de ${cargoLabelPt} em ${toV.name}${extraRacialText}!`,
-          { x: toV.centerX, y: toV.centerY }
+        withBackstageCause(
+          'diplomacy',
+          'inter_village_caravan_delivered',
+          {
+            villageId: toV.id,
+            targetId: fromV.id,
+            summary: `Comboio de ${fromV.name} entregou ${cargoLabelPt} em ${toV.name}`,
+            data: { cargoKind: caravan.cargoKind, fromVillageId: fromV.id, toVillageId: toV.id },
+            time: world.time,
+          },
+          () => {
+            emitEvent?.(
+              'settlement',
+              `Comboio comercial de ${fromV.name} entregou remessa de ${cargoLabelPt} em ${toV.name}${extraRacialText}!`,
+              { x: toV.centerX, y: toV.centerY }
+            );
+          }
         );
       } else {
         // Retornou à base: encerra comboio

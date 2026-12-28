@@ -22,6 +22,7 @@ import {
 } from './placement';
 import { addAcquiredTrait, addDiaryEntry, hasInnateTrait, hasMagicAffinity } from './traits';
 import { notifyProtagonistEvent } from './protagonists';
+import { recordLedgerFlow } from './backstageHistory';
 import {
   getHunterWeapon,
   getWeaponProfessionAffinity,
@@ -1069,7 +1070,14 @@ function ensureFarmPlotsForSingleVillage(
     if (!chosen) break;
 
     if (needsWoodCost) {
+      const prevWood = village.wood;
       village.wood = Math.max(0, village.wood - FARM_PLOT_WOOD_COST);
+      const spent = prevWood - village.wood;
+      if (spent > 0) {
+        recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', spent, 'build_farm_plot', {
+          villageId: village.id,
+        });
+      }
     }
 
     if (chosen.needsClear) {

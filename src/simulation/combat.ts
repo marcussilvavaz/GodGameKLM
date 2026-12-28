@@ -63,6 +63,7 @@ import {
   isPointOnBridge,
   moveEntityTowardWithBridge,
 } from './mapGenerator';
+import { withBackstageCause } from './backstageHistory';
 import {
   getSolidCollisionRadiusForDecor,
   getSolidCollisionRadiusForStructure,
@@ -1199,32 +1200,45 @@ export function grantCharacterXp(
     const hpGain = Math.max(2, agent.maxHp - oldMax);
     applyAgentHpDelta(agent, hpGain);
 
-    addDiaryEntry(
-      agent,
-      world.time,
-      `Alcançou o Nível ${agent.level} após suas vivências no vale.`,
-      'milestone'
+    withBackstageCause(
+      'social',
+      'agent_level_up',
+      {
+        actorId: agent.id,
+        villageId: agent.villageId,
+        time: world.time,
+        summary: `${agent.name} alcançou o Nível ${agent.level}`,
+        data: { level: agent.level, species: agent.species },
+      },
+      () => {
+        addDiaryEntry(
+          agent,
+          world.time,
+          `Alcançou o Nível ${agent.level} após suas vivências no vale.`,
+          'milestone'
+        );
+        notifyProtagonistEvent(
+          world,
+          agent,
+          'milestone',
+          `${agent.name} alcançou o Nível ${agent.level}!`
+        );
+        pushVisualEffectCue(world, {
+          kind: 'mastery_glow',
+          x: agent.x,
+          y: agent.y - 28,
+        });
+        if (emitEvent && agent.level >= 3) {
+          const homeVillage =
+            world.villages.find((v) => v.id === agent.villageId) ?? world.villages[0];
+          emitEvent(
+            'settlement',
+            `${agent.name} alcançou o Nível ${agent.level} em ${homeVillage?.name ?? 'a aldeia'}.`,
+            { agentId: agent.id, x: agent.x, y: agent.y }
+          );
+        }
+      }
     );
-    notifyProtagonistEvent(
-      world,
-      agent,
-      'milestone',
-      `${agent.name} alcançou o Nível ${agent.level}!`
-    );
-    pushVisualEffectCue(world, {
-      kind: 'mastery_glow',
-      x: agent.x,
-      y: agent.y - 28,
-    });
-    if (emitEvent && agent.level >= 3) {
-      const homeVillage =
-        world.villages.find((v) => v.id === agent.villageId) ?? world.villages[0];
-      emitEvent(
-        'settlement',
-        `${agent.name} alcançou o Nível ${agent.level} em ${homeVillage?.name ?? 'a aldeia'}.`,
-        { agentId: agent.id, x: agent.x, y: agent.y }
-      );
-    }
   }
 
   return leveledUp;
@@ -1328,18 +1342,32 @@ export function enterUnconsciousState(
     rollTimer: 2.2,
   };
 
-  pushCombatTextCue(world, {
-    x: agent.x,
-    y: agent.y - 38,
-    text: 'Inconsciente!',
-    outcome: 'crit',
-    targetAgentId: agent.id,
-  });
-  notifyProtagonistEvent(
-    world,
-    agent,
-    'danger',
-    `${agent.name} caiu inconsciente após enfrentar ${attackerLabel}!`
+  withBackstageCause(
+    'combat',
+    'agent_unconscious',
+    {
+      actorId: agent.id,
+      targetId: attackerAgentId ?? undefined,
+      villageId: agent.villageId,
+      summary: `${agent.name} caiu inconsciente (${attackerLabel})`,
+      data: { attackerLabel, durationSeconds },
+      time: world.time,
+    },
+    () => {
+      pushCombatTextCue(world, {
+        x: agent.x,
+        y: agent.y - 38,
+        text: 'Inconsciente!',
+        outcome: 'crit',
+        targetAgentId: agent.id,
+      });
+      notifyProtagonistEvent(
+        world,
+        agent,
+        'danger',
+        `${agent.name} caiu inconsciente após enfrentar ${attackerLabel}!`
+      );
+    }
   );
 }
 
@@ -1363,15 +1391,30 @@ export function recoverFromUnconscious(
   const healHp = Math.max(2, Math.round(agent.maxHp * 0.24));
   agent.hp = 0;
   applyAgentHpDelta(agent, healHp);
-  grantToughnessAndSurvivalTraits(agent, world, rng, rescuerName ? 40 : 35);
+  withBackstageCause(
+    'combat',
+    'agent_recovered_unconscious',
+    {
+      actorId: agent.id,
+      villageId: agent.villageId,
+      summary: rescuerName
+        ? `${agent.name} socorrido por ${rescuerName}`
+        : `${agent.name} despertou da inconsciência`,
+      data: { rescuerName: rescuerName ?? null, healHp },
+      time: world.time,
+    },
+    () => {
+      grantToughnessAndSurvivalTraits(agent, world, rng, rescuerName ? 40 : 35);
 
-  addDiaryEntry(
-    agent,
-    world.time,
-    rescuerName
-      ? `Foi resgatado inconsciente por ${rescuerName} e resistiu à morte.`
-      : `Despertou após ficar inconsciente à beira da morte.`,
-    'milestone'
+      addDiaryEntry(
+        agent,
+        world.time,
+        rescuerName
+          ? `Foi resgatado inconsciente por ${rescuerName} e resistiu à morte.`
+          : `Despertou após ficar inconsciente à beira da morte.`,
+        'milestone'
+      );
+    }
   );
   pushCombatTextCue(world, {
     x: agent.x,

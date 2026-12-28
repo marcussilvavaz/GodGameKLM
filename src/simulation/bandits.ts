@@ -23,6 +23,11 @@ import {
 import { clearNaturalObstaclesInFootprint, overlapsBuiltObjects } from './placement';
 import { createDefaultAgentPersistenceFields, createDefaultBag } from './inventory';
 import {
+  recordCoinDelta,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
+import {
   computeSafeRepelStep,
   getActiveWhisperOverride,
 } from './whisperUniversal';
@@ -619,6 +624,18 @@ export function foundBanditCamp(
     initialBandSize,
   };
   world.banditCamps.push(camp);
+  if ((camp.food ?? 0) > 0) {
+    recordLedgerFlow('food', 'created', 'external', 'camp_stock', camp.food ?? 0, 'bandit_camp_initial_stock', {
+      campId: camp.id,
+      time: world.time,
+    });
+  }
+  if (camp.plunder > 0) {
+    recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', camp.plunder, 'bandit_camp_initial_stock', {
+      campId: camp.id,
+      time: world.time,
+    });
+  }
 
   for (let i = 0; i < initialBandSize; i++) {
     const role: BanditRole = i === 0 ? 'leader' : i === 1 ? 'archer' : 'raider';
@@ -697,6 +714,12 @@ export function summonSingleDivineBandit(
       isDivineAnchor: true,
     };
     world.banditCamps.push(targetCamp);
+    if ((targetCamp.food ?? 0) > 0) {
+      recordLedgerFlow('food', 'created', 'external', 'camp_stock', targetCamp.food ?? 0, 'divine_bandit_anchor_initial', {
+        campId: targetCamp.id,
+        time: world.time,
+      });
+    }
     createdAnchorCamp = true;
   }
 
@@ -855,10 +878,22 @@ export function updateBanditCampsDaily(
   if (activeCount < targetCap) {
     const created = foundBanditCamp(world, rng);
     if (created) {
-      emitEvent?.('raid', `Rumores apontam salteadores montando o ${created.name} além da estrada!`, {
-        x: created.centerX,
-        y: created.centerY,
-      });
+      withBackstageCause(
+        'bandits',
+        'bandit_camp_founded',
+        {
+          targetId: created.id,
+          time: world.time,
+          summary: `Acampamento bandido fundado: ${created.name}`,
+          data: { campId: created.id, x: created.centerX, y: created.centerY },
+        },
+        () => {
+          emitEvent?.('raid', `Rumores apontam salteadores montando o ${created.name} além da estrada!`, {
+            x: created.centerX,
+            y: created.centerY,
+          });
+        }
+      );
     }
   }
 
@@ -929,7 +964,14 @@ export function tryMigrateNomadicBanditCamp(
   camp.biomeTheme = nextSite.biomeTheme;
   camp.anchorChunkKey = `${nextSite.col},${nextSite.row}`;
   camp.lastMigrationDay = world.time.totalDays;
-  camp.food = Math.max(camp.food ?? 0, 2);
+  const prevCampFood = camp.food ?? 0;
+  camp.food = Math.max(prevCampFood, 2);
+  if (camp.food > prevCampFood) {
+    recordLedgerFlow('food', 'created', 'external', 'camp_stock', camp.food - prevCampFood, 'bandit_camp_migrate_floor', {
+      campId: camp.id,
+      time: world.time,
+    });
+  }
 
   // Move apenas tendas improvisadas existentes (`bandit_tent`), nunca estruturas permanentes
   const tents = world.structures.filter((s) => s.kind === 'bandit_tent' && s.villageId === camp.id);
@@ -1172,6 +1214,11 @@ export function attemptBanditExtortion(
     if (camp) {
       camp.plunder += toll;
       camp.lastExtortDay = world.time.totalDays;
+      recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', toll, 'bandit_extort_toll', {
+        campId: camp.id,
+        entityId: bandit.id,
+        time: world.time,
+      });
     }
     bandit.banditExtortCooldownUntilDay = world.time.totalDays + 1;
     bandit.banditState = 'retreating';
@@ -1298,6 +1345,11 @@ export function tryBanditAmbushCaravan(
     if (camp) {
       camp.plunder += demandedToll;
       camp.lastExtortDay = world.time.totalDays;
+      recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', demandedToll, 'bandit_caravan_toll', {
+        campId: camp.id,
+        entityId: chosen[0].id,
+        time: world.time,
+      });
     }
     recordNemesisDeed(
       world,
@@ -1441,9 +1493,19 @@ export function stepBanditWorld(
     if (bandit.needs.hunger >= 55) {
       if ((bandit.carryingFood ?? 0) >= 1) {
         bandit.carryingFood -= 1;
+        recordLedgerFlow('food', 'consumed', 'agent_carry', 'external', 1, 'bandit_eat_carry', {
+          entityId: bandit.id,
+          campId: camp?.id,
+          time: world.time,
+        });
         bandit.needs.hunger = Math.max(0, bandit.needs.hunger - 48);
       } else if (camp && (camp.food ?? 0) >= 1) {
         camp.food = (camp.food ?? 0) - 1;
+        recordLedgerFlow('food', 'consumed', 'camp_stock', 'external', 1, 'bandit_eat_camp', {
+          entityId: bandit.id,
+          campId: camp.id,
+          time: world.time,
+        });
         bandit.needs.hunger = Math.max(0, bandit.needs.hunger - 48);
         bandit.thought = 'Comendo provisões do acampamento.';
       }
@@ -1825,7 +1887,14 @@ export function stepBanditWorld(
                 const stolen = Math.min(victim.coins, 8);
                 victim.coins -= stolen;
                 killer.coins += stolen;
-                if (camp) camp.plunder += stolen;
+                if (camp && stolen > 0) {
+                  camp.plunder += stolen;
+                  recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', stolen, 'bandit_kill_loot', {
+                    campId: camp.id,
+                    entityId: killer.id,
+                    time: world.time,
+                  });
+                }
                 updateVillageProfessions(world);
               },
             },
@@ -1863,7 +1932,14 @@ export function stepBanditWorld(
                 const stolen = Math.min(victim.coins, 8);
                 victim.coins -= stolen;
                 killer.coins += stolen;
-                if (camp) camp.plunder += stolen;
+                if (camp && stolen > 0) {
+                  camp.plunder += stolen;
+                  recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', stolen, 'bandit_kill_loot', {
+                    campId: camp.id,
+                    entityId: killer.id,
+                    time: world.time,
+                  });
+                }
                 updateVillageProfessions(world);
               },
             },
@@ -1909,7 +1985,14 @@ export function stepBanditWorld(
         if (dPouch <= 28) {
           nearestPouch.claimed = true;
           const idx = world.lootPouches.indexOf(nearestPouch);
-          if (idx >= 0) world.lootPouches.splice(idx, 1);
+          if (idx >= 0) {
+            world.lootPouches.splice(idx, 1);
+            recordLedgerFlow('pouch_count', 'consumed', 'loot_pouch', 'external', 1, 'bandit_loot_pouch', {
+              entityId: bandit.id,
+              campId: camp?.id,
+              time: world.time,
+            });
+          }
           const preserved = equipValuableLootOnNpc(bandit, nearestPouch);
           const coinsGain = Math.max(0, Math.floor(nearestPouch.coins ?? 0));
           const materialUnits = nearestPouch.materials
@@ -1927,7 +2010,18 @@ export function stepBanditWorld(
           const totalGain = coinsGain + extraPlunder;
           if (totalGain > 0) {
             bandit.coins += totalGain;
-            if (camp) camp.plunder += totalGain;
+            // coinsGain é transferência pouch -> bandido (zero-net); apenas extraPlunder cria moedas novas.
+            if (extraPlunder > 0) {
+              recordCoinDelta('plunder_extortion_other', extraPlunder);
+            }
+            if (camp) {
+              camp.plunder += totalGain;
+              recordLedgerFlow('plunder', 'created', 'external', 'camp_stock', totalGain, 'bandit_pouch_plunder', {
+                campId: camp.id,
+                entityId: bandit.id,
+                time: world.time,
+              });
+            }
           }
           bandit.action = 'wandering';
           bandit.targetId = null;
@@ -2004,7 +2098,14 @@ export function stepBanditWorld(
             bandit.actionProgress = 0;
             bestFoodNode.amount = Math.max(0, bestFoodNode.amount - 1);
             bandit.needs.hunger = Math.max(0, bandit.needs.hunger - 45);
-            if (camp) camp.food = (camp.food ?? 0) + 1;
+            if (camp) {
+              camp.food = (camp.food ?? 0) + 1;
+              recordLedgerFlow('food', 'created', 'external', 'camp_stock', 1, 'bandit_forage', {
+                campId: camp.id,
+                entityId: bandit.id,
+                time: world.time,
+              });
+            }
           }
         }
         continue;
@@ -2052,7 +2153,14 @@ export function stepBanditWorld(
                 ? 3
                 : 1;
             bandit.needs.hunger = Math.max(0, bandit.needs.hunger - 52);
-            if (camp) camp.food = (camp.food ?? 0) + gainedFood;
+            if (camp && gainedFood > 0) {
+              camp.food = (camp.food ?? 0) + gainedFood;
+              recordLedgerFlow('food', 'created', 'external', 'camp_stock', gainedFood, 'bandit_hunt', {
+                campId: camp.id,
+                entityId: bandit.id,
+                time: world.time,
+              });
+            }
           } else if (isFlightCapableBirdSpecies(bestPrey.species)) {
             bestPrey.state = 'fleeing';
             bestPrey.flightTimer = Math.max(bestPrey.flightTimer ?? 0, 3.5);

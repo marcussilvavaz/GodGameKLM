@@ -16,6 +16,7 @@ import type {
 } from '../types/world';
 import { createRng, getChunkBiomeAt, isBridgeActive, isPointInWater, MOUNTAIN_BAND_Y } from './mapGenerator';
 import { clearNaturalObstaclesInFootprint, overlapsBuiltObjects } from './placement';
+import { emitBackstageEvent, recordLedgerFlow, withBackstageCause } from './backstageHistory';
 import {
   addClanHistoryMilestone,
   foundClan,
@@ -503,33 +504,53 @@ export function runVillageCouncilElection(
   village.council = council;
   syncVillageCouncilRoles(world, village);
 
-  if (winnerClan) {
-    addClanHistoryMilestone(
-      winnerClan,
-      `Venceu o Conselho de ${village.name} no Ano ${world.time.year} (${getVillageCouncilFocusLabel(rulingFocus)})`
-    );
-  }
-  if (marshal?.clanId && marshal.clanId !== winnerClan?.id) {
-    const marshalClan = getClanById(world, marshal.clanId);
-    if (marshalClan) {
-      addClanHistoryMilestone(
-        marshalClan,
-        `${marshal.name} assumiu como Marechal de ${village.name} no Ano ${world.time.year}`
+  withBackstageCause(
+    'council',
+    'council_election',
+    {
+      actorId: chief.id,
+      villageId: village.id,
+      summary: `Conselho eleito em ${village.name}: ${chief.name} (${rulingFocus})`,
+      data: {
+        chiefId: chief.id,
+        marshalId: marshal?.id ?? null,
+        treasurerId: treasurer?.id ?? null,
+        chiefClanId: effectiveChiefClanId,
+        rulingFocus,
+        nextElectionYear: council.nextElectionYear,
+      },
+      time: world.time,
+    },
+    () => {
+      if (winnerClan) {
+        addClanHistoryMilestone(
+          winnerClan,
+          `Venceu o Conselho de ${village.name} no Ano ${world.time.year} (${getVillageCouncilFocusLabel(rulingFocus)})`
+        );
+      }
+      if (marshal?.clanId && marshal.clanId !== winnerClan?.id) {
+        const marshalClan = getClanById(world, marshal.clanId);
+        if (marshalClan) {
+          addClanHistoryMilestone(
+            marshalClan,
+            `${marshal.name} assumiu como Marechal de ${village.name} no Ano ${world.time.year}`
+          );
+        }
+      }
+      if (treasurer?.clanId && treasurer.clanId !== winnerClan?.id && treasurer.clanId !== marshal?.clanId) {
+        const treasClan = getClanById(world, treasurer.clanId);
+        if (treasClan) {
+          addClanHistoryMilestone(
+            treasClan,
+            `${treasurer.name} assumiu como Tesoureiro de ${village.name} no Ano ${world.time.year}`
+          );
+        }
+      }
+      pushVillageHistory(
+        village,
+        `Ano ${world.time.year}: Conselho eleito — Chefe ${chief.name} (${getVillageCouncilFocusLabel(rulingFocus)}).`
       );
     }
-  }
-  if (treasurer?.clanId && treasurer.clanId !== winnerClan?.id && treasurer.clanId !== marshal?.clanId) {
-    const treasClan = getClanById(world, treasurer.clanId);
-    if (treasClan) {
-      addClanHistoryMilestone(
-        treasClan,
-        `${treasurer.name} assumiu como Tesoureiro de ${village.name} no Ano ${world.time.year}`
-      );
-    }
-  }
-  pushVillageHistory(
-    village,
-    `Ano ${world.time.year}: Conselho eleito — Chefe ${chief.name} (${getVillageCouncilFocusLabel(rulingFocus)}).`
   );
 
   // Atualiza rivalidade entre clãs derrotados e o clã vencedor na mesma vila
@@ -685,31 +706,45 @@ export function handleCouncilSuccessionForVillage(
     if (successor) {
       council.chiefAgentId = successor.id;
       taken.add(successor.id);
-      council.rulingFocus = deriveCouncilRulingFocus(successor, world, village);
+      const newFocus = deriveCouncilRulingFocus(successor, world, village);
+      council.rulingFocus = newFocus;
       changed = true;
-      pushVillageHistory(
-        village,
-        `Ano ${world.time.year}: ${successor.name} assumiu como novo Chefe do Conselho.`
-      );
-      if (successor.clanId) {
-        const succClan = getClanById(world, successor.clanId);
-        if (succClan) {
-          addClanHistoryMilestone(
-            succClan,
-            `${successor.name} assumiu a chefia do Conselho de ${village.name} no Ano ${world.time.year}`
+      withBackstageCause(
+        'council',
+        'council_succession_chief',
+        {
+          actorId: successor.id,
+          villageId: village.id,
+          summary: `${successor.name} assumiu como Chefe de ${village.name} (${newFocus})`,
+          data: { deceasedId, chiefClanId: council.chiefClanId, rulingFocus: newFocus },
+          time: world.time,
+        },
+        () => {
+          pushVillageHistory(
+            village,
+            `Ano ${world.time.year}: ${successor.name} assumiu como novo Chefe do Conselho.`
+          );
+          if (successor.clanId) {
+            const succClan = getClanById(world, successor.clanId);
+            if (succClan) {
+              addClanHistoryMilestone(
+                succClan,
+                `${successor.name} assumiu a chefia do Conselho de ${village.name} no Ano ${world.time.year}`
+              );
+            }
+          }
+          emitEvent?.(
+            'clan',
+            `Sucessão no Conselho de ${village.name}: ${successor.name} assumiu como novo Chefe.`,
+            {
+              agentId: successor.id,
+              structureId: campfire?.id,
+              x: campfire?.x ?? village.centerX,
+              y: campfire?.y ?? village.centerY,
+            },
+            rulingClan?.crest
           );
         }
-      }
-      emitEvent?.(
-        'clan',
-        `Sucessão no Conselho de ${village.name}: ${successor.name} assumiu como novo Chefe.`,
-        {
-          agentId: successor.id,
-          structureId: campfire?.id,
-          x: campfire?.x ?? village.centerX,
-          y: campfire?.y ?? village.centerY,
-        },
-        rulingClan?.crest
       );
     }
   }
@@ -825,13 +860,34 @@ export function updateClanRivalriesDaily(world: WorldState): void {
         if (delta === 0 && avgMood >= 70 && !crowded) {
           delta = -1;
         }
-        clan.rivalryScore = Math.max(0, Math.min(100, (clan.rivalryScore ?? 0) + delta));
+        const prevScore = clan.rivalryScore ?? 0;
+        const nextScore = Math.max(0, Math.min(100, prevScore + delta));
+        clan.rivalryScore = nextScore;
+        if (Math.abs(nextScore - prevScore) >= 3) {
+          emitBackstageEvent('clans', 'clan_rivalry_update', {
+            actorId: clan.id,
+            targetId: rival.id,
+            villageId: village.id,
+            summary: `Rivalidade ${clan.name} -> ${rival.name}: ${prevScore} -> ${nextScore}`,
+            data: { prevScore, nextScore, delta: nextScore - prevScore, crowded, avgMood: Math.round(avgMood) },
+            time: world.time,
+          });
+        }
       } else if (crowded && village.council?.chiefClanId && village.council.chiefClanId !== clan.id) {
         // Superlotação começa a criar atrito contra o clã governante
         const ruling = clans.find((other) => other.id === village.council?.chiefClanId);
         if (ruling) {
+          const prevScore = clan.rivalryScore ?? 0;
           clan.rivalClanId = ruling.id;
-          clan.rivalryScore = Math.min(100, (clan.rivalryScore ?? 0) + 12);
+          clan.rivalryScore = Math.min(100, prevScore + 12);
+          emitBackstageEvent('clans', 'clan_rivalry_started', {
+            actorId: clan.id,
+            targetId: ruling.id,
+            villageId: village.id,
+            summary: `Rivalidade iniciada: ${clan.name} vs ${ruling.name}`,
+            data: { prevScore, nextScore: clan.rivalryScore, crowded },
+            time: world.time,
+          });
         }
       }
 
@@ -1181,9 +1237,22 @@ export function tryTriggerOrganicVillageSplit(
     council: createDefaultVillageCouncil(world.time.year + 2),
   };
 
-  pushVillageHistory(
-    motherVillage,
-    `Ano ${world.time.year}: Cisão orgânica — ${dissidents.length} dissidentes fundaram ${villageName}.`
+  withBackstageCause(
+    'council',
+    'village_organic_split',
+    {
+      villageId: newVillage.id,
+      targetId: motherVillage.id,
+      summary: `Cisão de ${motherVillage.name}: ${dissidents.length} fundaram ${villageName}`,
+      data: { dissidentsCount: dissidents.length, motherVillageId: motherVillage.id },
+      time: world.time,
+    },
+    () => {
+      pushVillageHistory(
+        motherVillage,
+        `Ano ${world.time.year}: Cisão orgânica — ${dissidents.length} dissidentes fundaram ${villageName}.`
+      );
+    }
   );
 
   // Libera o chunk da nova vila de reivindicações antigas (se houver)
@@ -1194,6 +1263,24 @@ export function tryTriggerOrganicVillageSplit(
   }
 
   world.villages.push(newVillage);
+  if (newVillage.food > 0) {
+    recordLedgerFlow('food', 'created', 'external', 'village_stock', newVillage.food, 'village_split_initial_stock', {
+      villageId: newVillage.id,
+      time: world.time,
+    });
+  }
+  if (newVillage.wood > 0) {
+    recordLedgerFlow('wood', 'created', 'external', 'village_stock', newVillage.wood, 'village_split_initial_stock', {
+      villageId: newVillage.id,
+      time: world.time,
+    });
+  }
+  if ((newVillage.pelts ?? 0) > 0) {
+    recordLedgerFlow('pelts', 'created', 'external', 'village_stock', newVillage.pelts ?? 0, 'village_split_initial_stock', {
+      villageId: newVillage.id,
+      time: world.time,
+    });
+  }
 
   // Ergue fogueira central já acesa e limpa obstáculos naturais no footprint
   clearNaturalObstaclesInFootprint(world, site.x, site.y, 'campfire', newVillage);

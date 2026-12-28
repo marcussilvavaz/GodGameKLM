@@ -70,6 +70,12 @@ import {
   tryTriggerRelentlessEndurance,
 } from './races';
 import { getWorldRules } from './worldRules';
+import {
+  emitBackstageEvent,
+  recordBackstageAttachment,
+  recordCoinDelta,
+  withBackstageCause,
+} from './backstageHistory';
 
 export const DUNGEON_ROOM_WIDTH = 360;
 export const DUNGEON_ROOM_HEIGHT = 220;
@@ -244,6 +250,11 @@ export function recordDungeonFloorVisited(
   const prevTheme = Math.max(0, Math.floor(world.highestVisitedFloorByTheme[theme] ?? 0));
   if (safeFloor > prevTheme) {
     world.highestVisitedFloorByTheme[theme] = safeFloor;
+    emitBackstageEvent('dungeon', 'dungeon_new_deepest_floor', {
+      summary: `Novo andar recorde (${theme}): Andar ${safeFloor}`,
+      data: { theme, prevFloor: prevTheme, floor: safeFloor, dungeonId: dungeon?.id ?? null },
+      time: world.time,
+    });
   }
   if (dungeon) {
     const prevDungeon = Math.max(0, Math.floor(dungeon.deepestReachedFloor ?? 0));
@@ -727,6 +738,10 @@ function addMaterialsToRecord(
 
 function appendGuildHistory(gp: GuildParty, line: string): void {
   gp.history = [line, ...(gp.history ?? [])].slice(0, 6);
+  recordBackstageAttachment('guildParty.history', line, {
+    actorId: gp.id,
+    villageId: gp.villageId,
+  });
 }
 
 /**
@@ -848,16 +863,31 @@ export function startDungeonRun(
         world.adventurerParties.splice(idx, 1);
       }
     }
-    appendGuildHistory(
-      guildParty,
-      `Dia ${world.time.totalDays}: Entrou ${DUNGEON_THEME_CATALOG[theme].prepositionName} (Andar ${startFloor}).`
-    );
   }
-
-  options?.emitEvent?.(
+  withBackstageCause(
     'dungeon',
-    `${guildParty ? guildParty.name : aliveMembers[0].name} desceu ${DUNGEON_THEME_CATALOG[theme].prepositionName} (Andar ${startFloor})!`,
-    { agentId: aliveMembers[0].id, dungeonId: dungeon.id, x: dungeon.x, y: dungeon.y }
+    'dungeon_entered',
+    {
+      actorId: aliveMembers[0].id,
+      targetId: dungeon.id,
+      villageId: guildParty?.villageId ?? aliveMembers[0].villageId,
+      time: world.time,
+      summary: `${guildParty ? guildParty.name : aliveMembers[0].name} desceu ${DUNGEON_THEME_CATALOG[theme].prepositionName} (Andar ${startFloor})`,
+      data: { theme, startFloor, memberCount: aliveMembers.length },
+    },
+    () => {
+      if (guildParty) {
+        appendGuildHistory(
+          guildParty,
+          `Dia ${world.time.totalDays}: Entrou ${DUNGEON_THEME_CATALOG[theme].prepositionName} (Andar ${startFloor}).`
+        );
+      }
+      options?.emitEvent?.(
+        'dungeon',
+        `${guildParty ? guildParty.name : aliveMembers[0].name} desceu ${DUNGEON_THEME_CATALOG[theme].prepositionName} (Andar ${startFloor})!`,
+        { agentId: aliveMembers[0].id, dungeonId: dungeon.id, x: dungeon.x, y: dungeon.y }
+      );
+    }
   );
 
   return run;
@@ -893,6 +923,7 @@ function releaseRunMembersToSurface(
       const bonus = coinRemainder > 0 ? 1 : 0;
       if (bonus) coinRemainder--;
       m.coins = (m.coins ?? 0) + coinShare + bonus;
+      recordCoinDelta('loot_and_dungeons', coinShare + bonus);
       addDungeonLootToBag(m, Math.max(1, Math.floor(run.floor / 5)));
       grantCharacterXp(m, 25 + run.floor * 6, world, options.emitEvent);
     }
@@ -986,35 +1017,49 @@ function releaseRunMembersToSurface(
           run.floor
         );
       }
-      appendGuildHistory(
-        guildParty,
-        `Dia ${world.time.totalDays}: Extraiu do Andar ${run.floor} ${DUNGEON_THEME_CATALOG[run.theme].prepositionName} (+${fameGain} Fama).`
-      );
-      if (quest && quest.status === 'active') {
-        quest.status = 'completed';
-        guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
-        if (members.length > 0) {
-          const shareCoins = Math.round(quest.rewardCoins / Math.max(1, members.length));
-          for (const m of members) {
-            m.coins = (m.coins ?? 0) + shareCoins;
-            m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
-            grantCharacterXp(m, quest.rewardXp, world, options.emitEvent);
-            m.guildRank = computeGuildRankForAgent(m);
-          }
-          options.emitEvent?.(
-            'guild',
-            `Contrato "${quest.title}" concluído na extração segura (+${quest.rewardCoins} moedas, +${quest.rewardXp} XP)!`,
-            { x: anchorX, y: anchorY }
+      withBackstageCause(
+        'dungeon',
+        'dungeon_extraction',
+        {
+          actorId: guildParty.id,
+          villageId: guildParty.villageId,
+          summary: `Extração segura do Andar ${run.floor} (${run.theme})`,
+          data: { floor: run.floor, theme: run.theme, fameGain, questCompleted: Boolean(quest && quest.status === 'active') },
+          time: world.time,
+        },
+        () => {
+          appendGuildHistory(
+            guildParty,
+            `Dia ${world.time.totalDays}: Extraiu do Andar ${run.floor} ${DUNGEON_THEME_CATALOG[run.theme].prepositionName} (+${fameGain} Fama).`
           );
+          if (quest && quest.status === 'active') {
+            quest.status = 'completed';
+            guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
+            if (members.length > 0) {
+              const shareCoins = Math.round(quest.rewardCoins / Math.max(1, members.length));
+              for (const m of members) {
+                m.coins = (m.coins ?? 0) + shareCoins;
+                recordCoinDelta('guild_contracts', shareCoins);
+                m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
+                grantCharacterXp(m, quest.rewardXp, world, options.emitEvent);
+                m.guildRank = computeGuildRankForAgent(m);
+              }
+              options.emitEvent?.(
+                'guild',
+                `Contrato "${quest.title}" concluído na extração segura (+${quest.rewardCoins} moedas, +${quest.rewardXp} XP)!`,
+                { x: anchorX, y: anchorY }
+              );
+            }
+          } else if (run.floor >= 1 && members.length > 0) {
+            // Extração segura sem contrato ativo ainda conta como incursão concluída para progressão orgânica
+            guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
+            for (const m of members) {
+              m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
+              m.guildRank = computeGuildRankForAgent(m);
+            }
+          }
         }
-      } else if (run.floor >= 1 && members.length > 0) {
-        // Extração segura sem contrato ativo ainda conta como incursão concluída para progressão orgânica
-        guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
-        for (const m of members) {
-          m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
-          m.guildRank = computeGuildRankForAgent(m);
-        }
-      }
+      );
     }
 
     guildParty.status = 'idle';
@@ -1162,6 +1207,10 @@ export function extractDungeonRunSafely(
   const guildParty = run.guildPartyId
     ? (world.guildParties ?? []).find((gp) => gp.id === run.guildPartyId) ?? null
     : null;
+  const village =
+    world.villages.find((v) => v.id === (guildParty?.villageId ?? aliveMembers[0]?.villageId)) ??
+    world.villages[0] ??
+    null;
   const groupLabel = guildParty?.name ?? aliveMembers[0]?.name ?? 'Expedição';
   const survivors = aliveMembers.length;
   const casualties = Math.max(0, run.casualtyCount ?? 0);
@@ -1177,37 +1226,48 @@ export function extractDungeonRunSafely(
       ? `${run.securedLoot.coins} moedas e ${relicCount} relíquia${relicCount === 1 ? '' : 's'}`
       : `${run.securedLoot.coins} moedas`;
 
-  emitEvent?.(
+  withBackstageCause(
     'dungeon',
-    `${groupLabel} extraiu do Andar ${run.floor} ${themeSpec.prepositionName} (${survivalPart}) com ${lootPart}!`,
+    'dungeon_extraction_complete',
     {
-      ...(aliveMembers[0] ? { agentId: aliveMembers[0].id } : {}),
-      dungeonId: run.dungeonId,
-      x: dungeon?.x ?? world.map.width * 0.5,
-      y: dungeon?.y ?? world.map.height * 0.5,
+      actorId: aliveMembers[0]?.id,
+      targetId: run.dungeonId,
+      villageId: village?.id,
+      time: world.time,
+      summary: `${groupLabel} extraiu do Andar ${run.floor} ${themeSpec.prepositionName}`,
+      data: { floor: run.floor, theme: run.theme, relicCount, lootCoins: run.securedLoot.coins },
+    },
+    () => {
+      emitEvent?.(
+        'dungeon',
+        `${groupLabel} extraiu do Andar ${run.floor} ${themeSpec.prepositionName} (${survivalPart}) com ${lootPart}!`,
+        {
+          ...(aliveMembers[0] ? { agentId: aliveMembers[0].id } : {}),
+          dungeonId: run.dungeonId,
+          x: dungeon?.x ?? world.map.width * 0.5,
+          y: dungeon?.y ?? world.map.height * 0.5,
+        }
+      );
+
+      if (run.floor >= 5 || relicCount > 0) {
+        pushVillageHistory(
+          village,
+          `Ano ${world.time.year}: ${groupLabel} extraiu do Andar ${run.floor} (${themeSpec.name}) com ${lootPart}.`
+        );
+        const recordedClanIds = new Set<string>();
+        for (const hero of aliveMembers) {
+          if (!hero.clanId || recordedClanIds.has(hero.clanId)) continue;
+          const clan = getClanById(world, hero.clanId);
+          if (!clan) continue;
+          recordedClanIds.add(clan.id);
+          addClanHistoryMilestone(
+            clan,
+            `${hero.name} triunfou no Andar ${run.floor} ${themeSpec.prepositionName} no Ano ${world.time.year}`
+          );
+        }
+      }
     }
   );
-
-  const village =
-    (aliveMembers[0] ? getAgentVillage(world, aliveMembers[0]) : undefined) ??
-    world.villages.find((v) => v.id === run.villageId);
-  if (run.floor >= 5 || relicCount > 0) {
-    pushVillageHistory(
-      village,
-      `Ano ${world.time.year}: ${groupLabel} extraiu do Andar ${run.floor} (${themeSpec.name}) com ${lootPart}.`
-    );
-    const recordedClanIds = new Set<string>();
-    for (const hero of aliveMembers) {
-      if (!hero.clanId || recordedClanIds.has(hero.clanId)) continue;
-      const clan = getClanById(world, hero.clanId);
-      if (!clan) continue;
-      recordedClanIds.add(clan.id);
-      addClanHistoryMilestone(
-        clan,
-        `${hero.name} triunfou no Andar ${run.floor} ${themeSpec.prepositionName} no Ano ${world.time.year}`
-      );
-    }
-  }
 
   releaseRunMembersToSurface(world, run, dungeon, {
     deliverSecuredLoot: true,
@@ -1305,23 +1365,37 @@ export function recordDungeonMemberDeath(
   run.casualtyCount = (run.casualtyCount ?? 0) + 1;
 
   const deathMsg = `${deadAgent.name} foi ${cause.toLowerCase()} aos ${Math.floor(deadAgent.age)} anos.`;
-  addDiaryEntry(deadAgent, world.time, deathMsg, 'loss');
-  notifyProtagonistEvent(world, deadAgent, 'death', deathMsg);
+  withBackstageCause(
+    'dungeon',
+    'dungeon_member_death',
+    {
+      actorId: deadAgent.id,
+      targetId: run.dungeonId,
+      villageId: deadAgent.villageId,
+      time: world.time,
+      summary: deathMsg,
+      data: { floor: run.floor, theme: run.theme, killerName },
+    },
+    () => {
+      addDiaryEntry(deadAgent, world.time, deathMsg, 'loss');
+      notifyProtagonistEvent(world, deadAgent, 'death', deathMsg);
 
-  // Grava causa detalhada diretamente no Jazigo/Lápide antes de handleAgentLoss (que respeita dedup por nome)
-  recordDeceasedInMemorial(world, deadAgent, cause, rng);
-  handleAgentLoss(deadAgent, world, (type, msg, target) => emitEvent?.(type, msg, target), {
-    deathCause: 'monster',
-    rng,
-  });
-  handleGuildPartyMemberLoss(world, deadAgent.id, cause, emitEvent);
+      // Grava causa detalhada diretamente no Jazigo/Lápide antes de handleAgentLoss (que respeita dedup por nome)
+      recordDeceasedInMemorial(world, deadAgent, cause, rng);
+      handleAgentLoss(deadAgent, world, (type, msg, target) => emitEvent?.(type, msg, target), {
+        deathCause: 'monster',
+        rng,
+      });
+      handleGuildPartyMemberLoss(world, deadAgent.id, cause, emitEvent);
 
-  emitEvent?.('death', deathMsg, {
-    agentId: deadAgent.id,
-    dungeonId: run.dungeonId,
-    x: dungeon?.x ?? deadAgent.x,
-    y: dungeon?.y ?? deadAgent.y,
-  });
+      emitEvent?.('death', deathMsg, {
+        agentId: deadAgent.id,
+        dungeonId: run.dungeonId,
+        x: dungeon?.x ?? deadAgent.x,
+        y: dungeon?.y ?? deadAgent.y,
+      });
+    }
+  );
 }
 
 function resolveNonCombatRoomEvent(
@@ -1532,15 +1606,28 @@ export function stepDungeonRuns(
         : null;
       const groupLabel = guildParty?.name ?? 'Expedição';
       const themeSpec = DUNGEON_THEME_CATALOG[run.theme];
-      emitEvent?.(
-        'dungeon',
-        `${groupLabel} foi aniquilado no Andar ${run.floor} ${themeSpec.prepositionName} — nenhum sobrevivente retornou.`,
-        { dungeonId: run.dungeonId, x: dungeon?.x ?? world.map.width * 0.5, y: dungeon?.y ?? world.map.height * 0.5 }
-      );
       const runVillage = world.villages.find((v) => v.id === run.villageId);
-      pushVillageHistory(
-        runVillage,
-        `Ano ${world.time.year}: ${groupLabel} foi aniquilado no Andar ${run.floor} (${themeSpec.name}).`
+      withBackstageCause(
+        'dungeon',
+        'dungeon_party_wipe',
+        {
+          targetId: run.dungeonId,
+          villageId: runVillage?.id,
+          time: world.time,
+          summary: `${groupLabel} foi aniquilado no Andar ${run.floor} (${themeSpec.name})`,
+          data: { floor: run.floor, theme: run.theme },
+        },
+        () => {
+          emitEvent?.(
+            'dungeon',
+            `${groupLabel} foi aniquilado no Andar ${run.floor} ${themeSpec.prepositionName} — nenhum sobrevivente retornou.`,
+            { dungeonId: run.dungeonId, x: dungeon?.x ?? world.map.width * 0.5, y: dungeon?.y ?? world.map.height * 0.5 }
+          );
+          pushVillageHistory(
+            runVillage,
+            `Ano ${world.time.year}: ${groupLabel} foi aniquilado no Andar ${run.floor} (${themeSpec.name}).`
+          );
+        }
       );
       releaseRunMembersToSurface(world, run, dungeon, {
         deliverSecuredLoot: false,
@@ -1621,15 +1708,28 @@ export function stepDungeonRuns(
         : null;
       const groupLabel = guildParty?.name ?? 'Expedição';
       const themeSpec = DUNGEON_THEME_CATALOG[run.theme];
-      emitEvent?.(
-        'dungeon',
-        `${groupLabel} foi aniquilado no Andar ${run.floor} ${themeSpec.prepositionName} — nenhum sobrevivente retornou.`,
-        { dungeonId: run.dungeonId, x: dungeon?.x ?? world.map.width * 0.5, y: dungeon?.y ?? world.map.height * 0.5 }
-      );
       const runVillage = world.villages.find((v) => v.id === run.villageId);
-      pushVillageHistory(
-        runVillage,
-        `Ano ${world.time.year}: ${groupLabel} foi aniquilado no Andar ${run.floor} (${themeSpec.name}).`
+      withBackstageCause(
+        'dungeon',
+        'dungeon_party_wipe',
+        {
+          targetId: run.dungeonId,
+          villageId: runVillage?.id,
+          time: world.time,
+          summary: `${groupLabel} foi aniquilado no Andar ${run.floor} (${themeSpec.name})`,
+          data: { floor: run.floor, theme: run.theme },
+        },
+        () => {
+          emitEvent?.(
+            'dungeon',
+            `${groupLabel} foi aniquilado no Andar ${run.floor} ${themeSpec.prepositionName} — nenhum sobrevivente retornou.`,
+            { dungeonId: run.dungeonId, x: dungeon?.x ?? world.map.width * 0.5, y: dungeon?.y ?? world.map.height * 0.5 }
+          );
+          pushVillageHistory(
+            runVillage,
+            `Ano ${world.time.year}: ${groupLabel} foi aniquilado no Andar ${run.floor} (${themeSpec.name}).`
+          );
+        }
       );
       releaseRunMembersToSurface(world, run, dungeon, {
         deliverSecuredLoot: false,

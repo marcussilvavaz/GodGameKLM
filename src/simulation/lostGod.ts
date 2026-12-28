@@ -22,6 +22,11 @@ import { pushVillageHistory } from './villages';
 import { addClanHistoryMilestone, getClanById } from './clans';
 import { handleCouncilSuccessionForVillage, syncVillageCouncilRoles } from './council';
 import {
+  emitBackstageEvent,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
+import {
   clearNaturalObstaclesInFootprint,
   evaluateNaturalObstacles,
   overlapsBuiltObjects,
@@ -520,41 +525,55 @@ export function consecrateProphet(
   }
 
   const ordainText = `${agent.name} tornou-se o Primeiro Iluminado de ${meta.aspectLabel} diante da ${statue.name}, trajando o ${meta.robeName}.`;
-  addDiaryEntry(
-    agent,
-    world.time,
-    `Recebeu a consagração sagrada diante da ${statue.name} e agora guarda o ${meta.robeName}.`,
-    'milestone',
-    `prophet_ord_${statue.aspect}_${world.time.totalDays}`
-  );
-  agent.thought = `A luz de ${meta.aspectLabel} agora guia minhas mãos e minhas preces.`;
-  agent.speech = {
-    text: `O Deus Perdido falou através da ${meta.statueName}!`,
-    timer: 5.5,
-    priority: 8,
-  };
-
-  pushVillageHistory(
-    village,
-    `Ano ${world.time.year}: ${agent.name} consagrado Profeta de ${meta.aspectLabel}.`
-  );
-  if (agent.clanId) {
-    const prophetClan = getClanById(world, agent.clanId);
-    if (prophetClan) {
-      addClanHistoryMilestone(
-        prophetClan,
-        `${agent.name} consagrado Profeta de ${meta.aspectLabel} no Ano ${world.time.year}`
+  withBackstageCause(
+    'faith',
+    'prophet_consecrated',
+    {
+      actorId: agent.id,
+      targetId: statue.id,
+      villageId: village?.id,
+      time: world.time,
+      summary: ordainText,
+      data: { aspect: statue.aspect, statueId: statue.id },
+    },
+    () => {
+      addDiaryEntry(
+        agent,
+        world.time,
+        `Recebeu a consagração sagrada diante da ${statue.name} e agora guarda o ${meta.robeName}.`,
+        'milestone',
+        `prophet_ord_${statue.aspect}_${world.time.totalDays}`
       );
-    }
-  }
+      agent.thought = `A luz de ${meta.aspectLabel} agora guia minhas mãos e minhas preces.`;
+      agent.speech = {
+        text: `O Deus Perdido falou através da ${meta.statueName}!`,
+        timer: 5.5,
+        priority: 8,
+      };
 
-  if (emitEvent) {
-    emitEvent('discovery', ordainText, {
-      agentId: agent.id,
-      x: agent.x,
-      y: agent.y,
-    });
-  }
+      pushVillageHistory(
+        village,
+        `Ano ${world.time.year}: ${agent.name} consagrado Profeta de ${meta.aspectLabel}.`
+      );
+      if (agent.clanId) {
+        const prophetClan = getClanById(world, agent.clanId);
+        if (prophetClan) {
+          addClanHistoryMilestone(
+            prophetClan,
+            `${agent.name} consagrado Profeta de ${meta.aspectLabel} no Ano ${world.time.year}`
+          );
+        }
+      }
+
+      if (emitEvent) {
+        emitEvent('discovery', ordainText, {
+          agentId: agent.id,
+          x: agent.x,
+          y: agent.y,
+        });
+      }
+    }
+  );
   return true;
 }
 
@@ -657,14 +676,25 @@ export function handleProphetLoss(
   }
   statue.silentUntilDayByVillage[village.id] = world.time.totalDays + silentDays;
 
-  if (emitEvent) {
-    const meta = LOST_GOD_STATUE_CATALOG[statue.aspect];
-    emitEvent(
-      'discovery',
-      `Com a partida de ${deadAgent.name}, a ${meta.statueName} recolheu-se em silêncio por ${silentDays} dias em ${village.name}.`,
-      { x: statue.x, y: statue.y }
-    );
-  }
+  const meta = LOST_GOD_STATUE_CATALOG[statue.aspect];
+  const silenceMsg = `Com a partida de ${deadAgent.name}, a ${meta.statueName} recolheu-se em silêncio por ${silentDays} dias em ${village.name}.`;
+  withBackstageCause(
+    'faith',
+    'statue_silent_mourning',
+    {
+      actorId: deadAgent.id,
+      targetId: statue.id,
+      villageId: village.id,
+      time: world.time,
+      summary: silenceMsg,
+      data: { aspect: statue.aspect, silentDays },
+    },
+    () => {
+      if (emitEvent) {
+        emitEvent('discovery', silenceMsg, { x: statue.x, y: statue.y });
+      }
+    }
+  );
 }
 
 /**
@@ -774,24 +804,38 @@ export function updateLostGodDiscovery(
         if (!statue.firstDiscovererName) {
           statue.firstDiscovererName = ag.name;
         }
-        addDiaryEntry(
-          ag,
-          world.time,
-          `Descobriu a antiga ${statue.name} (${meta.aspectLabel}) além das clareiras.`,
-          'milestone',
-          `statue_disc_${statue.aspect}`
+        withBackstageCause(
+          'faith',
+          'statue_discovered',
+          {
+            actorId: ag.id,
+            targetId: statue.id,
+            villageId: village.id,
+            time: world.time,
+            summary: `${ag.name} (${village.name}) revelou a ${statue.name} (${meta.aspectLabel})`,
+            data: { aspect: statue.aspect, method: 'proximity' },
+          },
+          () => {
+            addDiaryEntry(
+              ag,
+              world.time,
+              `Descobriu a antiga ${statue.name} (${meta.aspectLabel}) além das clareiras.`,
+              'milestone',
+              `statue_disc_${statue.aspect}`
+            );
+            pushVillageHistory(
+              village,
+              `Ano ${world.time.year}: ${ag.name} revelou a ${statue.name} (${meta.aspectLabel}).`
+            );
+            if (emitEvent) {
+              emitEvent(
+                'discovery',
+                `${ag.name} (${village.name}) revelou a ${statue.name}, santuário antigo de ${meta.aspectLabel}!`,
+                { agentId: ag.id, x: statue.x, y: statue.y }
+              );
+            }
+          }
         );
-        pushVillageHistory(
-          village,
-          `Ano ${world.time.year}: ${ag.name} revelou a ${statue.name} (${meta.aspectLabel}).`
-        );
-        if (emitEvent) {
-          emitEvent(
-            'discovery',
-            `${ag.name} (${village.name}) revelou a ${statue.name}, santuário antigo de ${meta.aspectLabel}!`,
-            { agentId: ag.id, x: statue.x, y: statue.y }
-          );
-        }
       }
 
       if (
@@ -841,17 +885,31 @@ export function updateLostGodDiscovery(
         if (!statue.firstDiscovererName && explorer) {
           statue.firstDiscovererName = explorer.name;
         }
-        pushVillageHistory(
-          fallbackVillage,
-          `Ano ${world.time.year}: ${explorer ? explorer.name : fallbackVillage.name} avistou a ${statue.name} (${meta.aspectLabel}).`
+        withBackstageCause(
+          'faith',
+          'statue_discovered',
+          {
+            actorId: explorer?.id,
+            targetId: statue.id,
+            villageId: fallbackVillage.id,
+            time: world.time,
+            summary: `${explorer ? explorer.name : fallbackVillage.name} avistou a ${statue.name} (${meta.aspectLabel})`,
+            data: { aspect: statue.aspect, method: 'fog' },
+          },
+          () => {
+            pushVillageHistory(
+              fallbackVillage,
+              `Ano ${world.time.year}: ${explorer ? explorer.name : fallbackVillage.name} avistou a ${statue.name} (${meta.aspectLabel}).`
+            );
+            if (emitEvent) {
+              emitEvent(
+                'discovery',
+                `${explorer ? explorer.name : fallbackVillage.name} avistou a ${statue.name} através da névoa!`,
+                { ...(explorer ? { agentId: explorer.id } : {}), x: statue.x, y: statue.y }
+              );
+            }
+          }
         );
-        if (emitEvent) {
-          emitEvent(
-            'discovery',
-            `${explorer ? explorer.name : fallbackVillage.name} avistou a ${statue.name} através da névoa!`,
-            { ...(explorer ? { agentId: explorer.id } : {}), x: statue.x, y: statue.y }
-          );
-        }
         const silentUntil = statue.silentUntilDayByVillage?.[fallbackVillage.id] ?? 0;
         if (
           !getVillageLivingProphet(world, fallbackVillage.id) &&
@@ -1087,10 +1145,17 @@ export function startFaithShrineConstruction(
   const site = findFaithShrineSite(world, village, rng);
   if (!site) return null;
 
+  const prevWood = village.wood;
   if (!options?.force) {
     village.wood -= FAITH_SHRINE_WOOD_COST;
   } else if (village.wood >= FAITH_SHRINE_WOOD_COST) {
     village.wood -= FAITH_SHRINE_WOOD_COST;
+  }
+  const woodSpent = prevWood - village.wood;
+  if (woodSpent > 0) {
+    recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', woodSpent, 'build_faith_shrine', {
+      villageId: village.id,
+    });
   }
   clearNaturalObstaclesInFootprint(world, site.x, site.y, 'faith_shrine', village);
   const shrineAspect =
@@ -1116,6 +1181,13 @@ export function startFaithShrineConstruction(
     ...(shrineAspect ? { shrineAspect } : {}),
   };
   world.structures.push(shrine);
+  emitBackstageEvent('faith', 'faith_shrine_started', {
+    targetId: shrine.id,
+    villageId: village.id,
+    time: world.time,
+    summary: `Santuário iniciado em ${village.name}`,
+    data: { aspect: shrineAspect, completeNow },
+  });
   return shrine;
 }
 

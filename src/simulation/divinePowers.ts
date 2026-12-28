@@ -17,6 +17,7 @@ import { updateOrganicDiscoveries } from './discoveries';
 import { markResourceSpatialIndexDirty } from './placement';
 import { assignOrSwitchProfession, grantMasteryXp } from './professions';
 import { adjustAffinity, areCloseKin, FRIEND_AFFINITY_THRESHOLD } from './social';
+import { recordLedgerFlow } from './backstageHistory';
 import {
   addAcquiredTrait,
   addDiaryEntry,
@@ -990,6 +991,12 @@ export function castMapEarthBounty(
     if (nearestDist <= 260 || renewedCount === 0) {
       nearestVillage.food += 6;
       nearestVillage.wood += 4;
+      recordLedgerFlow('food', 'created', 'external', 'village_stock', 6, 'divine_earth_bounty_food', {
+        villageId: nearestVillage.id,
+      });
+      recordLedgerFlow('wood', 'created', 'external', 'village_stock', 4, 'divine_earth_bounty_wood', {
+        villageId: nearestVillage.id,
+      });
       stocked = true;
     }
   }

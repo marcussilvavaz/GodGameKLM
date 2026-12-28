@@ -22,6 +22,11 @@ import type {
   WorldState,
 } from '../types/world';
 import {
+  recordCoinDelta,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
+import {
   CHUNK_HEIGHT,
   CHUNK_WIDTH,
   WORLD_WIDTH_TOTAL,
@@ -240,7 +245,8 @@ export const VILLAGE_MONSTER_SAFE_RADIUS = 920;
 export type EventEmitterFn = (
   type: WorldEventType,
   message: string,
-  target?: WorldEventTarget
+  target?: WorldEventTarget,
+  options?: { isMilestone?: boolean }
 ) => void;
 
 export const SLIME_FIELD_TARGET_MIN = 5;
@@ -2072,12 +2078,24 @@ export function spawnLootPouch(
       (p) => !isProtectedLootPouch(p) && (!p.isHighRarity || p.claimed)
     );
     if (lowIdx >= 0) {
-      world.lootPouches.splice(lowIdx, 1);
+      const evicted = world.lootPouches.splice(lowIdx, 1)[0];
+      if (evicted && evicted.coins > 0) {
+        recordCoinDelta('loot_and_dungeons', -evicted.coins);
+      }
+      recordLedgerFlow('pouch_count', 'discarded_overflow', 'loot_pouch', 'external', 1, 'pouch_cap_evict_low', {
+        time: world.time,
+      });
       continue;
     }
     const nonProtectedIdx = world.lootPouches.findIndex((p) => !isProtectedLootPouch(p));
     if (nonProtectedIdx >= 0) {
-      world.lootPouches.splice(nonProtectedIdx, 1);
+      const evicted = world.lootPouches.splice(nonProtectedIdx, 1)[0];
+      if (evicted && evicted.coins > 0) {
+        recordCoinDelta('loot_and_dungeons', -evicted.coins);
+      }
+      recordLedgerFlow('pouch_count', 'discarded_overflow', 'loot_pouch', 'external', 1, 'pouch_cap_evict_non_protected', {
+        time: world.time,
+      });
       continue;
     }
     // Todas as bolsinhas existentes contêm itens protegidos (Único/Relíquia/missão): nunca apaga!
@@ -2123,6 +2141,12 @@ export function spawnLootPouch(
     claimed: false,
   };
   world.lootPouches.push(pouch);
+  if (pouch.coins > 0) {
+    recordCoinDelta('loot_and_dungeons', pouch.coins);
+  }
+  recordLedgerFlow('pouch_count', 'created', 'external', 'loot_pouch', 1, 'pouch_spawned', {
+    time: world.time,
+  });
   return pouch;
 }
 
@@ -2377,6 +2401,7 @@ export function claimLootPouch(
   let gainedCoins = pouch.coins;
   if (gainedCoins > 0) {
     agent.coins += gainedCoins;
+    // Transferência pouch -> agente é zero-net em coinsAggregate; o mint ocorreu em spawnLootPouch.
   }
 
   if (pouch.dungeonLoot > 0) {
@@ -2408,6 +2433,7 @@ export function claimLootPouch(
     } else {
       const salvage = Math.max(4, Math.round(item.baseValue * 0.5));
       agent.coins += salvage;
+      recordCoinDelta('loot_and_dungeons', salvage);
       gainedCoins += salvage;
     }
   }
@@ -2427,6 +2453,7 @@ export function claimLootPouch(
       highlight = highlight || ` e guardou ${pouch.specialItem.name} na bolsa`;
     } else {
       agent.coins += 18;
+      recordCoinDelta('loot_and_dungeons', 18);
       gainedCoins += 18;
     }
   }
@@ -2445,7 +2472,13 @@ export function claimLootPouch(
 
   if (world.lootPouches) {
     const idx = world.lootPouches.findIndex((p) => p.id === pouch.id);
-    if (idx >= 0) world.lootPouches.splice(idx, 1);
+    if (idx >= 0) {
+      world.lootPouches.splice(idx, 1);
+      recordLedgerFlow('pouch_count', 'consumed', 'loot_pouch', 'external', 1, 'agent_collect_pouch', {
+        entityId: agent.id,
+        time: world.time,
+      });
+    }
   }
 
   pushCombatTextCue(world, {
@@ -2463,8 +2496,22 @@ export function claimLootPouch(
       y: pouch.y - 12,
     });
     const msg = `${agent.name} recolheu um saque ${pouch.rarity.toLowerCase()}${highlight} (+${gainedCoins} moedas).`;
-    addDiaryEntry(agent, world.time, msg, 'milestone');
-    emitEvent?.('dungeon', msg, { agentId: agent.id, x: pouch.x, y: pouch.y });
+    withBackstageCause(
+      'monsters',
+      'high_rarity_pouch_claimed',
+      {
+        actorId: agent.id,
+        targetId: pouch.id,
+        villageId: agent.villageId,
+        time: world.time,
+        summary: msg,
+        data: { rarity: pouch.rarity, gainedCoins },
+      },
+      () => {
+        addDiaryEntry(agent, world.time, msg, 'milestone');
+        emitEvent?.('dungeon', msg, { agentId: agent.id, x: pouch.x, y: pouch.y });
+      }
+    );
   }
 
   return true;
@@ -2473,10 +2520,26 @@ export function claimLootPouch(
 export function cleanupExpiredLootPouchesDaily(world: WorldState): number {
   if (!Array.isArray(world.lootPouches) || world.lootPouches.length === 0) return 0;
   const before = world.lootPouches.length;
-  world.lootPouches = world.lootPouches.filter(
-    (p) => !p.claimed && (p.neverExpires === true || p.expiresDay >= world.time.totalDays)
-  );
-  return before - world.lootPouches.length;
+  let expiredCoins = 0;
+  const kept: LootPouch[] = [];
+  for (const p of world.lootPouches) {
+    if (!p.claimed && (p.neverExpires === true || p.expiresDay >= world.time.totalDays)) {
+      kept.push(p);
+    } else if (!p.claimed && p.coins > 0) {
+      expiredCoins += p.coins;
+    }
+  }
+  world.lootPouches = kept;
+  const removed = before - world.lootPouches.length;
+  if (expiredCoins > 0) {
+    recordCoinDelta('loot_and_dungeons', -expiredCoins);
+  }
+  if (removed > 0) {
+    recordLedgerFlow('pouch_count', 'discarded_overflow', 'loot_pouch', 'external', removed, 'pouch_expired_or_claimed', {
+      time: world.time,
+    });
+  }
+  return removed;
 }
 
 export function regenerateOreVeinsDaily(world: WorldState): number {
@@ -2701,6 +2764,7 @@ export function tryLootDungeonChest(
   }
 
   agent.coins += gainedCoins;
+  recordCoinDelta('loot_and_dungeons', gainedCoins);
   grantCharacterXp(agent, dungeon.isBossLair ? 65 : 28, world, emitEvent);
 
   pushVisualEffectCue(world, {
@@ -2718,16 +2782,30 @@ export function tryLootDungeonChest(
 
   const lootText = lootAdded > 0 ? ` · +${lootAdded} tesouro(s)` : '';
   const msg = `${agent.name} saqueou o baú de ${dungeon.name} (+${gainedCoins} moedas${lootText}${relicLabel}).`;
-  addDiaryEntry(agent, world.time, msg, 'milestone');
-  notifyProtagonistEvent(world, agent, 'milestone', msg);
-  if (emitEvent) {
-    emitEvent('dungeon', msg, {
-      agentId: agent.id,
-      dungeonId: dungeon.id,
-      x: dungeon.chest.x,
-      y: dungeon.chest.y,
-    });
-  }
+  withBackstageCause(
+    'dungeon',
+    'dungeon_chest_looted',
+    {
+      actorId: agent.id,
+      targetId: dungeon.id,
+      villageId: agent.villageId,
+      time: world.time,
+      summary: msg,
+      data: { gainedCoins, lootAdded, isBossLair: dungeon.isBossLair },
+    },
+    () => {
+      addDiaryEntry(agent, world.time, msg, 'milestone');
+      notifyProtagonistEvent(world, agent, 'milestone', msg);
+      if (emitEvent) {
+        emitEvent('dungeon', msg, {
+          agentId: agent.id,
+          dungeonId: dungeon.id,
+          x: dungeon.chest.x,
+          y: dungeon.chest.y,
+        });
+      }
+    }
+  );
 
   return true;
 }
@@ -3312,6 +3390,10 @@ export function handleMonsterDefeated(
 
     if (spec.peltDrop > 0 && canFitInAgentBag(killer, 'pelts', spec.peltDrop)) {
       killer.carryingPelts = (killer.carryingPelts ?? 0) + spec.peltDrop;
+      recordLedgerFlow('pelts', 'created', 'external', 'agent_carry', spec.peltDrop, 'monster_pelt_drop', {
+        entityId: killer.id,
+        time: world.time,
+      });
     }
 
     let specialDrop: SpecialItem | null = null;
@@ -3467,17 +3549,31 @@ export function handleMonsterDefeated(
       ? `Feito histórico! ${killer.name} derrotou ${monster.name} em ${biomeName},${dropHint}`
       : `${killer.name} abateu ${monster.name} em ${biomeName},${dropHint}`;
 
-    addDiaryEntry(killer, world.time, killMsg, 'milestone');
-    if (monster.isBoss || monster.dangerTier >= 3) {
-      notifyProtagonistEvent(world, killer, 'milestone', killMsg);
-      if (emitEvent) {
-        emitEvent('monster', killMsg, {
-          agentId: killer.id,
-          x: monster.x,
-          y: monster.y,
-        });
+    withBackstageCause(
+      'monsters',
+      monster.isBoss ? 'boss_monster_killed' : 'monster_killed',
+      {
+        actorId: killer.id,
+        targetId: monster.id,
+        villageId: killer.villageId,
+        time: world.time,
+        summary: killMsg,
+        data: { species: monster.species, dangerTier: monster.dangerTier, isBoss: Boolean(monster.isBoss) },
+      },
+      () => {
+        addDiaryEntry(killer, world.time, killMsg, 'milestone');
+        if (monster.isBoss || monster.dangerTier >= 3) {
+          notifyProtagonistEvent(world, killer, 'milestone', killMsg);
+          if (emitEvent) {
+            emitEvent('monster', killMsg, {
+              agentId: killer.id,
+              x: monster.x,
+              y: monster.y,
+            });
+          }
+        }
       }
-    }
+    );
   }
 
   // Atualiza status da Dungeon vinculada quando todos os guardiões forem derrotados
@@ -3491,18 +3587,32 @@ export function handleMonsterDefeated(
         dungeon.state = dungeon.isBossLair ? 'dormant' : 'cleared';
         dungeon.clearedDay = world.time.totalDays;
         if (emitEvent) {
-          emitEvent(
+          withBackstageCause(
             'dungeon',
-            dungeon.isBossLair
-              ? `${dungeon.name} foi conquistado e silenciou após a queda de ${monster.name}!`
-              : killer
-                ? `${dungeon.name} foi limpo por ${killer.name}; o baú está desprotegido.`
-                : `${dungeon.name} ficou sem guardiões; o baú está desprotegido.`,
+            'dungeon_cleared',
             {
-              ...(killer ? { agentId: killer.id } : {}),
-              dungeonId: dungeon.id,
-              x: dungeon.x,
-              y: dungeon.y,
+              actorId: killer?.id,
+              targetId: dungeon.id,
+              villageId: killer?.villageId,
+              time: world.time,
+              summary: `${dungeon.name} limpo`,
+              data: { isBossLair: Boolean(dungeon.isBossLair), monsterSpecies: monster.species },
+            },
+            () => {
+              emitEvent(
+                'dungeon',
+                dungeon.isBossLair
+                  ? `${dungeon.name} foi conquistado e silenciou após a queda de ${monster.name}!`
+                  : killer
+                    ? `${dungeon.name} foi limpo por ${killer.name}; o baú está desprotegido.`
+                    : `${dungeon.name} ficou sem guardiões; o baú está desprotegido.`,
+                {
+                  ...(killer ? { agentId: killer.id } : {}),
+                  dungeonId: dungeon.id,
+                  x: dungeon.x,
+                  y: dungeon.y,
+                }
+              );
             }
           );
         }
@@ -6365,14 +6475,28 @@ export function tryTriggerNightAmbush(
 
   const biomeName = biome?.name ?? 'as terras selvagens';
   const msg = `${agent.name} sofreu uma emboscada noturna de ${ambusher.name} ao dormir sem barraca em ${biomeName}!`;
-  addDiaryEntry(agent, world.time, msg, 'milestone');
-  notifyProtagonistEvent(world, agent, 'danger', msg);
-  emitEvent?.('monster', msg, {
-    agentId: agent.id,
-    monsterId: ambusher.id,
-    x: agent.x,
-    y: agent.y,
-  });
+  withBackstageCause(
+    'monsters',
+    'night_ambush',
+    {
+      actorId: ambusher.id,
+      targetId: agent.id,
+      villageId: agent.villageId,
+      time: world.time,
+      summary: msg,
+      data: { monsterSpecies: ambusher.species, biome: biomeName },
+    },
+    () => {
+      addDiaryEntry(agent, world.time, msg, 'milestone');
+      notifyProtagonistEvent(world, agent, 'danger', msg);
+      emitEvent?.('monster', msg, {
+        agentId: agent.id,
+        monsterId: ambusher.id,
+        x: agent.x,
+        y: agent.y,
+      });
+    }
+  );
 
   return ambusher;
 }

@@ -24,6 +24,11 @@ import {
 } from './placement';
 import { createDefaultAgentPersistenceFields, createDefaultBag } from './inventory';
 import {
+  recordBackstageAttachment,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
+import {
   buildVisibleTraits,
   ELDER_HAIR_COLORS,
   FEMALE_HAIR_STYLES,
@@ -111,6 +116,7 @@ export function pushVillageHistory(
       ...village.history.slice(village.history.length - (MAX_VILLAGE_HISTORY - 1)),
     ];
   }
+  recordBackstageAttachment('village.history', clean, { villageId: village.id });
 }
 
 const VILLAGE_NAMES = [
@@ -1034,23 +1040,60 @@ export function foundVillageFromCouple(
 
   // Vincula ambos fundadores à nova vila com afinidade amigável inicial (~35)
   const founders: [Agent, Agent] = [founderA, founderB];
-  for (const founder of founders) {
-    founder.villageId = village.id;
-    founder.isUnsettled = false;
-    founder.action = 'wandering';
-    founder.actionLabel = `Fundando ${village.name}`;
-    founder.targetPos = null;
-    founder.targetId = null;
-    founder.thought = `Acendemos a fogueira de ${village.name}!`;
-    founder.diary.push({
-      id: `dia_${world.nextId++}`,
-      day: world.time.dayOfSeason,
-      year: world.time.year,
-      season: world.time.season,
-      category: 'milestone',
-      text: `Fundou ${village.name} junto de ${founder.id === founderA.id ? founderB.name : founderA.name}.`,
-    });
-  }
+  withBackstageCause(
+    'social',
+    'village_founded_by_couple',
+    {
+      actorId: founderA.id,
+      targetId: founderB.id,
+      villageId: village.id,
+      summary: `Fundou ${village.name}`,
+    },
+    () => {
+      if (village.food > 0) {
+        recordLedgerFlow('food', 'created', 'external', 'village_stock', village.food, 'initial_stock', {
+          villageId: village.id,
+          time: world.time,
+        });
+      }
+      if (village.wood > 0) {
+        recordLedgerFlow('wood', 'created', 'external', 'village_stock', village.wood, 'initial_stock', {
+          villageId: village.id,
+          time: world.time,
+        });
+      }
+      if ((village.pelts ?? 0) > 0) {
+        recordLedgerFlow('pelts', 'created', 'external', 'village_stock', village.pelts ?? 0, 'initial_stock', {
+          villageId: village.id,
+          time: world.time,
+        });
+      }
+      for (const founder of founders) {
+        founder.villageId = village.id;
+        founder.isUnsettled = false;
+        founder.action = 'wandering';
+        founder.actionLabel = `Fundando ${village.name}`;
+        founder.targetPos = null;
+        founder.targetId = null;
+        founder.thought = `Acendemos a fogueira de ${village.name}!`;
+        const diaryText = `Fundou ${village.name} junto de ${founder.id === founderA.id ? founderB.name : founderA.name}.`;
+        founder.diary.push({
+          id: `dia_${world.nextId++}`,
+          day: world.time.dayOfSeason,
+          year: world.time.year,
+          season: world.time.season,
+          category: 'milestone',
+          text: diaryText,
+        });
+        recordBackstageAttachment('agent.diary', diaryText, {
+          actorId: founder.id,
+          villageId: village.id,
+          data: { category: 'milestone' },
+          time: world.time,
+        });
+      }
+    }
+  );
 
   const baseAffinity = 35;
   const relA = founderA.relationships[founderB.id];

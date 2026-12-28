@@ -8,6 +8,7 @@ import type {
   WorldEventType,
   WorldState,
 } from '../types/world';
+import { recordLedgerFlow, withBackstageCause } from './backstageHistory';
 import {
   applyAgentHpDelta,
   getStatModifier,
@@ -296,22 +297,50 @@ export function adjustAffinity(
     if (entry.affinity >= FRIEND_AFFINITY_THRESHOLD) {
       entry.relation = 'friend';
       if (prev !== 'friend' && !areCloseKin(owner, other)) {
-        addDiaryEntry(
-          owner,
-          world.time,
-          `Tornou-se grande amigo de ${other.name} após muitas conversas e jornadas juntos.`,
-          'social'
+        withBackstageCause(
+          'social',
+          'relation_became_friend',
+          {
+            actorId: owner.id,
+            targetId: other.id,
+            villageId: owner.villageId,
+            summary: `${owner.name} e ${other.name} tornaram-se amigos`,
+            data: { context, affinity: Math.round(entry.affinity) },
+            time: world.time,
+          },
+          () => {
+            addDiaryEntry(
+              owner,
+              world.time,
+              `Tornou-se grande amigo de ${other.name} após muitas conversas e jornadas juntos.`,
+              'social'
+            );
+            recordBondMemory(owner, other.id, 'long_talk', world.time.totalDays);
+          }
         );
-        recordBondMemory(owner, other.id, 'long_talk', world.time.totalDays);
       }
     } else if (entry.affinity <= RIVAL_AFFINITY_THRESHOLD) {
       entry.relation = 'rival';
       if (prev !== 'rival' && !areCloseKin(owner, other)) {
-        addDiaryEntry(
-          owner,
-          world.time,
-          `Teve desentendimentos sérios com ${other.name}, nascendo uma rivalidade.`,
-          'social'
+        withBackstageCause(
+          'social',
+          'relation_became_rival',
+          {
+            actorId: owner.id,
+            targetId: other.id,
+            villageId: owner.villageId,
+            summary: `${owner.name} e ${other.name} tornaram-se rivais`,
+            data: { context, affinity: Math.round(entry.affinity) },
+            time: world.time,
+          },
+          () => {
+            addDiaryEntry(
+              owner,
+              world.time,
+              `Teve desentendimentos sérios com ${other.name}, nascendo uma rivalidade.`,
+              'social'
+            );
+          }
         );
         recordBondMemory(owner, other.id, 'rivalry', world.time.totalDays);
         recordLastFriction(entry, entry.lastFriction?.code ?? 'rivalry', world.time.totalDays);
@@ -416,8 +445,20 @@ export function exileAgentToBanditCamp(
     }
     loser.partnerId = null;
   }
-  handleClanSuccession(loser, world, emitEvent);
-  handleCouncilMemberDeath(loser, world, emitEvent);
+  return withBackstageCause(
+    'social',
+    'agent_exiled_to_bandits',
+    {
+      actorId: loser.id,
+      campId: camp.id,
+      villageId: village?.id,
+      summary: `${loser.name} exilado de ${prevVillageName} para ${camp.name}`,
+      data: { reason: options?.reasonText },
+      time: world.time,
+    },
+    () => {
+      handleClanSuccession(loser, world, emitEvent);
+      handleCouncilMemberDeath(loser, world, emitEvent);
 
   if (Array.isArray(world.adventurerParties)) {
     for (const party of world.adventurerParties) {
@@ -458,10 +499,12 @@ export function exileAgentToBanditCamp(
   loser.actionLabel = options?.reasonText ?? 'Exilado — bando de salteadores';
   loser.thought = options?.thoughtText ?? `Nunca mais volto para ${prevVillageName}...`;
 
-  if (options?.rivalClanId && prevLoserClan && options.rivalClanId !== prevLoserClan) {
-    adjustClanRelation(world, options.rivalClanId, prevLoserClan, -24, 'exile');
-  }
-  return camp;
+      if (options?.rivalClanId && prevLoserClan && options.rivalClanId !== prevLoserClan) {
+        adjustClanRelation(world, options.rivalClanId, prevLoserClan, -24, 'exile');
+      }
+      return camp;
+    }
+  );
 }
 
 /**
@@ -599,38 +642,52 @@ export function evaluateConflictEscalation(
         recordLastFriction(winnerEntry, 'exile', today, true);
         recordLastFriction(loserEntry, 'exile', today, true);
 
-        addDiaryEntry(
-          winner,
-          world.time,
-          `Venceu um duelo amargo contra ${loser.name}, que foi exilado de ${prevVillageName}.`,
-          'social'
+        return withBackstageCause(
+          'social',
+          'conflict_exile',
+          {
+            actorId: winner.id,
+            targetId: loser.id,
+            campId: camp.id,
+            villageId: village?.id,
+            summary: `${loser.name} exilado após duelo contra ${winner.name}`,
+            time: world.time,
+          },
+          () => {
+            addDiaryEntry(
+              winner,
+              world.time,
+              `Venceu um duelo amargo contra ${loser.name}, que foi exilado de ${prevVillageName}.`,
+              'social'
+            );
+            addDiaryEntry(
+              loser,
+              world.time,
+              `Após perder um duelo contra ${winner.name}, foi exilado de ${prevVillageName} e juntou-se ao ${camp.name}.`,
+              'social'
+            );
+            notifyProtagonistEvent(
+              world,
+              winner,
+              'danger',
+              `${loser.name} foi exilado após duelo contra ${winner.name}!`
+            );
+            addWorldRumor(
+              world,
+              'general',
+              `${loser.name} foi banido de ${prevVillageName} após duelarem!`,
+              { ttlDays: 4, witnessIds: [winner.id] }
+            );
+            if (emitEvent) {
+              emitEvent(
+                'social',
+                `${loser.name} foi exilado de ${prevVillageName} após duelo contra ${winner.name} e rumou para o ${camp.name}.`,
+                { agentId: loser.id, x: camp.centerX, y: camp.centerY }
+              );
+            }
+            return 'exile' as const;
+          }
         );
-        addDiaryEntry(
-          loser,
-          world.time,
-          `Após perder um duelo contra ${winner.name}, foi exilado de ${prevVillageName} e juntou-se ao ${camp.name}.`,
-          'social'
-        );
-        notifyProtagonistEvent(
-          world,
-          winner,
-          'danger',
-          `${loser.name} foi exilado após duelo contra ${winner.name}!`
-        );
-        addWorldRumor(
-          world,
-          'general',
-          `${loser.name} foi banido de ${prevVillageName} após duelarem!`,
-          { ttlDays: 4, witnessIds: [winner.id] }
-        );
-        if (emitEvent) {
-          emitEvent(
-            'social',
-            `${loser.name} foi exilado de ${prevVillageName} após duelo contra ${winner.name} e rumou para o ${camp.name}.`,
-            { agentId: loser.id, x: camp.centerX, y: camp.centerY }
-          );
-        }
-        return 'exile';
       }
     }
 
@@ -642,26 +699,39 @@ export function evaluateConflictEscalation(
     addMoodMemory(winner, 'social_friction', today);
     loser.speech = { text: `Isso ainda não acabou, ${winner.name}!`, timer: 4, priority: 5 };
     winner.speech = { text: `Recue antes que a vila sofra mais.`, timer: 4, priority: 5 };
-    addDiaryEntry(
-      winner,
-      world.time,
-      `Enfrentou ${loser.name} em duelo; a vila impediu o exílio para preservar sua gente.`,
-      'social'
+    return withBackstageCause(
+      'social',
+      'conflict_duel',
+      {
+        actorId: winner.id,
+        targetId: loser.id,
+        villageId: village?.id,
+        summary: `Duelo contido entre ${winner.name} e ${loser.name}`,
+        time: world.time,
+      },
+      () => {
+        addDiaryEntry(
+          winner,
+          world.time,
+          `Enfrentou ${loser.name} em duelo; a vila impediu o exílio para preservar sua gente.`,
+          'social'
+        );
+        addDiaryEntry(
+          loser,
+          world.time,
+          `Perdeu um duelo tenso contra ${winner.name}, mas permaneceu na vila.`,
+          'social'
+        );
+        if (emitEvent) {
+          emitEvent(
+            'social',
+            `${winner.name} e ${loser.name} travaram um duelo acirrado em ${village?.name ?? 'a vila'}, mas foram contidos sem exílio.`,
+            { agentId: winner.id, x: winner.x, y: winner.y }
+          );
+        }
+        return 'duel' as const;
+      }
     );
-    addDiaryEntry(
-      loser,
-      world.time,
-      `Perdeu um duelo tenso contra ${winner.name}, mas permaneceu na vila.`,
-      'social'
-    );
-    if (emitEvent) {
-      emitEvent(
-        'social',
-        `${winner.name} e ${loser.name} travaram um duelo acirrado em ${village?.name ?? 'a vila'}, mas foram contidos sem exílio.`,
-        { agentId: winner.id, x: winner.x, y: winner.y }
-      );
-    }
-    return 'duel';
   }
 
   // Degrau 3: Traição / Sabotagem (<= -68, apenas adultos)
@@ -677,7 +747,13 @@ export function evaluateConflictEscalation(
       victim.coins = Math.max(0, (victim.coins ?? 0) - stolenCoins);
       saboteur.coins = (saboteur.coins ?? 0) + stolenCoins;
     } else if (village && village.food > 6) {
+      const prevF = village.food;
       village.food = Math.max(4, village.food - 2);
+      recordLedgerFlow('food', 'consumed', 'village_stock', 'external', prevF - village.food, 'social_sabotage_food', {
+        entityId: saboteur.id,
+        villageId: village.id,
+        time: world.time,
+      });
     }
 
     entryA.affinity = Math.max(-100, entryA.affinity - 6);
@@ -694,32 +770,46 @@ export function evaluateConflictEscalation(
       timer: 4,
       priority: 8,
     };
-    addDiaryEntry(
-      victim,
-      world.time,
-      `Foi vítima de sabotagem e traição por parte de ${saboteur.name}.`,
-      'social'
+    return withBackstageCause(
+      'social',
+      'conflict_sabotage',
+      {
+        actorId: saboteur.id,
+        targetId: victim.id,
+        villageId: village?.id,
+        summary: `${saboteur.name} sabotou ${victim.name}`,
+        data: { stolenCoins },
+        time: world.time,
+      },
+      () => {
+        addDiaryEntry(
+          victim,
+          world.time,
+          `Foi vítima de sabotagem e traição por parte de ${saboteur.name}.`,
+          'social'
+        );
+        addDiaryEntry(
+          saboteur,
+          world.time,
+          `Desviou recursos de ${victim.name} durante uma disputa acirrada.`,
+          'social'
+        );
+        addWorldRumor(
+          world,
+          'general',
+          `Rumores de sabotagem entre ${saboteur.name} e ${victim.name}!`,
+          { ttlDays: 3, witnessIds: [saboteur.id, victim.id] }
+        );
+        if (emitEvent) {
+          emitEvent(
+            'social',
+            `${saboteur.name} sabotou ${victim.name}${stolenCoins > 0 ? ` (tomou ${stolenCoins} moedas)` : ' no armazém da vila'}.`,
+            { agentId: victim.id, x: victim.x, y: victim.y }
+          );
+        }
+        return 'sabotage' as const;
+      }
     );
-    addDiaryEntry(
-      saboteur,
-      world.time,
-      `Desviou recursos de ${victim.name} durante uma disputa acirrada.`,
-      'social'
-    );
-    addWorldRumor(
-      world,
-      'general',
-      `Rumores de sabotagem entre ${saboteur.name} e ${victim.name}!`,
-      { ttlDays: 3, witnessIds: [saboteur.id, victim.id] }
-    );
-    if (emitEvent) {
-      emitEvent(
-        'social',
-        `${saboteur.name} sabotou ${victim.name}${stolenCoins > 0 ? ` (tomou ${stolenCoins} moedas)` : ' no armazém da vila'}.`,
-        { agentId: victim.id, x: victim.x, y: victim.y }
-      );
-    }
-    return 'sabotage';
   }
 
   // Degrau 2: Briga física não-letal (<= -45)
@@ -750,26 +840,40 @@ export function evaluateConflictEscalation(
     });
     a.speech = { text: `Chega de conversa, ${b.name}!`, timer: 3.8, priority: 7 };
     b.speech = { text: `Tire as mãos de mim!`, timer: 3.8, priority: 7 };
-    addDiaryEntry(
-      a,
-      world.time,
-      `Entrou em briga física com ${b.name} no calor da discussão.`,
-      'social'
+    return withBackstageCause(
+      'social',
+      'conflict_brawl',
+      {
+        actorId: a.id,
+        targetId: b.id,
+        villageId: village?.id,
+        summary: `Briga física entre ${a.name} e ${b.name}`,
+        data: { dmgToA, dmgToB },
+        time: world.time,
+      },
+      () => {
+        addDiaryEntry(
+          a,
+          world.time,
+          `Entrou em briga física com ${b.name} no calor da discussão.`,
+          'social'
+        );
+        addDiaryEntry(
+          b,
+          world.time,
+          `Trocaram empurrões e golpes leves com ${a.name}.`,
+          'social'
+        );
+        if (emitEvent) {
+          emitEvent(
+            'social',
+            `${a.name} e ${b.name} brigaram fisicamente em ${village?.name ?? 'a vila'} (sem ferimentos graves).`,
+            { agentId: a.id, x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+          );
+        }
+        return 'brawl' as const;
+      }
     );
-    addDiaryEntry(
-      b,
-      world.time,
-      `Trocaram empurrões e golpes leves com ${a.name}.`,
-      'social'
-    );
-    if (emitEvent) {
-      emitEvent(
-        'social',
-        `${a.name} e ${b.name} brigaram fisicamente em ${village?.name ?? 'a vila'} (sem ferimentos graves).`,
-        { agentId: a.id, x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
-      );
-    }
-    return 'brawl';
   }
 
   // Degrau 1: Discussão acalorada (<= -20)
@@ -781,19 +885,32 @@ export function evaluateConflictEscalation(
   addMoodMemory(b, 'social_friction', today);
   a.speech = { text: `Não concordo com você, ${b.name}!`, timer: 3.5, priority: 5 };
   b.speech = { text: `Cuide da própria vida, ${a.name}!`, timer: 3.5, priority: 5 };
-  addDiaryEntry(
-    a,
-    world.time,
-    `Teve uma discussão acalorada com ${b.name}.`,
-    'social'
+  return withBackstageCause(
+    'social',
+    'conflict_argument',
+    {
+      actorId: a.id,
+      targetId: b.id,
+      villageId: village?.id,
+      summary: `Discussão entre ${a.name} e ${b.name}`,
+      time: world.time,
+    },
+    () => {
+      addDiaryEntry(
+        a,
+        world.time,
+        `Teve uma discussão acalorada com ${b.name}.`,
+        'social'
+      );
+      addDiaryEntry(
+        b,
+        world.time,
+        `Discutiu seriamente com ${a.name}.`,
+        'social'
+      );
+      return 'argument' as const;
+    }
   );
-  addDiaryEntry(
-    b,
-    world.time,
-    `Discutiu seriamente com ${a.name}.`,
-    'social'
-  );
-  return 'argument';
 }
 
 const COMBAT_ACTIONS_NO_ROMANCE: ReadonlySet<Agent['action']> = new Set([
@@ -884,13 +1001,27 @@ export function formCouple(
     const clanA = getClanById(world, preClanAId);
     const clanB = getClanById(world, preClanBId);
     if (clanA && clanB) {
-      addClanHistoryMilestone(
-        clanA,
-        `Casamento entre ${a.name} e ${b.name} uniu laços com ${clanB.name} no Ano ${world.time.year}`
-      );
-      addClanHistoryMilestone(
-        clanB,
-        `Casamento entre ${b.name} e ${a.name} uniu laços com ${clanA.name} no Ano ${world.time.year}`
+      withBackstageCause(
+        'social',
+        'couple_formed',
+        {
+          actorId: a.id,
+          targetId: b.id,
+          villageId: vA,
+          summary: `${a.name} e ${b.name} formaram um casal`,
+          data: { clanA: clanA.id, clanB: clanB.id },
+          time: world.time,
+        },
+        () => {
+          addClanHistoryMilestone(
+            clanA,
+            `Casamento entre ${a.name} e ${b.name} uniu laços com ${clanB.name} no Ano ${world.time.year}`
+          );
+          addClanHistoryMilestone(
+            clanB,
+            `Casamento entre ${b.name} e ${a.name} uniu laços com ${clanA.name} no Ano ${world.time.year}`
+          );
+        }
       );
     }
   }
@@ -999,35 +1130,48 @@ export function formCouple(
     priority: 9,
   };
 
-  addDiaryEntry(
-    a,
-    world.time,
-    `Formou um casal com ${b.name} e decidiram compartilhar a vida na aldeia.`,
-    'family'
-  );
-  addDiaryEntry(
-    b,
-    world.time,
-    `Formou um casal com ${a.name} e decidiram compartilhar a vida na aldeia.`,
-    'family'
-  );
-  notifyProtagonistEvent(world, a, 'family', `${a.name} e ${b.name} formaram um casal!`);
-  notifyProtagonistEvent(world, b, 'family', `${b.name} e ${a.name} formaram um casal!`);
+  withBackstageCause(
+    'social',
+    'couple_formed',
+    {
+      actorId: a.id,
+      targetId: b.id,
+      villageId: vA,
+      summary: `${a.name} e ${b.name} formaram um casal`,
+      time: world.time,
+    },
+    () => {
+      addDiaryEntry(
+        a,
+        world.time,
+        `Formou um casal com ${b.name} e decidiram compartilhar a vida na aldeia.`,
+        'family'
+      );
+      addDiaryEntry(
+        b,
+        world.time,
+        `Formou um casal com ${a.name} e decidiram compartilhar a vida na aldeia.`,
+        'family'
+      );
+      notifyProtagonistEvent(world, a, 'family', `${a.name} e ${b.name} formaram um casal!`);
+      notifyProtagonistEvent(world, b, 'family', `${b.name} e ${a.name} formaram um casal!`);
 
-  pushVisualEffectCue(world, {
-    kind: 'love_heart',
-    x: (a.x + b.x) * 0.5,
-    y: (a.y + b.y) * 0.5 - 28,
-  });
+      pushVisualEffectCue(world, {
+        kind: 'love_heart',
+        x: (a.x + b.x) * 0.5,
+        y: (a.y + b.y) * 0.5 - 28,
+      });
 
-  if (emitEvent) {
-    const coupleVillageName = getAgentVillage(world, a)?.name ?? world.villages[0]?.name ?? 'a aldeia';
-    emitEvent(
-      'social',
-      `${a.name} e ${b.name} formaram um casal em ${coupleVillageName}.`,
-      { agentId: a.id, x: a.x, y: a.y }
-    );
-  }
+      if (emitEvent) {
+        const coupleVillageName = getAgentVillage(world, a)?.name ?? world.villages[0]?.name ?? 'a aldeia';
+        emitEvent(
+          'social',
+          `${a.name} e ${b.name} formaram um casal em ${coupleVillageName}.`,
+          { agentId: a.id, x: a.x, y: a.y }
+        );
+      }
+    }
+  );
   recordBondMemory(a, b.id, 'married', world.time.totalDays);
   recordBondMemory(b, a.id, 'married', world.time.totalDays);
   triggerVillageRite(
@@ -1271,7 +1415,15 @@ export function spawnChildForCouple(
   );
 
   world.agents.push(child);
+  const prevF = village.food;
   village.food = Math.max(4, village.food - 4);
+  if (prevF - village.food > 0) {
+    recordLedgerFlow('food', 'consumed', 'village_stock', 'external', prevF - village.food, 'birth_provision', {
+      entityId: child.id,
+      villageId: village.id,
+      time: world.time,
+    });
+  }
 
   pushVisualEffectCue(world, {
     kind: 'love_heart',
@@ -1290,13 +1442,27 @@ export function spawnChildForCouple(
     `Chegada de ${child.name}`
   );
 
-  if (emitEvent) {
-    emitEvent(
-      'birth',
-      `Nasceu ${child.name}, filho de ${parentA.name} e ${parentB.name} em ${village.name}!`,
-      { agentId: child.id, x: child.x, y: child.y }
-    );
-  }
+  withBackstageCause(
+    'social',
+    'birth',
+    {
+      actorId: child.id,
+      targetId: parentA.id,
+      villageId: village.id,
+      summary: `Nascimento de ${child.name} em ${village.name}`,
+      data: { parentA: parentA.id, parentB: parentB.id, race: childRace },
+      time: world.time,
+    },
+    () => {
+      if (emitEvent) {
+        emitEvent(
+          'birth',
+          `Nasceu ${child.name}, filho de ${parentA.name} e ${parentB.name} em ${village.name}!`,
+          { agentId: child.id, x: child.x, y: child.y }
+        );
+      }
+    }
+  );
 
   return child;
 }
@@ -1545,6 +1711,22 @@ export function handleAgentLoss(
   if (deceased.deathYear === undefined) {
     deceased.deathYear = world.time.year;
   }
+  withBackstageCause(
+    'social',
+    'agent_loss',
+    {
+      actorId: deceased.id,
+      targetId: options?.killerAgent?.id ?? deceased.downedByAgentId ?? undefined,
+      villageId: deceased.villageId,
+      summary: `Perda de ${deceased.name} (${options?.deathCause ?? 'unknown'})`,
+      data: {
+        species: deceased.species,
+        deathCause: options?.deathCause ?? 'unknown',
+        age: Math.round(deceased.age),
+      },
+      time: world.time,
+    },
+    () => {
   const wasClanLeader = Boolean(
     deceased.clanId &&
       (world.clans ?? []).some((c) => c.id === deceased.clanId && c.leaderId === deceased.id)
@@ -1668,7 +1850,7 @@ export function handleAgentLoss(
         contractFameByPartyId: huntResult.contractFameByPartyId,
         involvedPartyIds: huntResult.involvedPartyIds,
         emitEvent: emitEvent
-          ? (type, msg, target) => emitEvent(type, msg, target)
+          ? (type, msg, target, opts) => emitEvent(type, msg, target, undefined, opts)
           : undefined,
         spawnPouch: spawnLootPouch,
       });
@@ -1727,4 +1909,6 @@ export function handleAgentLoss(
       };
     }
   }
+    }
+  );
 }

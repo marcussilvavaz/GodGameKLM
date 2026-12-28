@@ -26,6 +26,7 @@ import {
 import { tryTriggerCaravanAmbush } from './caravan';
 import { getWorldRules } from './worldRules';
 import { markResourceSpatialIndexDirty } from './placement';
+import { recordCoinDelta, withBackstageCause } from './backstageHistory';
 
 export type WorldEventEmitter = (
   type: WorldEventType,
@@ -101,6 +102,7 @@ function createArrivingSurvivor(
   agent.stats = rollAgentStats(agent.personality, agent.innateTraits, 'adult', rng, race);
   agent.equipment = createDefaultEquipment('Sobrevivente', 'adult');
   agent.coins = 10;
+  recordCoinDelta('lifecycle_spawn', 10);
   agent.needs = { hunger: 26, energy: 78, health: 92 };
   agent.action = 'wandering';
   agent.actionLabel = actionLabel;
@@ -160,10 +162,22 @@ export function triggerMeteorFallEvent(
 
   pushVisualEffectCue(world, { kind: 'storm_bolt', x: spot.x, y: spot.y });
   pushVisualEffectCue(world, { kind: 'mastery_glow', x: spot.x, y: spot.y - 16 });
-  emitEvent?.(
-    'discovery',
-    'Um meteoro luminoso caiu além da clareira, expondo um veio temporário de Cristal Arcano!',
-    { x: spot.x, y: spot.y }
+  withBackstageCause(
+    'events',
+    'meteor_fall',
+    {
+      targetId: node.id,
+      time: world.time,
+      summary: 'Queda de meteoro com veio de Cristal Arcano',
+      data: { x: spot.x, y: spot.y, amount: node.amount },
+    },
+    () => {
+      emitEvent?.(
+        'discovery',
+        'Um meteoro luminoso caiu além da clareira, expondo um veio temporário de Cristal Arcano!',
+        { x: spot.x, y: spot.y }
+      );
+    }
   );
   return node;
 }
@@ -210,10 +224,22 @@ export function triggerLostTravelerEvent(
   );
   world.agents.push(traveler);
   world.lastWorldEventDay = world.time.totalDays;
-  emitEvent?.(
-    'settlement',
-    `Um viajante perdido chamado ${traveler.name} avistou a fumaça de ${targetVillage.name} e pediu abrigo.`,
-    { agentId: traveler.id, x: traveler.x, y: traveler.y }
+  withBackstageCause(
+    'events',
+    'lost_traveler_arrived',
+    {
+      actorId: traveler.id,
+      villageId: targetVillage.id,
+      time: world.time,
+      summary: `Viajante perdido ${traveler.name} chegou a ${targetVillage.name}`,
+    },
+    () => {
+      emitEvent?.(
+        'settlement',
+        `Um viajante perdido chamado ${traveler.name} avistou a fumaça de ${targetVillage.name} e pediu abrigo.`,
+        { agentId: traveler.id, x: traveler.x, y: traveler.y }
+      );
+    }
   );
   return traveler;
 }
@@ -290,10 +316,23 @@ export function trySalvationImmigration(
         world.lastSalvationImmigrationDay = world.time.totalDays;
       }
       allArrived.push(...arrived);
-      emitEvent?.(
-        'settlement',
-        `Sobreviventes errantes (${arrived.map((a) => a.name).join(' e ')}) se juntaram a ${village.name} em momento crítico!`,
-        { agentId: arrived[0].id, x: arrived[0].x, y: arrived[0].y }
+      withBackstageCause(
+        'events',
+        'salvation_immigration',
+        {
+          actorId: arrived[0].id,
+          villageId: village.id,
+          time: world.time,
+          summary: `Imigração de salvação em ${village.name}: ${arrived.map((a) => a.name).join(', ')}`,
+          data: { count: arrived.length, names: arrived.map((a) => a.name) },
+        },
+        () => {
+          emitEvent?.(
+            'settlement',
+            `Sobreviventes errantes (${arrived.map((a) => a.name).join(' e ')}) se juntaram a ${village.name} em momento crítico!`,
+            { agentId: arrived[0].id, x: arrived[0].x, y: arrived[0].y }
+          );
+        }
       );
     }
   }
@@ -426,10 +465,22 @@ export function triggerBountifulSeasonEvent(
 
   const eventAnchor =
     villages.length > 1 ? villages[Math.floor(rng() * villages.length)] : village;
-  emitEvent?.(
-    'season',
-    'Estação Farta! Rebanhos de cervos migraram para o vale e as lavouras crescem com vigor extra.',
-    { x: eventAnchor.centerX, y: eventAnchor.centerY }
+  withBackstageCause(
+    'events',
+    'bountiful_season',
+    {
+      villageId: eventAnchor.id,
+      time: world.time,
+      summary: `Estação Farta iniciada (${spawnCount} animais migraram)`,
+      data: { spawnCount, expiresDay: evt.expiresDay },
+    },
+    () => {
+      emitEvent?.(
+        'season',
+        'Estação Farta! Rebanhos de cervos migraram para o vale e as lavouras crescem com vigor extra.',
+        { x: eventAnchor.centerX, y: eventAnchor.centerY }
+      );
+    }
   );
   return evt;
 }
@@ -471,10 +522,22 @@ export function triggerCropBlightEvent(
         getAgentVillage(world, { x: firstAffectedPlot.x, y: firstAffectedPlot.y })
       : null) ?? village;
 
-  emitEvent?.(
-    'season',
-    'Praga na Lavoura! Uma ferrugem atingiu os canteiros, reduzindo o crescimento das colheitas por alguns dias.',
-    { x: blightVillage.centerX, y: blightVillage.centerY }
+  withBackstageCause(
+    'events',
+    'crop_blight',
+    {
+      villageId: blightVillage.id,
+      time: world.time,
+      summary: 'Praga na Lavoura iniciada',
+      data: { expiresDay: evt.expiresDay },
+    },
+    () => {
+      emitEvent?.(
+        'season',
+        'Praga na Lavoura! Uma ferrugem atingiu os canteiros, reduzindo o crescimento das colheitas por alguns dias.',
+        { x: blightVillage.centerX, y: blightVillage.centerY }
+      );
+    }
   );
   return evt;
 }
@@ -547,10 +610,22 @@ export function triggerWinterFeverOutbreakEvent(
   const outbreakVillage =
     (firstVictim ? getAgentVillage(world, firstVictim) : null) ?? village;
 
-  emitEvent?.(
-    'season',
-    'Surto de Febre de Inverno! O frio rigoroso espalhou febre pelo vale — os remédios da Botica serão vitais.',
-    { x: outbreakVillage.centerX, y: outbreakVillage.centerY }
+  withBackstageCause(
+    'events',
+    'winter_fever_outbreak',
+    {
+      villageId: outbreakVillage.id,
+      time: world.time,
+      summary: `Surto de Febre de Inverno (${infected} infectados)`,
+      data: { infected, expiresDay: evt.expiresDay },
+    },
+    () => {
+      emitEvent?.(
+        'season',
+        'Surto de Febre de Inverno! O frio rigoroso espalhou febre pelo vale — os remédios da Botica serão vitais.',
+        { x: outbreakVillage.centerX, y: outbreakVillage.centerY }
+      );
+    }
   );
   return evt;
 }
@@ -581,10 +656,22 @@ export function triggerBloodMoonEvent(
   world.activeWorldEvent = evt;
   markMajorCrisisTriggered(world, rng);
 
-  emitEvent?.(
-    'monster',
-    'Lua de Sangue! Um brilho carmesim desperta a fúria das criaturas selvagens na escuridão.',
-    { x: village.centerX, y: village.centerY }
+  withBackstageCause(
+    'events',
+    'blood_moon',
+    {
+      villageId: village.id,
+      time: world.time,
+      summary: 'Lua de Sangue iniciada',
+      data: { expiresDay: evt.expiresDay },
+    },
+    () => {
+      emitEvent?.(
+        'monster',
+        'Lua de Sangue! Um brilho carmesim desperta a fúria das criaturas selvagens na escuridão.',
+        { x: village.centerX, y: village.centerY }
+      );
+    }
   );
   return evt;
 }

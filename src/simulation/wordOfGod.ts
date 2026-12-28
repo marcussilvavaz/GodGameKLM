@@ -9,6 +9,7 @@ import type {
   WorldState,
 } from '../types/world';
 import { createRng, isPointInWater } from './mapGenerator';
+import { recordLedgerFlow } from './backstageHistory';
 import {
   EMERGENCY_MAX_ALIVE_AGENTS,
   castMapControlledStorm,
@@ -718,11 +719,33 @@ function prepareActionAgainstWorld(
           run: () => {
             const parts: string[] = [];
             if (action.foodDelta !== undefined && action.foodDelta !== 0) {
+              const prevFood = v.food;
               v.food = Math.max(0, Math.round(v.food + action.foodDelta));
+              const d = v.food - prevFood;
+              if (d > 0) {
+                recordLedgerFlow('food', 'created', 'external', 'village_stock', d, 'word_of_god_stock', {
+                  villageId: v.id,
+                });
+              } else if (d < 0) {
+                recordLedgerFlow('food', 'consumed', 'village_stock', 'external', -d, 'word_of_god_stock', {
+                  villageId: v.id,
+                });
+              }
               parts.push(`${action.foodDelta > 0 ? '+' : ''}${action.foodDelta} comida`);
             }
             if (action.woodDelta !== undefined && action.woodDelta !== 0) {
+              const prevWood = v.wood;
               v.wood = Math.max(0, Math.round(v.wood + action.woodDelta));
+              const d = v.wood - prevWood;
+              if (d > 0) {
+                recordLedgerFlow('wood', 'created', 'external', 'village_stock', d, 'word_of_god_stock', {
+                  villageId: v.id,
+                });
+              } else if (d < 0) {
+                recordLedgerFlow('wood', 'consumed', 'village_stock', 'external', -d, 'word_of_god_stock', {
+                  villageId: v.id,
+                });
+              }
               parts.push(`${action.woodDelta > 0 ? '+' : ''}${action.woodDelta} madeira`);
             }
             if (action.ironOreDelta !== undefined && action.ironOreDelta !== 0) {

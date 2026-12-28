@@ -23,6 +23,8 @@ import {
 import { addDiaryEntry, hasAcquiredTrait, hasInnateTrait, hasMagicAffinity } from './traits';
 import { notifyProtagonistEvent } from './protagonists';
 import { getAgentVillage, MAX_HISTORY_LINE_CHARS, pushVillageHistory } from './villages';
+import { emitBackstageEvent, withBackstageCause } from './backstageHistory';
+import { recordBackstageAttachment } from './backstageHistory';
 import { createDailyLifeRng } from './lifeMilestones';
 
 export const MAX_ACTIVE_CLANS = 4;
@@ -38,7 +40,8 @@ export type ClanEventEmitter = (
   type: WorldEventType,
   message: string,
   target?: WorldEventTarget,
-  crest?: ClanCrest
+  crest?: ClanCrest,
+  options?: { isMilestone?: boolean }
 ) => void;
 
 /**
@@ -158,6 +161,13 @@ export function adjustClanRelation(
         : {}),
   };
   world.clanRelations[key] = entry;
+  emitBackstageEvent('clans', 'clan_relation_delta', {
+    actorId: idA,
+    targetId: idB,
+    summary: `Relação ${clanA.name} <-> ${clanB.name}: ${prev} -> ${next} (${reason ?? 'unspecified'})`,
+    data: { prev, next, delta, reason: reason ?? null },
+    time: world.time,
+  });
   return entry;
 }
 
@@ -252,6 +262,10 @@ export function addClanHistoryMilestone(clan: Clan, milestone: string): void {
       ...clan.history.slice(clan.history.length - (MAX_CLAN_HISTORY - 1)),
     ];
   }
+  recordBackstageAttachment('clan.history', clean, {
+    villageId: clan.villageId,
+    data: { clanId: clan.id, clanName: clan.name },
+  });
 }
 
 /**
@@ -720,7 +734,20 @@ export function syncClanBanners(
       variant: 0,
     };
     world.structures.push(banner);
-    addClanHistoryMilestone(clan, `Estandarte heráldico erguido no Ano ${world.time.year}`);
+    withBackstageCause(
+      'clans',
+      'clan_banner_raised',
+      {
+        targetId: clan.id,
+        villageId: village.id,
+        time: world.time,
+        summary: `Estandarte heráldico erguido para ${clan.name}`,
+        data: { bannerId: banner.id, clanId: clan.id },
+      },
+      () => {
+        addClanHistoryMilestone(clan, `Estandarte heráldico erguido no Ano ${world.time.year}`);
+      }
+    );
     mutated = true;
   }
 
@@ -913,23 +940,39 @@ export function tryTriggerClanRebellion(
       relMember.relation = 'rival';
       relLeader.relation = 'rival';
 
-      const dissident = foundClan(member, world, rng, {
-        reason: 'rebellion',
-        originClan: clan,
-        initialMembers: followers,
-        emitEvent,
-      });
+      const dissident = withBackstageCause(
+        'clans',
+        'clan_rebellion',
+        {
+          actorId: member.id,
+          targetId: clan.id,
+          villageId: clanVillage?.id,
+          summary: `Rebelião de ${member.name} na ${clan.name}`,
+          time: world.time,
+        },
+        () => {
+          const created = foundClan(member, world, rng, {
+            reason: 'rebellion',
+            originClan: clan,
+            initialMembers: followers,
+            emitEvent,
+          });
+          if (created) {
+            adjustClanRelation(world, clan.id, created.id, -35, 'rebellion');
+            addClanHistoryMilestone(
+              clan,
+              `Rebelião de ${member.name} originou ${created.name} no Ano ${world.time.year}`
+            );
+            pushVillageHistory(
+              clanVillage,
+              `Ano ${world.time.year}: Rebelião interna na ${clan.name} originou ${created.name}.`
+            );
+          }
+          return created;
+        }
+      );
 
       if (dissident) {
-        adjustClanRelation(world, clan.id, dissident.id, -35, 'rebellion');
-        addClanHistoryMilestone(
-          clan,
-          `Rebelião de ${member.name} originou ${dissident.name} no Ano ${world.time.year}`
-        );
-        pushVillageHistory(
-          clanVillage,
-          `Ano ${world.time.year}: Rebelião interna na ${clan.name} originou ${dissident.name}.`
-        );
         if (clanVillage) {
           clanVillage.lastRebellionDay = world.time.totalDays;
         }
@@ -964,20 +1007,33 @@ export function handleClanSuccession(
   if (livingMembers.length === 0) {
     clan.extinct = true;
     pruneClanRelations(world);
-    addClanHistoryMilestone(clan, `Linhagem extinta com a partida de ${deceased.name} no Ano ${world.time.year}`);
-    if (Array.isArray(world.structures)) {
-      world.structures = world.structures.filter(
-        (s) => !(s.kind === 'clan_banner' && (s.clanId ?? s.villageId) === clan.id)
-      );
-    }
-    if (emitEvent) {
-      emitEvent(
-        'clan',
-        `Com a partida de ${deceased.name}, a linhagem da ${clan.name} chegou ao fim.`,
-        { x: deceased.x, y: deceased.y },
-        clan.crest
-      );
-    }
+    withBackstageCause(
+      'clans',
+      'clan_extinct',
+      {
+        actorId: clan.id,
+        targetId: deceased.id,
+        villageId: clanVillageId,
+        summary: `Clã ${clan.name} extinto após morte de ${deceased.name}`,
+        time: world.time,
+      },
+      () => {
+        addClanHistoryMilestone(clan, `Linhagem extinta com a partida de ${deceased.name} no Ano ${world.time.year}`);
+        if (Array.isArray(world.structures)) {
+          world.structures = world.structures.filter(
+            (s) => !(s.kind === 'clan_banner' && (s.clanId ?? s.villageId) === clan.id)
+          );
+        }
+        if (emitEvent) {
+          emitEvent(
+            'clan',
+            `Com a partida de ${deceased.name}, a linhagem da ${clan.name} chegou ao fim.`,
+            { x: deceased.x, y: deceased.y },
+            clan.crest
+          );
+        }
+      }
+    );
     return;
   }
 
@@ -1010,28 +1066,41 @@ export function handleClanSuccession(
   if (!successor) return;
 
   clan.leaderId = successor.id;
-  addClanHistoryMilestone(clan, `${successor.name} assumiu a liderança no Ano ${world.time.year}`);
-  addDiaryEntry(
-    successor,
-    world.time,
-    `Assumiu a liderança da ${clan.name} após a partida de ${deceased.name}.`,
-    'clan'
-  );
-  notifyProtagonistEvent(
-    world,
-    successor,
-    'clan',
-    `${successor.name} assumiu a liderança da ${clan.name}!`
-  );
+  withBackstageCause(
+    'clans',
+    'clan_succession',
+    {
+      actorId: successor.id,
+      targetId: deceased.id,
+      villageId: clanVillageId,
+      summary: `${successor.name} assumiu liderança de ${clan.name}`,
+      time: world.time,
+    },
+    () => {
+      addClanHistoryMilestone(clan, `${successor.name} assumiu a liderança no Ano ${world.time.year}`);
+      addDiaryEntry(
+        successor,
+        world.time,
+        `Assumiu a liderança da ${clan.name} após a partida de ${deceased.name}.`,
+        'clan'
+      );
+      notifyProtagonistEvent(
+        world,
+        successor,
+        'clan',
+        `${successor.name} assumiu a liderança da ${clan.name}!`
+      );
 
-  if (emitEvent) {
-    emitEvent(
-      'clan',
-      `${successor.name} assumiu a liderança da ${clan.name} após a partida de ${deceased.name}.`,
-      { agentId: successor.id, x: successor.x, y: successor.y },
-      clan.crest
-    );
-  }
+      if (emitEvent) {
+        emitEvent(
+          'clan',
+          `${successor.name} assumiu a liderança da ${clan.name} após a partida de ${deceased.name}.`,
+          { agentId: successor.id, x: successor.x, y: successor.y },
+          clan.crest
+        );
+      }
+    }
+  );
 }
 
 /**

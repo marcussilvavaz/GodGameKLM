@@ -26,6 +26,7 @@ import { addMoodMemory } from './mood';
 import { addDiaryEntry } from './traits';
 import { canExileAgentToBandit, exileAgentToBanditCamp } from './social';
 import { isSacredProphet, LOST_GOD_STATUE_CATALOG } from './lostGod';
+import { withBackstageCause } from './backstageHistory';
 import {
   isAgentBusyInExclusiveMission,
   isWorldCooldownTickManaged,
@@ -386,10 +387,22 @@ export function stepWildernessWarEncounters(
               outcome: 'miss',
               targetAgentId: other.id,
             });
-            emitEvent?.(
-              'settlement',
-              `${actor.name} intimidou e saqueou ${other.name}${lootText} no ermo.`,
-              { agentId: actor.id, x: actor.x, y: actor.y }
+            withBackstageCause(
+              'diplomacy',
+              'wilderness_intimidate',
+              {
+                actorId: actor.id,
+                targetId: other.id,
+                summary: `${actor.name} intimidou ${other.name}${lootText}`,
+                time: world.time,
+              },
+              () => {
+                emitEvent?.(
+                  'settlement',
+                  `${actor.name} intimidou e saqueou ${other.name}${lootText} no ermo.`,
+                  { agentId: actor.id, x: actor.x, y: actor.y }
+                );
+              }
             );
           } else if (other.lifeStage !== 'child') {
             // Ataque real (com sameFactionOnly: true e proteção rígida a crianças acima)
@@ -1029,14 +1042,27 @@ export function tryDesecrateStatue(
     }
   }
 
-  pushVillageHistory(
-    attackerV,
-    `Ano ${world.time.year}: ${actor ? actor.name : 'Incursores'} profanaram ${statue.name}.`
-  );
-  emitEvent?.(
-    'settlement',
-    `${statue.name} (${LOST_GOD_STATUE_CATALOG[statue.aspect].aspectLabel}) foi profanada por ${attackerV.name}${victimNames.length > 0 ? ` — luto em ${victimNames.join(', ')}` : ''}!`,
-    { x: statue.x, y: statue.y, agentId: actor?.id }
+  withBackstageCause(
+    'diplomacy',
+    'statue_desecrated',
+    {
+      actorId: actor?.id,
+      villageId: attackerV.id,
+      summary: `${statue.name} profanada por ${attackerV.name}`,
+      data: { statueId: statue.id, victims: victimNames },
+      time: world.time,
+    },
+    () => {
+      pushVillageHistory(
+        attackerV,
+        `Ano ${world.time.year}: ${actor ? actor.name : 'Incursores'} profanaram ${statue.name}.`
+      );
+      emitEvent?.(
+        'settlement',
+        `${statue.name} (${LOST_GOD_STATUE_CATALOG[statue.aspect].aspectLabel}) foi profanada por ${attackerV.name}${victimNames.length > 0 ? ` — luto em ${victimNames.join(', ')}` : ''}!`,
+        { x: statue.x, y: statue.y, agentId: actor?.id }
+      );
+    }
   );
   return true;
 }

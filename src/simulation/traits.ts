@@ -12,6 +12,7 @@ import type {
   Season,
   WorldTime,
 } from '../types/world';
+import { recordBackstageAttachment } from './backstageHistory';
 
 export const BASE_PERSONALITIES: BasePersonality[] = [
   'Corajoso',
@@ -473,6 +474,11 @@ export function addDiaryEntry(
   if (agent.diary.length > MAX_DIARY_ENTRIES) {
     agent.diary.length = MAX_DIARY_ENTRIES;
   }
+  recordBackstageAttachment('agent.diary', text, {
+    actorId: agent.id,
+    data: { category },
+    time: { ...time, dayOfSeason: time.totalDays },
+  });
 }
 
 export interface EquipmentSummary {

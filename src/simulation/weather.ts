@@ -12,6 +12,7 @@ import {
   markMajorCrisisTriggered,
 } from './storytellers';
 import { getWorldRules } from './worldRules';
+import { withBackstageCause } from './backstageHistory';
 
 export const NATURAL_WEATHER_MIN_DAY = 8;
 export const NATURAL_WEATHER_MIN_HUMANS = 7;
@@ -103,7 +104,19 @@ export function updateNaturalWeatherDaily(
     msg = 'Uma intensa onda de calor e seca castiga a região! As plantações ressecam rápido e o poço d’água se torna vital.';
   }
 
-  emitEvent?.('weather', msg, target);
+  withBackstageCause(
+    'weather',
+    'natural_weather_started',
+    {
+      villageId: village?.id,
+      summary: `Clima severo iniciado: ${kind}`,
+      data: { kind, durationSeconds, season },
+      time: world.time,
+    },
+    () => {
+      emitEvent?.('weather', msg, target);
+    }
+  );
 }
 
 /**

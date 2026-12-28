@@ -20,6 +20,12 @@ import type {
 } from '../types/world';
 import { CHUNK_HEIGHT, CHUNK_WIDTH } from '../types/world';
 import {
+  recordBackstageAttachment,
+  recordCoinDelta,
+  recordLedgerFlow,
+  withBackstageCause,
+} from './backstageHistory';
+import {
   STRUCTURE_ECONOMY_COSTS,
   UNIQUE_SUNBLADE_ID,
   createUniqueSunbladeItem,
@@ -146,6 +152,9 @@ function appendGuildPartyHistory(party: GuildParty, entry: string): void {
   if (party.history.length > MAX_GUILD_PARTY_HISTORY) {
     party.history.length = MAX_GUILD_PARTY_HISTORY;
   }
+  recordBackstageAttachment('guildParty.history', entry, {
+    data: { partyId: party.id },
+  });
 }
 
 export function determineGuildClass(agent: Agent): GuildClass {
@@ -519,20 +528,36 @@ function settleHuntQuestsOnTargetDeath(
                 .map((id) => world.agents.find((a) => a.id === id))
                 .filter((a): a is Agent => Boolean(a && a.alive))
             : [];
-      for (const m of recipients) {
-        m.coins += Math.round(quest.rewardCoins / Math.max(1, recipients.length));
-        m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
-        m.guildRank = computeGuildRankForAgent(m);
-        grantCharacterXp(m, quest.rewardXp, world, emitEvent);
-      }
-      emitEvent?.(
+      withBackstageCause(
         'guild',
-        `Contrato "${quest.title}" concluído pelo ${guildParty ? guildParty.name : 'grupo da Guilda'}!`,
+        'guild_quest_completed',
         {
-          agentId: recipients[0]?.id,
-          ...(target.kind === 'monster' ? { monsterId: target.id } : {}),
-          x: target.x,
-          y: target.y,
+          actorId: recipients[0]?.id,
+          targetId: quest.id,
+          villageId: guildParty?.villageId,
+          summary: `Contrato concluído: "${quest.title}"`,
+          data: { kind: quest.kind, rewardCoins: quest.rewardCoins, rewardXp: quest.rewardXp },
+          time: world.time,
+        },
+        () => {
+          for (const m of recipients) {
+            const share = Math.round(quest.rewardCoins / Math.max(1, recipients.length));
+            m.coins += share;
+            recordCoinDelta('guild_contracts', share);
+            m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
+            m.guildRank = computeGuildRankForAgent(m);
+            grantCharacterXp(m, quest.rewardXp, world, emitEvent);
+          }
+          emitEvent?.(
+            'guild',
+            `Contrato "${quest.title}" concluído pelo ${guildParty ? guildParty.name : 'grupo da Guilda'}!`,
+            {
+              agentId: recipients[0]?.id,
+              ...(target.kind === 'monster' ? { monsterId: target.id } : {}),
+              x: target.x,
+              y: target.y,
+            }
+          );
         }
       );
     } else {
@@ -844,13 +869,25 @@ export function prepareMemberAtGuild(
     const neededRations = Math.max(0, 2 - bag.travelRations);
     const pack = Math.min(neededRations, Math.max(0, Math.floor(village.food - 12)));
     if (pack > 0) {
+      const prevF = village.food;
       bag.travelRations += pack;
       village.food = Math.max(0, village.food - pack);
+      recordLedgerFlow('food', 'consumed', 'village_stock', 'external', prevF - village.food, 'guild_ration_pack', {
+        entityId: member.id,
+        villageId: village.id,
+        time: world.time,
+      });
     }
   }
   // Pequeno ajuste de prontidão ao descansar na Guilda
   if (member.needs.hunger >= 55 && village && village.food >= 2) {
+    const prevF = village.food;
     village.food = Math.max(0, village.food - 1);
+    recordLedgerFlow('food', 'consumed', 'village_stock', 'external', prevF - village.food, 'guild_rest_meal', {
+      entityId: member.id,
+      villageId: village.id,
+      time: world.time,
+    });
     member.needs.hunger = Math.max(0, member.needs.hunger - 32);
   }
   if (member.needs.energy < 55) {
@@ -1848,6 +1885,10 @@ export function postPlayerGuildContract(
       c.coins -= take;
       remaining -= take;
     }
+    const spent = costCoins - remaining;
+    if (spent > 0) {
+      recordCoinDelta('guild_contracts', -spent);
+    }
   } else if (fundedBy === 'faith') {
     const costFaith = world.freeFaithMode ? 0 : tier >= 3 ? 35 : tier === 2 ? 25 : 15;
     const currentFaith = world.divineFaith ?? 100;
@@ -2301,10 +2342,24 @@ function formAdventurerPartyForGuild(
   openQuest.assignedPartyId = partyId;
   activeParties.push(party);
 
-  emitEvent?.(
+  withBackstageCause(
     'guild',
-    `${guildParty ? guildParty.name : 'Grupo da Guilda'} (${members.map((m) => m.name).join(', ')}) está se reunindo na Guilda para: ${openQuest.title}.`,
-    { agentId: members[0].id, structureId: guild.id, x: guild.x, y: guild.y }
+    'guild_party_gathering',
+    {
+      actorId: members[0].id,
+      targetId: guild.id,
+      villageId: guild.villageId,
+      time: world.time,
+      summary: `${guildParty ? guildParty.name : 'Grupo da Guilda'} reunindo para: ${openQuest.title}`,
+      data: { questId: openQuest.id, memberCount: members.length },
+    },
+    () => {
+      emitEvent?.(
+        'guild',
+        `${guildParty ? guildParty.name : 'Grupo da Guilda'} (${members.map((m) => m.name).join(', ')}) está se reunindo na Guilda para: ${openQuest.title}.`,
+        { agentId: members[0].id, structureId: guild.id, x: guild.x, y: guild.y }
+      );
+    }
   );
 
   return party;
@@ -2489,7 +2544,13 @@ export function stepAdventurerParties(
           village.food >= 1 &&
           Math.hypot(cm.x - village.centerX, cm.y - village.centerY) <= 260
         ) {
+          const prevF = village.food;
           village.food = Math.max(0, village.food - 1);
+          recordLedgerFlow('food', 'consumed', 'village_stock', 'external', prevF - village.food, 'guild_party_eat', {
+            entityId: cm.id,
+            villageId: village.id,
+            time: world.time,
+          });
           cm.needs.hunger = Math.max(0, cm.needs.hunger - 45);
         }
       }
@@ -3008,16 +3069,30 @@ export function stepAdventurerParties(
             targetCaptive.action = 'retreating';
             targetCaptive.actionLabel = 'Resgatado(a)!';
             targetCaptive.targetPos = { x: homeX, y: homeY };
-            addDiaryEntry(
-              targetCaptive,
-              world.time,
-              `Foi resgatado(a) do cativeiro goblin por ${inspector.name}!`,
-              'milestone'
-            );
-            emitEvent?.(
+            withBackstageCause(
               'guild',
-              `${inspector.name} resgatou ${targetCaptive.name} da jaula goblin!`,
-              { agentId: targetCaptive.id, structureId: cage.id, x: cage.x, y: cage.y }
+              'captive_rescued',
+              {
+                actorId: inspector.id,
+                targetId: targetCaptive.id,
+                villageId: targetCaptive.villageId,
+                time: world.time,
+                summary: `${inspector.name} resgatou ${targetCaptive.name} da jaula goblin`,
+                data: { cageId: cage.id },
+              },
+              () => {
+                addDiaryEntry(
+                  targetCaptive,
+                  world.time,
+                  `Foi resgatado(a) do cativeiro goblin por ${inspector.name}!`,
+                  'milestone'
+                );
+                emitEvent?.(
+                  'guild',
+                  `${inspector.name} resgatou ${targetCaptive.name} da jaula goblin!`,
+                  { agentId: targetCaptive.id, structureId: cage.id, x: cage.x, y: cage.y }
+                );
+              }
             );
             missionDone = true;
           } else {
@@ -3190,27 +3265,43 @@ export function stepAdventurerParties(
               )
           );
         }
-        if (guildParty) {
-          guildParty.status = 'retreating';
-          guildParty.fame += quest.dangerTier >= 3 ? 2 : 1;
-          guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
-          appendGuildPartyHistory(
-            guildParty,
-            `Dia ${world.time.totalDays}: Concluiu "${quest.title}" (+${quest.dangerTier >= 3 ? 2 : 1} Fama).`
-          );
-        }
-        for (const m of consciousMembers) {
-          m.coins += Math.round(quest.rewardCoins / Math.max(1, consciousMembers.length));
-          m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
-          m.guildRank = computeGuildRankForAgent(m);
-          if (quest.kind !== 'mining') {
-            grantCharacterXp(m, quest.rewardXp, world, emitEvent);
-          }
-        }
-        emitEvent?.(
+        withBackstageCause(
           'guild',
-          `Contrato "${quest.title}" concluído pelo ${guildParty ? guildParty.name : 'grupo da Guilda'}!`,
-          { agentId: consciousMembers[0]?.id, structureId: guild?.id, x: homeX, y: homeY }
+          'guild_quest_completed',
+          {
+            actorId: consciousMembers[0]?.id,
+            targetId: quest.id,
+            villageId: guildParty?.villageId,
+            summary: `Contrato concluído: "${quest.title}"`,
+            data: { kind: quest.kind, rewardCoins: quest.rewardCoins, rewardXp: quest.rewardXp },
+            time: world.time,
+          },
+          () => {
+            if (guildParty) {
+              guildParty.status = 'retreating';
+              guildParty.fame += quest.dangerTier >= 3 ? 2 : 1;
+              guildParty.questsCompleted = (guildParty.questsCompleted ?? 0) + 1;
+              appendGuildPartyHistory(
+                guildParty,
+                `Dia ${world.time.totalDays}: Concluiu "${quest.title}" (+${quest.dangerTier >= 3 ? 2 : 1} Fama).`
+              );
+            }
+            for (const m of consciousMembers) {
+              const share = Math.round(quest.rewardCoins / Math.max(1, consciousMembers.length));
+              m.coins += share;
+              recordCoinDelta('guild_contracts', share);
+              m.guildQuestsCompleted = (m.guildQuestsCompleted ?? 0) + 1;
+              m.guildRank = computeGuildRankForAgent(m);
+              if (quest.kind !== 'mining') {
+                grantCharacterXp(m, quest.rewardXp, world, emitEvent);
+              }
+            }
+            emitEvent?.(
+              'guild',
+              `Contrato "${quest.title}" concluído pelo ${guildParty ? guildParty.name : 'grupo da Guilda'}!`,
+              { agentId: consciousMembers[0]?.id, structureId: guild?.id, x: homeX, y: homeY }
+            );
+          }
         );
       }
     }
@@ -4098,22 +4189,36 @@ export function resolveEquipmentInheritance(
       clearDeadAgentSlotForItem(item);
       addMoodMemory(compatibleHeir, 'heirloom_equipped', world.time.totalDays);
       recordBondMemory(compatibleHeir, deadAgent.id, 'inherited', world.time.totalDays);
-      addDiaryEntry(
-        compatibleHeir,
-        world.time,
-        `Herdou ${item.name} [${item.rarity}] de ${deadAgent.name}.`,
-        'milestone'
-      );
-      notifyProtagonistEvent(
-        world,
-        compatibleHeir,
-        'milestone',
-        `${compatibleHeir.name} herdou ${item.name} de ${deadAgent.name}!`
-      );
-      emitEvent?.(
+      withBackstageCause(
         'guild',
-        `${compatibleHeir.name} herdou ${item.name} [${item.rarity}] de ${deadAgent.name}.`,
-        { agentId: compatibleHeir.id, x: compatibleHeir.x, y: compatibleHeir.y }
+        'heirloom_inherited',
+        {
+          actorId: compatibleHeir.id,
+          targetId: deadAgent.id,
+          villageId: compatibleHeir.villageId,
+          time: world.time,
+          summary: `${compatibleHeir.name} herdou ${item.name} [${item.rarity}] de ${deadAgent.name}`,
+          data: { itemName: item.name, rarity: item.rarity },
+        },
+        () => {
+          addDiaryEntry(
+            compatibleHeir,
+            world.time,
+            `Herdou ${item.name} [${item.rarity}] de ${deadAgent.name}.`,
+            'milestone'
+          );
+          notifyProtagonistEvent(
+            world,
+            compatibleHeir,
+            'milestone',
+            `${compatibleHeir.name} herdou ${item.name} de ${deadAgent.name}!`
+          );
+          emitEvent?.(
+            'guild',
+            `${compatibleHeir.name} herdou ${item.name} [${item.rarity}] de ${deadAgent.name}.`,
+            { agentId: compatibleHeir.id, x: compatibleHeir.x, y: compatibleHeir.y }
+          );
+        }
       );
       continue;
     }
@@ -4151,6 +4256,8 @@ export function resolveEquipmentInheritance(
         if (pouchCoins > 0) {
           remainingDeathPouchCoins = Math.max(0, remainingDeathPouchCoins - pouchCoins);
           deadAgent.coins = Math.max(0, Math.floor(deadAgent.coins ?? 0) - pouchCoins);
+          // Compensa o mint em spawnLootPouch: transferência de deadAgent -> pouch é zero-net em coinsAggregate.
+          recordCoinDelta('loot_and_dungeons', -pouchCoins);
         }
       }
       clearDeadAgentSlotForItem(item);

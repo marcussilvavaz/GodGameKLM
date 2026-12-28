@@ -24,6 +24,7 @@ import {
   uint8ArrayToBase64,
 } from './fogOfWar';
 import { hasVillageDiscoveredLostGod, isSacredProphet } from './lostGod';
+import { emitBackstageEvent, isBackstageActive, withBackstageCause } from './backstageHistory';
 
 export const MAX_PENDING_PRAYERS = 2;
 export const PRAYER_TTL_DAYS = 2;
@@ -167,6 +168,13 @@ export function pruneExpiredPrayers(world: WorldState): number {
 
   const removed = list.length - kept.length;
   world.pendingPrayers = kept;
+  if (removed > 0 && isBackstageActive()) {
+    emitBackstageEvent('faith', 'prayer_expired', {
+      time: world.time,
+      summary: `${removed} oração(ões) expirada(s) ou removida(s)`,
+      data: { removed, remaining: kept.length },
+    });
+  }
   return removed;
 }
 
@@ -456,6 +464,15 @@ export function maybeGeneratePrayerDaily(
   if (!world.pendingPrayers) world.pendingPrayers = [];
   world.pendingPrayers.push(prayer);
   world.lastPrayerDay = world.time.totalDays;
+  if (isBackstageActive()) {
+    emitBackstageEvent('faith', 'prayer_created', {
+      actorId: prayer.agentId,
+      villageId: prayer.villageId,
+      time: world.time,
+      summary: `${prayer.agentName} ergueu oração (${prayer.contextKind})`,
+      data: { prayerId: prayer.id, contextKind: prayer.contextKind, race: prayer.race },
+    });
+  }
   return prayer;
 }
 
@@ -858,7 +875,24 @@ export function applyPrayerReply(
   agent.thought = villagerReply;
 
   // Apenas 1 linha curta no diário (sem salvar histórico de chat)
-  addDiaryEntry(agent, world.time, diaryNote, 'milestone', `pry_dia_${prayer.id}`);
+  if (isBackstageActive()) {
+    withBackstageCause(
+      'faith',
+      'prayer_replied',
+      {
+        actorId: agent.id,
+        villageId: village?.id,
+        time: world.time,
+        summary: `Resposta divina (${effectType}) para ${agent.name}`,
+        data: { prayerId, effectType, faithDelta: scaledFaithDelta, moodDelta },
+      },
+      () => {
+        addDiaryEntry(agent, world.time, diaryNote, 'milestone', `pry_dia_${prayer.id}`);
+      }
+    );
+  } else {
+    addDiaryEntry(agent, world.time, diaryNote, 'milestone', `pry_dia_${prayer.id}`);
+  }
 
   return {
     applied: true,

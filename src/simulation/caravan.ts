@@ -21,6 +21,7 @@ import { buildCraftedItemFromRecipe, PELT_PRICE, rollSpecialItem } from './econo
 import { addVillageMaterial } from './inventory';
 import { applyAgentHpDelta, canEquip, pushVisualEffectCue } from './combat';
 import { handleAgentLoss } from './social';
+import { recordCoinDelta, recordLedgerFlow, withBackstageCause } from './backstageHistory';
 import {
   createInitialFog,
   getCachedFogBytes,
@@ -205,7 +206,8 @@ const CARAVAN_MERCHANT_NAMES = [
 export type CaravanEventEmitter = (
   type: WorldEventType,
   message: string,
-  target?: WorldEventTarget
+  target?: WorldEventTarget,
+  options?: { isMilestone?: boolean }
 ) => void;
 
 export function getCaravanCooldownDays(world: WorldState): number {
@@ -824,10 +826,18 @@ export function sellSurplusToCaravan(
         const fromStall = Math.min(rem, stall.stallPelts ?? 0);
         stall.stallPelts = (stall.stallPelts ?? 0) - fromStall;
         rem -= fromStall;
+        recordLedgerFlow('pelts', 'consumed', 'stall', 'external', fromStall, 'caravan_buyback_pelts', {
+          villageId: village.id,
+          time: world.time,
+        });
       }
       if (rem > 0 && (village.pelts ?? 0) > 0) {
         const fromVillage = Math.min(rem, village.pelts ?? 0);
         village.pelts = (village.pelts ?? 0) - fromVillage;
+        recordLedgerFlow('pelts', 'consumed', 'village_stock', 'external', fromVillage, 'caravan_buyback_pelts', {
+          villageId: village.id,
+          time: world.time,
+        });
       }
       const payout = toSell * peltBuyPrice;
       caravan.coins -= payout;
@@ -847,6 +857,10 @@ export function sellSurplusToCaravan(
     const toSell = Math.min(excess, 8, Math.floor(caravan.coins / foodBuyPrice));
     if (toSell > 0) {
       village.food -= toSell;
+      recordLedgerFlow('food', 'consumed', 'village_stock', 'external', toSell, 'caravan_buyback_food', {
+        villageId: village.id,
+        time: world.time,
+      });
       const payout = toSell * foodBuyPrice;
       caravan.coins -= payout;
       coinsEarned += payout;
@@ -1008,6 +1022,10 @@ export function tradeVillageWithCaravan(
       caravan.coins += buyQty * medPrice;
       caravan.medicineOffer -= buyQty;
       herbalist.medicineStock = (herbalist.medicineStock ?? 0) + buyQty;
+      recordLedgerFlow('medicine', 'created', 'external', 'apothecary', buyQty, 'caravan_sell_medicine', {
+        villageId: village.id,
+        time: world.time,
+      });
       boughtMedicine = buyQty;
     }
   }
@@ -1112,6 +1130,11 @@ export function tradeAgentWithCaravan(
     if (qty > 0) {
       const payout = qty * peltBuyPrice;
       agent.carryingPelts = Math.max(0, peltQty - qty);
+      recordLedgerFlow('pelts', 'consumed', 'agent_carry', 'external', peltQty - agent.carryingPelts, 'caravan_agent_sell_pelts', {
+        entityId: agent.id,
+        villageId: agent.villageId,
+        time: world.time,
+      });
       caravan.coins -= payout;
       agent.coins = (agent.coins ?? 0) + payout;
       coinsDelta += payout;
@@ -1166,6 +1189,11 @@ export function tradeAgentWithCaravan(
       caravan.coins += medPrice;
       caravan.medicineOffer -= 1;
       hut.medicineStock = (hut.medicineStock ?? 0) + 1;
+      recordLedgerFlow('medicine', 'created', 'external', 'apothecary', 1, 'caravan_healer_buy_medicine', {
+        entityId: agent.id,
+        villageId: village?.id,
+        time: world.time,
+      });
       coinsDelta -= medPrice;
       traded = true;
       summary = `comprou remédios raros para a Botica`;
@@ -1265,7 +1293,11 @@ function restockCaravanOnRouteStop(
   );
 
   // Piso de moedas (nunca soma cumulativa)
+  const prevCaravanCoins = caravan.coins;
   caravan.coins = Math.max(caravan.coins, 80);
+  if (caravan.coins > prevCaravanCoins) {
+    recordCoinDelta('caravan_trade', caravan.coins - prevCaravanCoins);
+  }
 
   // Materiais: +1 em cada material abaixo de 2 (teto 3)
   if (!caravan.materialsOffer) caravan.materialsOffer = {};
@@ -1499,10 +1531,21 @@ export function tryTriggerCaravanAmbush(
   if (banditAmbush && banditAmbush.paid) {
     caravan.ambushedDay = world.time.totalDays;
     caravanAmbushedLegByRef.set(caravan, legIdx);
-    emitEvent?.(
-      'trade',
-      `A Caravana de ${caravan.merchantName} pagou ${banditAmbush.demandedToll} moedas de pedágio aos salteadores e seguiu viagem em segurança.`,
-      { x: caravan.x, y: caravan.y }
+    withBackstageCause(
+      'economy',
+      'caravan_toll_paid',
+      {
+        summary: `Caravana pagou pedágio (${banditAmbush.demandedToll} moedas)`,
+        data: { demandedToll: banditAmbush.demandedToll, legIdx },
+        time: world.time,
+      },
+      () => {
+        emitEvent?.(
+          'trade',
+          `A Caravana de ${caravan.merchantName} pagou ${banditAmbush.demandedToll} moedas de pedágio aos salteadores e seguiu viagem em segurança.`,
+          { x: caravan.x, y: caravan.y }
+        );
+      }
     );
     return { triggered: false, ambusherCount: 0 };
   }
@@ -1753,7 +1796,7 @@ export function stepMerchantCaravan(
           caravan.travelerFacing = b.x >= caravan.x ? 1 : -1;
           if (b.hp <= 0) {
             const cheated = tryTriggerNemesisCheatedDeath(b, world, ambushRng, {
-              emitEvent: (t, msg, tgt) => emitEvent?.(t, msg, tgt),
+              emitEvent: (t, msg, tgt, opts) => emitEvent?.(t, msg, tgt, opts),
             });
             if (!cheated) {
               b.alive = false;
@@ -1762,7 +1805,7 @@ export function stepMerchantCaravan(
               handleBanditDefeatedByHuman(world, b, ambushRng, false, (t, msg, tgt) =>
                 emitEvent?.(t, msg, tgt)
               );
-              handleAgentLoss(b, world, (t, msg, tgt) => emitEvent?.(t, msg, tgt), {
+              handleAgentLoss(b, world, (t, msg, tgt, _crest, opts) => emitEvent?.(t, msg, tgt, opts), {
                 deathCause: 'caravan',
                 killerAgent: null,
                 rng: ambushRng,
@@ -1793,13 +1836,13 @@ export function stepMerchantCaravan(
           caravan.travelerFacing = gob.x >= caravan.x ? 1 : -1;
           if (gob.hp <= 0) {
             const cheated = tryTriggerNemesisCheatedDeath(gob, world, ambushRng, {
-              emitEvent: (t, msg, tgt) => emitEvent?.(t, msg, tgt),
+              emitEvent: (t, msg, tgt, opts) => emitEvent?.(t, msg, tgt, opts),
             });
             if (!cheated) {
               gob.alive = false;
               gob.vx = 0;
               gob.vy = 0;
-              handleAgentLoss(gob, world, (t, msg, tgt) => emitEvent?.(t, msg, tgt), {
+              handleAgentLoss(gob, world, (t, msg, tgt, _crest, opts) => emitEvent?.(t, msg, tgt, opts), {
                 deathCause: 'caravan',
                 killerAgent: null,
                 rng: ambushRng,
@@ -1894,12 +1937,24 @@ export function stepMerchantCaravan(
         }
         const stopVillage = getCaravanTargetVillage(world);
         const stopLabel = totalStops > 1 ? ` (Parada ${routeIdx + 1}/${totalStops})` : '';
-        emitEvent?.(
-          'trade',
-          stopVillage
-            ? `A Caravana de ${caravan.merchantName} chegou em ${stopVillage.name}${stopLabel}!`
-            : `A Caravana de ${caravan.merchantName} estacionou${stopLabel}!`,
-          { x: caravan.x, y: caravan.y }
+        withBackstageCause(
+          'economy',
+          'caravan_arrived',
+          {
+            villageId: stopVillage?.id,
+            summary: `Caravana de ${caravan.merchantName} chegou${stopVillage ? ` em ${stopVillage.name}` : ''}`,
+            data: { routeIdx, totalStops, coins: caravan.coins },
+            time: world.time,
+          },
+          () => {
+            emitEvent?.(
+              'trade',
+              stopVillage
+                ? `A Caravana de ${caravan.merchantName} chegou em ${stopVillage.name}${stopLabel}!`
+                : `A Caravana de ${caravan.merchantName} estacionou${stopLabel}!`,
+              { x: caravan.x, y: caravan.y }
+            );
+          }
         );
       }
       return;

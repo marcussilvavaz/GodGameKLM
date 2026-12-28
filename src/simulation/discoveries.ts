@@ -11,6 +11,7 @@ import { clearNaturalObstaclesInFootprint } from './placement';
 import { ensureVillageFarmPlots, updateVillageProfessions } from './professions';
 import { addDiaryEntry } from './traits';
 import { notifyProtagonistEvent } from './protagonists';
+import { withBackstageCause } from './backstageHistory';
 
 export function createInitialDiscoveries(): DiscoveryState {
   return {
@@ -118,33 +119,47 @@ export function updateOrganicDiscoveries(
           timer: 4.5,
           priority: 10,
         };
-        addDiaryEntry(
-          discoverer,
-          world.time,
-          'Produziu as primeiras faíscas e acendeu a fogueira central da aldeia.',
-          'discovery'
-        );
-        notifyProtagonistEvent(
-          world,
-          discoverer,
-          'milestone',
-          `${discoverer.name} liderou a Descoberta do Fogo!`
-        );
       }
-
       const fireSpotX = discoverer ? discoverer.x : village.centerX;
       const fireSpotY = discoverer ? discoverer.y : village.centerY;
-      pushVisualEffectCue(world, {
-        kind: 'mastery_glow',
-        x: fireSpotX,
-        y: fireSpotY - 28,
-      });
-      updateVillageProfessions(world, emitEvent);
-      world.pendingSounds.push('discovery');
-      emitEvent(
-        'discovery',
-        `Descoberta do Fogo! ${who} produziu faíscas e acendeu a primeira fogueira central do bando.`,
-        { agentId: discoverer?.id, x: fireSpotX, y: fireSpotY }
+      withBackstageCause(
+        'engine',
+        'discovery_fire',
+        {
+          actorId: discoverer?.id,
+          villageId: village.id,
+          time: world.time,
+          summary: `Descoberta do Fogo por ${who}`,
+          data: { discovery: 'fire' },
+        },
+        () => {
+          if (discoverer) {
+            addDiaryEntry(
+              discoverer,
+              world.time,
+              'Produziu as primeiras faíscas e acendeu a fogueira central da aldeia.',
+              'discovery'
+            );
+            notifyProtagonistEvent(
+              world,
+              discoverer,
+              'milestone',
+              `${discoverer.name} liderou a Descoberta do Fogo!`
+            );
+          }
+          pushVisualEffectCue(world, {
+            kind: 'mastery_glow',
+            x: fireSpotX,
+            y: fireSpotY - 28,
+          });
+          updateVillageProfessions(world, emitEvent);
+          world.pendingSounds.push('discovery');
+          emitEvent(
+            'discovery',
+            `Descoberta do Fogo! ${who} produziu faíscas e acendeu a primeira fogueira central do bando.`,
+            { agentId: discoverer?.id, x: fireSpotX, y: fireSpotY }
+          );
+        }
       );
     }
     return;
@@ -175,33 +190,47 @@ export function updateOrganicDiscoveries(
           timer: 4.5,
           priority: 10,
         };
-        addDiaryEntry(
-          discoverer,
-          world.time,
-          'Talhou as primeiras ferramentas e lanças de madeira da aldeia.',
-          'discovery'
-        );
-        notifyProtagonistEvent(
-          world,
-          discoverer,
-          'milestone',
-          `${discoverer.name} liderou a Descoberta das Ferramentas!`
-        );
       }
-
       const toolsSpotX = discoverer ? discoverer.x : village.centerX;
       const toolsSpotY = discoverer ? discoverer.y : village.centerY;
-      pushVisualEffectCue(world, {
-        kind: 'mastery_glow',
-        x: toolsSpotX,
-        y: toolsSpotY - 28,
-      });
-      updateVillageProfessions(world, emitEvent);
-      world.pendingSounds.push('discovery');
-      emitEvent(
-        'discovery',
-        `Descoberta das Ferramentas! ${who} talhou lanças e varas, abrindo os ofícios de Caçador e Pescador.`,
-        { agentId: discoverer?.id, x: toolsSpotX, y: toolsSpotY }
+      withBackstageCause(
+        'engine',
+        'discovery_tools',
+        {
+          actorId: discoverer?.id,
+          villageId: village.id,
+          time: world.time,
+          summary: `Descoberta das Ferramentas por ${who}`,
+          data: { discovery: 'tools' },
+        },
+        () => {
+          if (discoverer) {
+            addDiaryEntry(
+              discoverer,
+              world.time,
+              'Talhou as primeiras ferramentas e lanças de madeira da aldeia.',
+              'discovery'
+            );
+            notifyProtagonistEvent(
+              world,
+              discoverer,
+              'milestone',
+              `${discoverer.name} liderou a Descoberta das Ferramentas!`
+            );
+          }
+          pushVisualEffectCue(world, {
+            kind: 'mastery_glow',
+            x: toolsSpotX,
+            y: toolsSpotY - 28,
+          });
+          updateVillageProfessions(world, emitEvent);
+          world.pendingSounds.push('discovery');
+          emitEvent(
+            'discovery',
+            `Descoberta das Ferramentas! ${who} talhou lanças e varas, abrindo os ofícios de Caçador e Pescador.`,
+            { agentId: discoverer?.id, x: toolsSpotX, y: toolsSpotY }
+          );
+        }
       );
     }
     return;
@@ -230,33 +259,47 @@ export function updateOrganicDiscoveries(
           timer: 4.5,
           priority: 10,
         };
-        addDiaryEntry(
-          discoverer,
-          world.time,
-          'Idealizou os primeiros abrigos de madeira para proteger a comunidade.',
-          'discovery'
-        );
-        notifyProtagonistEvent(
-          world,
-          discoverer,
-          'milestone',
-          `${discoverer.name} liderou a Descoberta dos Abrigos!`
-        );
       }
-
       const shelterSpotX = discoverer ? discoverer.x : village.centerX;
       const shelterSpotY = discoverer ? discoverer.y : village.centerY;
-      pushVisualEffectCue(world, {
-        kind: 'mastery_glow',
-        x: shelterSpotX,
-        y: shelterSpotY - 28,
-      });
-      updateVillageProfessions(world, emitEvent);
-      world.pendingSounds.push('discovery');
-      emitEvent(
-        'discovery',
-        `Descoberta dos Abrigos! ${who} idealizou cabanas de madeira — o bando já pode erguer casas e formar Construtores.`,
-        { agentId: discoverer?.id, x: shelterSpotX, y: shelterSpotY }
+      withBackstageCause(
+        'engine',
+        'discovery_shelter',
+        {
+          actorId: discoverer?.id,
+          villageId: village.id,
+          time: world.time,
+          summary: `Descoberta dos Abrigos por ${who}`,
+          data: { discovery: 'shelter' },
+        },
+        () => {
+          if (discoverer) {
+            addDiaryEntry(
+              discoverer,
+              world.time,
+              'Idealizou os primeiros abrigos de madeira para proteger a comunidade.',
+              'discovery'
+            );
+            notifyProtagonistEvent(
+              world,
+              discoverer,
+              'milestone',
+              `${discoverer.name} liderou a Descoberta dos Abrigos!`
+            );
+          }
+          pushVisualEffectCue(world, {
+            kind: 'mastery_glow',
+            x: shelterSpotX,
+            y: shelterSpotY - 28,
+          });
+          updateVillageProfessions(world, emitEvent);
+          world.pendingSounds.push('discovery');
+          emitEvent(
+            'discovery',
+            `Descoberta dos Abrigos! ${who} idealizou cabanas de madeira — o bando já pode erguer casas e formar Construtores.`,
+            { agentId: discoverer?.id, x: shelterSpotX, y: shelterSpotY }
+          );
+        }
       );
     }
     return;
@@ -298,33 +341,47 @@ export function updateOrganicDiscoveries(
           timer: 4.8,
           priority: 10,
         };
-        addDiaryEntry(
-          discoverer,
-          world.time,
-          'Descobriu como semear a terra e preparou as primeiras hortas da aldeia.',
-          'discovery'
-        );
-        notifyProtagonistEvent(
-          world,
-          discoverer,
-          'milestone',
-          `${discoverer.name} liderou a Descoberta da Agricultura!`
-        );
       }
-
       const agriSpotX = discoverer ? discoverer.x : village.centerX;
       const agriSpotY = discoverer ? discoverer.y : village.centerY;
-      pushVisualEffectCue(world, {
-        kind: 'mastery_glow',
-        x: agriSpotX,
-        y: agriSpotY - 28,
-      });
-      updateVillageProfessions(world, emitEvent);
-      world.pendingSounds.push('discovery');
-      emitEvent(
-        'discovery',
-        `Descoberta da Agricultura! ${who} aprendeu a cultivar sementes — hortas surgiram na aldeia e Fazendeiros já podem plantar.`,
-        { agentId: discoverer?.id, x: agriSpotX, y: agriSpotY }
+      withBackstageCause(
+        'engine',
+        'discovery_agriculture',
+        {
+          actorId: discoverer?.id,
+          villageId: village.id,
+          time: world.time,
+          summary: `Descoberta da Agricultura por ${who}`,
+          data: { discovery: 'agriculture' },
+        },
+        () => {
+          if (discoverer) {
+            addDiaryEntry(
+              discoverer,
+              world.time,
+              'Descobriu como semear a terra e preparou as primeiras hortas da aldeia.',
+              'discovery'
+            );
+            notifyProtagonistEvent(
+              world,
+              discoverer,
+              'milestone',
+              `${discoverer.name} liderou a Descoberta da Agricultura!`
+            );
+          }
+          pushVisualEffectCue(world, {
+            kind: 'mastery_glow',
+            x: agriSpotX,
+            y: agriSpotY - 28,
+          });
+          updateVillageProfessions(world, emitEvent);
+          world.pendingSounds.push('discovery');
+          emitEvent(
+            'discovery',
+            `Descoberta da Agricultura! ${who} aprendeu a cultivar sementes — hortas surgiram na aldeia e Fazendeiros já podem plantar.`,
+            { agentId: discoverer?.id, x: agriSpotX, y: agriSpotY }
+          );
+        }
       );
     }
   }

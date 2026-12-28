@@ -8,6 +8,7 @@ import type {
   WorldState,
 } from '../types/world';
 import { pushVisualEffectCue } from './combat';
+import { recordLedgerFlow } from './backstageHistory';
 
 export type BuiltFootprintKind =
   | 'campfire'
@@ -366,6 +367,9 @@ export function clearNaturalObstaclesInFootprint(
 
   if (reclaimedWood > 0 && village) {
     village.wood += reclaimedWood;
+    recordLedgerFlow('wood', 'created', 'external', 'village_stock', reclaimedWood, 'clear_obstacle_reclaim', {
+      villageId: village.id,
+    });
   }
 
   return { removedResources, removedRocks, reclaimedWood };
