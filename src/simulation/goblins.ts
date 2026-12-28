@@ -2,6 +2,7 @@ import type {
   Agent,
   AgentEquipment,
   AgentStats,
+  AnimalSpecies,
   BasePersonality,
   ChronicleChapter,
   ChunkBiomeRegion,
@@ -15,6 +16,7 @@ import type {
   SpecialItem,
   Structure,
   WeaponKind,
+  WorldCorpse,
   WorldEventTarget,
   WorldEventType,
   WorldState,
@@ -107,12 +109,16 @@ export { RANGED_KITE_DISTANCE, stepRangedKiting };
 import { areVillagesAllied, getHolyWarCombatBonus } from './diplomacy';
 import { detachAgentFromParty } from './guild';
 import {
+  checkAndTriggerMountDismount,
   clampNemesisTargetAc,
+  getFactionPersonalityCombatInitiative,
   getNemesisCombatModifiers,
   getNemesisSpeedMultiplier,
   isNemesisHidden,
   NEMESIS_MAX_PER_CAMP,
   recordNemesisDeed,
+  rollFactionPersonality,
+  shouldFactionPersonalityRetreat,
   shouldNemesisRetreatEarly,
   tryTriggerNemesisCheatedDeath,
 } from './nemesis';
@@ -176,6 +182,82 @@ export const GOBLIN_BUILDER_HUNGER_PAUSE = 75;
 export const GOBLIN_BUILDER_FAMINE_HUNGER_PAUSE = 70;
 export const GOBLIN_STARVATION_HUNGER_THRESHOLD = 95;
 export const GOBLIN_STARVATION_HP_PCT_PER_SEC = 3.0;
+
+/** v0.41.4: Escala de carne goblin por porte de presa, carcaça e cativo humanoide */
+export const GOBLIN_CAPTIVE_DEVOUR_FOOD = 16;
+export const GOBLIN_EXTENDED_HUNT_RADIUS = 2200;
+export const GOBLIN_EXTENDED_HUNT_MAX_LEASH = 2480;
+export const GOBLIN_EXTENDED_HUNT_VILLAGE_BUFFER = 700;
+export const GOBLIN_EXTENDED_HUNT_MAX_HUNTERS_PER_CAMP = 2;
+export const GOBLIN_EXTENDED_HUNT_FOOD_THRESHOLD = 12;
+export const GOBLIN_OPPORTUNISTIC_CAPTURE_MIN_VILLAGE_DIST = 650;
+
+export const GOBLIN_CANNIBALISM_FOOD_GAIN = 6;
+export const GOBLIN_CANNIBALISM_FOOD_CAP = 10;
+export const GOBLIN_CANNIBALISM_COOLDOWN_DAYS = 4;
+export const GOBLIN_CANNIBALISM_RECRUIT_LOCK_DAYS = 6;
+
+export const GOBLIN_ANIMAL_MEAT_TABLE: Readonly<Record<AnimalSpecies, number>> = {
+  rabbit: 2,
+  duck: 2,
+  pheasant: 3,
+  goat: 5,
+  deer: 6,
+  boar: 7,
+  elk: 10,
+  bear: 14,
+};
+
+const GOBLIN_CORPSE_ANIMAL_MEAT_TABLE: Readonly<Record<AnimalSpecies, number>> = {
+  rabbit: 2,
+  duck: 2,
+  pheasant: 2,
+  goat: 4,
+  deer: 4,
+  boar: 5,
+  elk: 7,
+  bear: 9,
+};
+
+const GOBLIN_CARCASS_SPECIES_LABEL: Readonly<Record<AnimalSpecies, string>> = {
+  rabbit: 'coelho',
+  duck: 'pato',
+  pheasant: 'faisão',
+  goat: 'cabra',
+  deer: 'cervo',
+  boar: 'javali',
+  elk: 'alce',
+  bear: 'urso',
+};
+
+export function getGoblinAnimalMeatYield(species: AnimalSpecies): number {
+  return GOBLIN_ANIMAL_MEAT_TABLE[species] ?? 4;
+}
+
+export function getGoblinCorpseMeatYield(corpse: Pick<WorldCorpse, 'kind' | 'subKind'>): number {
+  if (corpse.kind === 'animal' && corpse.subKind) {
+    const key = corpse.subKind.toLowerCase() as AnimalSpecies;
+    if (key in GOBLIN_CORPSE_ANIMAL_MEAT_TABLE) {
+      return GOBLIN_CORPSE_ANIMAL_MEAT_TABLE[key];
+    }
+  }
+  if (corpse.kind === 'human') return 8;
+  if (corpse.kind === 'monster') return 5;
+  if (corpse.kind === 'goblin') return 4;
+  return 3;
+}
+
+export function isGoblinCarcassCarrySpecies(species: AnimalSpecies): boolean {
+  return getGoblinAnimalMeatYield(species) >= 6;
+}
+
+export function getGoblinCarcassDragSpeedMult(species: AnimalSpecies): number {
+  if (species === 'bear') return 0.68;
+  if (species === 'elk') return 0.72;
+  if (species === 'boar') return 0.78;
+  if (species === 'deer') return 0.82;
+  return 0.88;
+}
 
 export type GoblinEventEmitter = (
   type: WorldEventType,
@@ -400,7 +482,62 @@ interface GoblinDevourChannelState {
   progress: number;
 }
 
+export interface GoblinCarcassCarryState {
+  species: AnimalSpecies;
+  meat: number;
+  speedMult: number;
+}
+
+export interface GoblinExtendedHuntState {
+  campId: string;
+  animalId: string | null;
+  targetX: number;
+  targetY: number;
+  expiresAtSec: number;
+}
+
 const goblinDevourChannelMap = new WeakMap<Agent, GoblinDevourChannelState>();
+const goblinCarcassCarryMap = new WeakMap<Agent, GoblinCarcassCarryState>();
+const goblinExtendedHuntMap = new WeakMap<Agent, GoblinExtendedHuntState>();
+
+export function getGoblinCarcassCarryState(goblin: Agent): GoblinCarcassCarryState | null {
+  return goblinCarcassCarryMap.get(goblin) ?? null;
+}
+
+export function getGoblinExtendedHuntState(goblin: Agent): GoblinExtendedHuntState | null {
+  return goblinExtendedHuntMap.get(goblin) ?? null;
+}
+
+/**
+ * Larga a carcaça arrastada por um goblin (em caso de dano/combate/recuo),
+ * gerando um `WorldCorpse` real no chão e descontando a carne correspondente
+ * de `goblin.carryingFood` (e limpando `carryingMeat` se zerar) para impedir duplicação.
+ */
+export function dropGoblinCarriedCarcass(goblin: Agent, world: WorldState): boolean {
+  const carried = goblinCarcassCarryMap.get(goblin);
+  if (!carried) return false;
+  goblinCarcassCarryMap.delete(goblin);
+  goblin.carryingFood = Math.max(0, (goblin.carryingFood ?? 0) - carried.meat);
+  if (goblin.carryingFood <= 0) {
+    goblin.carryingFood = 0;
+    goblin.carryingMeat = false;
+  }
+  world.corpses = world.corpses ?? [];
+  const entityKey = `dropped_carcass_${world.nextId++}`;
+  world.corpses.push({
+    id: `corp_${entityKey}`,
+    entityId: entityKey,
+    x: Math.round(goblin.x),
+    y: Math.round(goblin.y),
+    kind: 'animal',
+    subKind: carried.species,
+    ttl: 90,
+  });
+  if (world.corpses.length > 48) {
+    world.corpses.splice(0, world.corpses.length - 48);
+  }
+  return true;
+}
 
 function expireRescueQuestsForLostCage(
   world: WorldState,
@@ -550,58 +687,155 @@ export function findDryGoblinCampSite(
 ): { x: number; y: number; col: number; row: number; biomeTheme: ChunkBiomeRegion['theme'] } | null {
   const { cols, rows } = getMapGridDims(world.map);
   const centerChunk = getCenterChunk(world.map);
-  const preferredChunks: Array<[number, number]> =
-    cols === 3 && rows === 3
-      ? [
-          [2, 1], // Bosque Sussurrante
-          [2, 2], // Planície das Feras
-          [0, 2], // Pântano Submerso
-          [0, 1], // Encosta Rochosa
-          [1, 2], // Costa Sul
-          [1, 0], // Terras Altas
-          [0, 0],
-          [2, 0],
-        ]
-      : (() => {
-          const inner: Array<[number, number]> = [];
-          const outer: Array<[number, number]> = [];
-          for (let r = 0; r < rows; r++) {
-            for (let c = 0; c < cols; c++) {
-              if (c === centerChunk.col && r === centerChunk.row) continue;
-              if (Math.abs(c - centerChunk.col) <= 1 && Math.abs(r - centerChunk.row) <= 1) {
-                inner.push([c, r]);
-              } else {
-                outer.push([c, r]);
-              }
+  const is7x7 = cols >= 7 && rows >= 7;
+  const effectiveMinCampDist = is7x7 ? Math.max(minCampDistance, 2200) : minCampDistance;
+  const activeCamps = (world.goblinCamps ?? []).filter((c) => c.state === 'active');
+  const hasVillages = world.villages.length > 0;
+
+  const getQuadrant = (col: number, row: number): number =>
+    (col < centerChunk.col ? 0 : 1) + (row < centerChunk.row ? 0 : 2);
+
+  let ordered: Array<[number, number]>;
+  if (cols === 3 && rows === 3) {
+    const preferred3x3: Array<[number, number]> = [
+      [2, 1], // Bosque Sussurrante
+      [2, 2], // Planície das Feras
+      [0, 2], // Pântano Submerso
+      [0, 1], // Encosta Rochosa
+      [1, 2], // Costa Sul
+      [1, 0], // Terras Altas
+      [0, 0],
+      [2, 0],
+    ];
+    const filtered = preferred3x3.filter(
+      ([c, r]) => !(avoidChunk && avoidChunk.col === c && avoidChunk.row === r)
+    );
+    if (avoidChunk) {
+      filtered.push([avoidChunk.col, avoidChunk.row]);
+    }
+    const startOffset = Math.floor(rng() * Math.min(4, filtered.length));
+    ordered = [...filtered.slice(startOffset), ...filtered.slice(0, startOffset)];
+  } else if (is7x7) {
+    // v0.41.4: Em 7x7, equilibra acampamentos entre quadrantes e vilas menos pressionadas
+    const quadrantCampCounts = [0, 0, 0, 0];
+    const villageCampCounts = new Map<string, number>();
+    for (const v of world.villages) {
+      villageCampCounts.set(v.id, 0);
+    }
+    for (const camp of activeCamps) {
+      quadrantCampCounts[getQuadrant(camp.chunkCol, camp.chunkRow)] += 1;
+      if (hasVillages) {
+        let nearestV = world.villages[0];
+        let bestD = Infinity;
+        for (const v of world.villages) {
+          const d = Math.hypot(camp.centerX - v.centerX, camp.centerY - v.centerY);
+          if (d < bestD) {
+            bestD = d;
+            nearestV = v;
+          }
+        }
+        villageCampCounts.set(nearestV.id, (villageCampCounts.get(nearestV.id) ?? 0) + 1);
+      }
+    }
+
+    const villageChunkKeys = new Set(
+      world.villages.map(
+        (v) => `${Math.floor(v.centerX / CHUNK_WIDTH)},${Math.floor(v.centerY / CHUNK_HEIGHT)}`
+      )
+    );
+
+    const scored: Array<{ col: number; row: number; score: number }> = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (c === centerChunk.col && r === centerChunk.row) continue;
+        if (villageChunkKeys.has(`${c},${r}`)) continue;
+        const cx = (c + 0.5) * CHUNK_WIDTH;
+        const cy = (r + 0.5) * CHUNK_HEIGHT;
+        const qCount = quadrantCampCounts[getQuadrant(c, r)];
+        let vPressure = 0;
+        let distPenalty = 0;
+        if (hasVillages) {
+          let nearestV = world.villages[0];
+          let bestD = Infinity;
+          for (const v of world.villages) {
+            const d = Math.hypot(cx - v.centerX, cy - v.centerY);
+            if (d < bestD) {
+              bestD = d;
+              nearestV = v;
             }
           }
-          return [...inner, ...outer];
-        })();
-
-  // Embaralha levemente priorizando chunks diferentes do evitado
-  const ordered = preferredChunks.filter(
-    ([c, r]) => !(avoidChunk && avoidChunk.col === c && avoidChunk.row === r)
-  );
-  if (avoidChunk) {
-    ordered.push([avoidChunk.col, avoidChunk.row]);
+          vPressure = villageCampCounts.get(nearestV.id) ?? 0;
+          // Prefere chunks a 1–2 chunks da vila alvo (~1.200–3.200 px)
+          if (bestD >= 1200 && bestD <= 3200) {
+            distPenalty = 0;
+          } else if (bestD <= 4400) {
+            distPenalty = 1.5;
+          } else {
+            distPenalty = 4.0;
+          }
+        }
+        const avoidPenalty = avoidChunk && avoidChunk.col === c && avoidChunk.row === r ? 12 : 0;
+        const score = qCount * 5 + vPressure * 6 + distPenalty + avoidPenalty + rng() * 1.25;
+        scored.push({ col: c, row: r, score });
+      }
+    }
+    scored.sort((a, b) => a.score - b.score);
+    ordered = scored.map((entry) => [entry.col, entry.row]);
+  } else {
+    const inner: Array<[number, number]> = [];
+    const outer: Array<[number, number]> = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (c === centerChunk.col && r === centerChunk.row) continue;
+        if (Math.abs(c - centerChunk.col) <= 1 && Math.abs(r - centerChunk.row) <= 1) {
+          inner.push([c, r]);
+        } else {
+          outer.push([c, r]);
+        }
+      }
+    }
+    const base = [...inner, ...outer].filter(
+      ([c, r]) => !(avoidChunk && avoidChunk.col === c && avoidChunk.row === r)
+    );
+    if (avoidChunk) {
+      base.push([avoidChunk.col, avoidChunk.row]);
+    }
+    const startOffset = Math.floor(rng() * Math.min(4, base.length));
+    ordered = [...base.slice(startOffset), ...base.slice(0, startOffset)];
   }
-  const startOffset = Math.floor(rng() * Math.min(4, ordered.length));
-  const rotated = [...ordered.slice(startOffset), ...ordered.slice(0, startOffset)];
 
-  const isSiteValid = (x: number, y: number, strictDist: boolean): boolean => {
+  const isSiteValid = (
+    x: number,
+    y: number,
+    pass: 'ideal' | 'fallback' | 'emergency'
+  ): boolean => {
     if (x < 220 || x > world.map.width - 220) return false;
     if (y < MOUNTAIN_BAND_Y + 160 || y > world.map.height - 220) return false;
     if (isPointInAnyVillageChunk(world, x, y, 120)) return false;
-    const minDist = strictDist ? GOBLIN_CAMP_MIN_VILLAGE_DIST : 940;
-    if (getNearestVillageDistance(world, x, y) < minDist) return false;
+    if (hasVillages) {
+      const dVillage = getNearestVillageDistance(world, x, y);
+      if (is7x7) {
+        if (pass === 'ideal') {
+          if (dVillage < 1200 || dVillage > 3000) return false;
+        } else if (pass === 'fallback') {
+          if (dVillage < 960 || dVillage > 4200) return false;
+        } else {
+          if (dVillage < 940) return false;
+        }
+      } else {
+        const minDist = pass === 'ideal' ? GOBLIN_CAMP_MIN_VILLAGE_DIST : 940;
+        if (dVillage < minDist) return false;
+      }
+    }
     if (isPointInWater(x, y, world.map, 95)) return false;
     if (isBridgeActive(world.map.bridge) && Math.hypot(x - world.map.bridge.x, y - world.map.bridge.y) < 220) {
       return false;
     }
     if ((world.dungeons ?? []).some((d) => Math.hypot(d.x - x, d.y - y) < 340)) return false;
+    const passCampDist = pass === 'emergency' ? minCampDistance : effectiveMinCampDist;
     if (
-      (world.goblinCamps ?? []).some(
-        (c) => c.state === 'active' && Math.hypot(c.centerX - x, c.centerY - y) < minCampDistance
+      activeCamps.some(
+        (c) => Math.hypot(c.centerX - x, c.centerY - y) < passCampDist
       )
     ) {
       return false;
@@ -612,8 +846,12 @@ export function findDryGoblinCampSite(
     return true;
   };
 
-  for (const strictDist of [true, false]) {
-    for (const [col, row] of rotated) {
+  const passes: Array<'ideal' | 'fallback' | 'emergency'> = is7x7
+    ? ['ideal', 'fallback', 'emergency']
+    : ['ideal', 'fallback'];
+
+  for (const pass of passes) {
+    for (const [col, row] of ordered) {
       const cLeft = col * CHUNK_WIDTH;
       const cTop = row * CHUNK_HEIGHT;
       const minX = Math.max(220, cLeft + 240);
@@ -625,7 +863,7 @@ export function findDryGoblinCampSite(
       for (let attempt = 0; attempt < 36; attempt++) {
         const x = Math.round(minX + rng() * (maxX - minX));
         const y = Math.round(minY + rng() * (maxY - minY));
-        if (!isSiteValid(x, y, strictDist)) continue;
+        if (!isSiteValid(x, y, pass)) continue;
         const biomeTheme = getChunkBiomeAt(x, y, world.map)?.theme ?? 'whispering_woods';
         return { x, y, col, row, biomeTheme };
       }
@@ -833,6 +1071,7 @@ export function createGoblinAgent(
     goblinRole: role,
     goblinCampId: camp.id,
     goblinRaidState: 'idle',
+    factionPersonality: rollFactionPersonality('goblin', role, rng),
     isProtagonist: false,
     traits: [personality, ...innateTraits],
     personality,
@@ -1089,11 +1328,16 @@ export function trySplitGoblinCamp(
   const alive = getAliveCampGoblins(world, sourceCamp.id);
   if (alive.length < GOBLIN_CAMP_SPLIT_POP_THRESHOLD) return null;
 
+  const { cols: splitCols, rows: splitRows } = getMapGridDims(world.map);
+  const splitMinCampDist = Math.max(
+    GOBLIN_CAMP_SPLIT_MIN_CAMP_DIST,
+    splitCols >= 7 && splitRows >= 7 ? 2200 : 800
+  );
   const site = findDryGoblinCampSite(
     world,
     rng,
     { col: sourceCamp.chunkCol, row: sourceCamp.chunkRow },
-    GOBLIN_CAMP_SPLIT_MIN_CAMP_DIST
+    splitMinCampDist
   );
   if (!site) return null;
 
@@ -1946,6 +2190,9 @@ export function resolveAgentVsAgentAttack(
   if (defender.species === 'goblin') {
     goblinDevourChannelMap.delete(defender);
   }
+  if (attacker.species === 'goblin') {
+    dropGoblinCarriedCarcass(attacker, world);
+  }
 
   const sunbladeEquipped = implicitDagger ? false : isAgentHoldingSunblade(attacker);
   const weaponTier = attacker.equipment?.weaponTier ?? 'wood';
@@ -2128,9 +2375,15 @@ export function resolveAgentVsAgentAttack(
     isHolySmite: skill?.skillUsed === 'Paladino',
     flankingAllies,
     hasHobgoblinAura: hobgoblinAuraBonus > 0,
+    consumeMountedCharge: true,
+  });
+  const factionInit = getFactionPersonalityCombatInitiative(attacker, defender, world, {
+    isRanged: effectiveRanged,
+    isMagic: isMagic || isArcaneSkill,
   });
   const targetAc = clampNemesisTargetAc(baseTargetAc, nemesisMods.targetAcDelta);
-  const effectiveAttackBonus = attackBonus + nemesisMods.attackBonusDelta;
+  const effectiveAttackBonus =
+    attackBonus + nemesisMods.attackBonusDelta + factionInit.attackBonusDelta;
 
   if (effectiveRanged || isMagic || isArcaneSkill || skill?.emitArrowShot) {
     triggerRangedShotMovePause(attacker, RANGED_SHOT_MOVE_PAUSE_SEC);
@@ -2172,7 +2425,8 @@ export function resolveAgentVsAgentAttack(
             raceWeaponDmg) +
         hobgoblinAuraBonus +
         banditLeaderBonus +
-        nemesisMods.damageBonusDelta,
+        nemesisMods.damageBonusDelta +
+        factionInit.damageBonusDelta,
       targetAc,
       targetArmorAndShield: armorBonus + shieldBonus,
       targetAgiMod: getStatModifier(defender.stats.agi),
@@ -2219,6 +2473,11 @@ export function resolveAgentVsAgentAttack(
       });
     }
     return { hit: false, damage: 0, died: false };
+  }
+
+  if (defender.species === 'goblin') {
+    dropGoblinCarriedCarcass(defender, world);
+    goblinExtendedHuntMap.delete(defender);
   }
 
   if (!attacker.inDungeonId && !defender.inDungeonId) {
@@ -2326,15 +2585,41 @@ export function resolveAgentVsAgentAttack(
       return false;
     }
     const isRaidAttack = attacker.action === 'raiding' || attacker.goblinRaidState === 'raiding';
-    const isPeripheral = !isPointInAnyVillageChunk(world, defender.x, defender.y, 40);
+    const nearestVillageDist =
+      world.villages.length > 0 ? getNearestVillageDistance(world, defender.x, defender.y) : Infinity;
+    const isPeripheral =
+      !isPointInAnyVillageChunk(world, defender.x, defender.y, 40) &&
+      nearestVillageDist > GOBLIN_OPPORTUNISTIC_CAPTURE_MIN_VILLAGE_DIST;
     if (!isRaidAttack && !isPeripheral) return false;
 
     const isChildOrYouth = defender.lifeStage === 'child' || defender.lifeStage === 'youth';
+    const defenderCompletedHouses = isDefenderSettled
+      ? world.structures.filter(
+          (s) =>
+            s.kind === 'house' &&
+            s.complete &&
+            (s.villageId ?? world.villages[0]?.id) === defenderVillageId
+        ).length
+      : 0;
+    const isVillageYoungForRaids =
+      isDefenderSettled &&
+      (world.time.totalDays < GOBLIN_RAID_MIN_DAY ||
+        aliveHumansInVillage < GOBLIN_RAID_MIN_HUMAN_POP ||
+        defenderCompletedHouses < GOBLIN_RAID_MIN_HOUSES);
+    const attackerCamp = attacker.goblinCampId
+      ? (world.goblinCamps ?? []).find((c) => c.id === attacker.goblinCampId && c.state === 'active') ?? null
+      : null;
+    const isNearAttackerCamp = Boolean(
+      attackerCamp && Math.hypot(defender.x - attackerCamp.centerX, defender.y - attackerCamp.centerY) <= 360
+    );
+
     const eligibleTarget = isRaidAttack
       ? isChildOrYouth
         ? world.time.totalDays > 7 && aliveAdultHumans > 5
         : true
-      : defender.gender === 'female' && defender.lifeStage === 'adult';
+      : !isChildOrYouth &&
+        defender.lifeStage === 'adult' &&
+        (!isVillageYoungForRaids || (defender.gender === 'female' && isNearAttackerCamp));
     if (!eligibleTarget) return false;
 
     const emptyCage = world.structures.find(
@@ -2559,6 +2844,17 @@ export function resolveAgentVsAgentAttack(
     tryTriggerRelentlessEndurance(defender, world, lowPopProtected);
   }
 
+  // v0.41.5: Desmontagem automática por HP <= 25%, crítico pesado ou inconsciência (montaria foge sem cadáver)
+  if (defender.species === 'goblin' || defender.species === 'bandit') {
+    const isHeavyCrit =
+      res.outcome === 'crit' &&
+      totalDamage >= Math.max(6, Math.round(defender.maxHp * 0.22));
+    checkAndTriggerMountDismount(defender, world, {
+      isHeavyCrit,
+      force: Boolean(defender.unconscious),
+    });
+  }
+
   // Captura na Jaula Tribal exige alvo inconsciente (não captura defensor ainda de pé com <= 15% HP)
   if (defender.unconscious && tryCaptureDefenderInGoblinCage()) {
     return { hit: true, damage: totalDamage, died: false };
@@ -2584,6 +2880,8 @@ export function resolveAgentVsAgentAttack(
       if (cheated) {
         return { hit: true, damage: totalDamage, died: false };
       }
+      // Montaria foge imediatamente na morte (zero cadáver de montaria em corpseManager)
+      checkAndTriggerMountDismount(defender, world, { force: true });
     }
 
     defender.alive = false;
@@ -2989,8 +3287,47 @@ function stepGoblinRaid(
     }
 
     const raidWhisperKind = raiderWhisperOv?.kind;
+    // v0.41.5: Recuo individual tático por personalidade (Covarde recua cedo; Astuto recua flanqueado)
+    if (!raidWhisperKind && raid.phase === 'skirmishing') {
+      const nearbyRaidAllies = aliveRaiders.filter(
+        (other) =>
+          other.id !== raider.id &&
+          other.goblinRaidState !== 'retreating' &&
+          Math.hypot(other.x - raider.x, other.y - raider.y) <= 165
+      ).length;
+      const nearbyRaidEnemies = world.agents.filter(
+        (h) =>
+          h.alive &&
+          !h.unconscious &&
+          !h.isInsideHouse &&
+          !h.inDungeonId &&
+          h.species === 'human' &&
+          h.lifeStage !== 'child' &&
+          h.lifeStage !== 'youth' &&
+          Math.hypot(h.x - raider.x, h.y - raider.y) <= 170
+      ).length;
+      if (shouldFactionPersonalityRetreat(world, raider, nearbyRaidEnemies, nearbyRaidAllies)) {
+        raider.action = 'retreating';
+        raider.actionLabel =
+          raider.factionPersonality === 'cowardly'
+            ? 'Recuando apavorado'
+            : 'Recuo tático';
+        moveGoblinToward(raider, camp.centerX, camp.centerY, 68, dt, world);
+        continue;
+      }
+    }
+    const personalityRaidAggroDelta =
+      raider.factionPersonality === 'bloodthirsty'
+        ? 45
+        : raider.factionPersonality === 'ambitious'
+          ? 20
+          : raider.factionPersonality === 'cowardly'
+            ? -20
+            : 0;
     const raidAggroRadius =
-      240 + (raidWhisperKind === 'enrage' ? 120 : raidWhisperKind === 'alert_taunt' ? 60 : 0);
+      240 +
+      personalityRaidAggroDelta +
+      (raidWhisperKind === 'enrage' ? 120 : raidWhisperKind === 'alert_taunt' ? 60 : 0);
 
     raider.action = 'raiding';
     raider.actionLabel = raid.phase === 'skirmishing' ? 'Saqueando a aldeia' : 'Invadindo a aldeia';
@@ -4342,12 +4679,42 @@ export function stepGoblinWorld(
     const minFoodReserve = Math.max(16, Math.ceil(goblins.length * 2.5));
 
     for (const goblin of goblins) {
+      if (!goblin.alive) continue;
       if (goblin.goblinRaidState === 'raiding' || goblin.goblinRaidState === 'retreating') {
         goblinDevourChannelMap.delete(goblin);
+        goblinExtendedHuntMap.delete(goblin);
+        dropGoblinCarriedCarcass(goblin, world);
         continue;
       }
-      if (shouldNemesisRetreatEarly(world, goblin) && Math.hypot(goblin.x - camp.centerX, goblin.y - camp.centerY) > 70) {
+      if (goblin.isInsideHouse && goblin.nemesis?.mountKind) {
+        checkAndTriggerMountDismount(goblin, world, { force: true });
+      }
+      const campNearbyAllies = goblins.filter(
+        (other) =>
+          other.id !== goblin.id &&
+          other.alive &&
+          other.action !== 'retreating' &&
+          other.action !== 'fleeing' &&
+          Math.hypot(other.x - goblin.x, other.y - goblin.y) <= 165
+      ).length;
+      const campNearbyHostiles = world.agents.filter(
+        (other) =>
+          other.alive &&
+          !other.unconscious &&
+          !other.isInsideHouse &&
+          !other.inDungeonId &&
+          (other.species === 'human' || other.species === 'bandit') &&
+          Math.hypot(other.x - goblin.x, other.y - goblin.y) <= 175
+      ).length;
+      if (
+        (shouldNemesisRetreatEarly(world, goblin) ||
+          (campNearbyHostiles > 0 &&
+            shouldFactionPersonalityRetreat(world, goblin, campNearbyHostiles, campNearbyAllies))) &&
+        Math.hypot(goblin.x - camp.centerX, goblin.y - camp.centerY) > 70
+      ) {
         goblinDevourChannelMap.delete(goblin);
+        goblinExtendedHuntMap.delete(goblin);
+        dropGoblinCarriedCarcass(goblin, world);
         goblin.isInsideHouse = false;
         goblin.action = 'retreating';
         goblin.actionLabel = 'Recuando acuado';
@@ -4356,10 +4723,38 @@ export function stepGoblinWorld(
       }
 
       const distFromCamp = Math.hypot(goblin.x - camp.centerX, goblin.y - camp.centerY);
-      if (distFromCamp > 560 && goblin.carryingFood === 0 && goblin.carryingWood === 0) {
+      const carriedCarcass = goblinCarcassCarryMap.get(goblin) ?? null;
+      const activeExtHunt = goblinExtendedHuntMap.get(goblin) ?? null;
+      const goblinHpRatio = goblin.hp / Math.max(1, goblin.maxHp);
+      if (
+        activeExtHunt &&
+        (activeExtHunt.campId !== camp.id ||
+          world.elapsedRealSeconds >= activeExtHunt.expiresAtSec ||
+          goblinHpRatio < 0.35 ||
+          distFromCamp > GOBLIN_EXTENDED_HUNT_MAX_LEASH ||
+          camp.food >= GOBLIN_EXTENDED_HUNT_FOOD_THRESHOLD)
+      ) {
+        goblinExtendedHuntMap.delete(goblin);
+      }
+      const hasValidExtHunt = goblinExtendedHuntMap.has(goblin);
+
+      // v0.41.4: Leash rígido respeita patrulha de caça estendida (até ~2.480px) e arrasto de carcaça,
+      // mantendo recuo imediato por baixa vida (< 35%) ou estouro do teto de segurança.
+      const exceedsSafetyLeash =
+        (distFromCamp > GOBLIN_EXTENDED_HUNT_MAX_LEASH || (hasValidExtHunt && goblinHpRatio < 0.35)) &&
+        !carriedCarcass;
+      if (
+        exceedsSafetyLeash ||
+        (distFromCamp > 560 &&
+          goblin.carryingFood === 0 &&
+          goblin.carryingWood === 0 &&
+          !carriedCarcass &&
+          !hasValidExtHunt)
+      ) {
         goblinDevourChannelMap.delete(goblin);
+        goblinExtendedHuntMap.delete(goblin);
         goblin.isInsideHouse = false;
-        goblin.action = 'wandering';
+        goblin.action = goblinHpRatio < 0.35 ? 'retreating' : 'wandering';
         goblin.actionLabel = 'Voltando ao acampamento';
         moveGoblinToward(goblin, camp.centerX, camp.centerY, 62, simDt, world);
         continue;
@@ -4368,6 +4763,8 @@ export function stepGoblinWorld(
       // Desordem pós-morte do Hobgoblin Chefe de Guerra: recua para o centro do acampamento
       if ((goblin.goblinDisorderTimer ?? 0) > 0) {
         goblinDevourChannelMap.delete(goblin);
+        goblinExtendedHuntMap.delete(goblin);
+        dropGoblinCarriedCarcass(goblin, world);
         goblin.isInsideHouse = false;
         goblin.action = 'retreating';
         goblin.actionLabel = 'Em debandada';
@@ -4379,6 +4776,8 @@ export function stepGoblinWorld(
       const campGoblinWhisperOv = getActiveWhisperOverride(goblin, world);
       if (campGoblinWhisperOv?.kind === 'repel') {
         goblinDevourChannelMap.delete(goblin);
+        goblinExtendedHuntMap.delete(goblin);
+        dropGoblinCarriedCarcass(goblin, world);
         goblin.isInsideHouse = false;
         goblin.action = 'fleeing';
         goblin.actionLabel = 'Assustado pelo sussurro';
@@ -4401,9 +4800,15 @@ export function stepGoblinWorld(
 
       // Defesa imediata do acampamento dentro do raio territorial (<= 520px do estandarte; inclui escaramuça contra Bandidos)
       const whisperBonusRadius = campGoblinWhisperOv?.kind === 'enrage' ? 120 : campGoblinWhisperOv?.kind === 'alert_taunt' ? 60 : 0;
+      const personalityAggroDelta =
+        goblin.factionPersonality === 'bloodthirsty'
+          ? 45
+          : goblin.factionPersonality === 'cowardly'
+            ? -20
+            : 0;
       const rawIntruder =
         distFromCamp <= 520 + whisperBonusRadius
-          ? findNearestCombatableHuman(goblin, world, 280 + whisperBonusRadius)
+          ? findNearestCombatableHuman(goblin, world, 280 + whisperBonusRadius + personalityAggroDelta)
           : null;
       const humanIntruder =
         rawIntruder && Math.hypot(rawIntruder.x - camp.centerX, rawIntruder.y - camp.centerY) <= 520 + whisperBonusRadius
@@ -4431,6 +4836,8 @@ export function stepGoblinWorld(
       }
       if (intruder) {
         goblinDevourChannelMap.delete(goblin);
+        goblinExtendedHuntMap.delete(goblin);
+        dropGoblinCarriedCarcass(goblin, world);
         goblin.isInsideHouse = false;
         goblin.action = 'defending';
         goblin.actionLabel = 'Defendendo o acampamento';
@@ -4700,27 +5107,35 @@ export function stepGoblinWorld(
         }
       }
 
-      // Entrega de carne/madeira coletada ao acampamento
+      // Entrega de carne/madeira coletada ou carcaça arrastada ao acampamento
       // (construtor pausado por fome entrega comida já carregada, preservando carga parcial de lenha)
       const deliverFoodForHunger = builderPausedForHunger && goblin.carryingFood > 0;
+      const carcassCarryNow = goblinCarcassCarryMap.get(goblin) ?? null;
       if (
-        goblin.carryingFood >= 3 ||
+        Boolean(carcassCarryNow) ||
+        goblin.carryingFood >= 2 ||
         (!builderPausedForHunger && goblin.carryingWood >= 3) ||
         deliverFoodForHunger
       ) {
         goblin.action = 'delivering';
-        goblin.actionLabel =
-          !deliverFoodForHunger && goblin.carryingWood > 0
+        const deliveringWood =
+          !carcassCarryNow && !deliverFoodForHunger && goblin.carryingWood > 0 && goblin.carryingFood < 2;
+        goblin.actionLabel = carcassCarryNow
+          ? `Arrastando carcaça de ${GOBLIN_CARCASS_SPECIES_LABEL[carcassCarryNow.species] ?? carcassCarryNow.species}`
+          : deliveringWood
             ? 'Levando lenha ao acampamento'
             : 'Levando carne ao acampamento';
-        goblin.heldItem = !deliverFoodForHunger && goblin.carryingWood > 0 ? 'wood' : 'food';
-        const dHome = moveGoblinToward(goblin, camp.centerX, camp.centerY + 16, 54, simDt, world);
+        goblin.heldItem = deliveringWood ? 'wood' : 'food';
+        const moveSpeed = carcassCarryNow ? Math.max(32, Math.round(54 * carcassCarryNow.speedMult)) : 54;
+        const dHome = moveGoblinToward(goblin, camp.centerX, camp.centerY + 16, moveSpeed, simDt, world);
         if (dHome <= 36) {
           if (goblin.carryingFood > 0) {
             camp.food = Math.min(80, camp.food + goblin.carryingFood);
             goblin.carryingFood = 0;
             goblin.carryingMeat = false;
           }
+          goblinCarcassCarryMap.delete(goblin);
+          goblinExtendedHuntMap.delete(goblin);
           if (!builderPausedForHunger && goblin.carryingWood > 0) {
             camp.wood = Math.min(60, camp.wood + goblin.carryingWood);
             goblin.carryingWood = 0;
@@ -4734,7 +5149,8 @@ export function stepGoblinWorld(
       }
 
       // Ecologia estritamente carnívora: NUNCA colhe frutas, ervas nem minérios!
-      // Prioridade 1: Caça ativa à fauna (world.animals); Prioridade 2: Devorar carcaças frescas (world.corpses)
+      // Prioridade 1: Caça ativa à fauna (local <= 720px; patrulha estendida <= 2200px em escassez)
+      // Prioridade 2: Devorar carcaças frescas (world.corpses) com escala por espécie
       const needsMeat = camp.food < minFoodReserve || goblin.needs.hunger >= 55;
       const canHuntCarnivore =
         goblin.lifeStage === 'child' ||
@@ -4743,28 +5159,51 @@ export function stepGoblinWorld(
         goblin.goblinRole === 'archer' ||
         (goblin.goblinRole === 'tent_builder' && (camp.food < 10 || builderPausedForHunger));
 
+      const isGoblinRangedHunter =
+        goblin.lifeStage !== 'child' && goblin.goblinRole === 'archer';
+      const isGoblinBearCombatant =
+        goblin.lifeStage !== 'child' &&
+        (goblin.goblinRole === 'warrior' ||
+          goblin.goblinRole === 'archer' ||
+          goblin.goblinRole === 'hobgoblin');
+
+      const canGoblinTargetAnimal = (an: (typeof world.animals)[number]): boolean => {
+        if (an.state === 'dead' || an.health <= 0) return false;
+        // Aves voando só podem ser caçadas por arqueiros goblins
+        if (isAnimalAirborne(an) && !isGoblinRangedHunter) return false;
+        if (an.species === 'bear') {
+          const bearHealthy = an.health >= an.maxHealth * 0.5;
+          if (!isGoblinBearCombatant) return false;
+          const bearNearCamp = Math.hypot(an.x - camp.centerX, an.y - camp.centerY) < 260;
+          if (bearHealthy) {
+            if (bearNearCamp && goblin.hp >= goblin.maxHp * 0.5) return true;
+            if (goblin.hp < goblin.maxHp * 0.75) return false;
+            const healthyPartner = goblins.some(
+              (ally) =>
+                ally.id !== goblin.id &&
+                ally.alive &&
+                ally.lifeStage !== 'child' &&
+                (ally.goblinRole === 'warrior' ||
+                  ally.goblinRole === 'archer' ||
+                  ally.goblinRole === 'hobgoblin') &&
+                ally.hp >= ally.maxHp * 0.75 &&
+                (Math.hypot(ally.x - goblin.x, ally.y - goblin.y) <= 320 ||
+                  Math.hypot(ally.x - an.x, ally.y - an.y) <= 320)
+            );
+            return healthyPartner;
+          }
+          return goblin.hp >= goblin.maxHp * 0.5;
+        }
+        return true;
+      };
+
       if (needsMeat && canHuntCarnivore) {
-        // Prioridade 1: Caça ativa a world.animals próximos do acampamento
-        const isGoblinRangedHunter =
-          goblin.lifeStage !== 'child' && goblin.goblinRole === 'archer';
-        const isGoblinStrongForBear =
-          goblin.lifeStage !== 'child' &&
-          goblin.goblinRole === 'warrior' &&
-          goblin.hp >= 48;
+        // Prioridade 1A: Caça local (<= 720px do acampamento)
         let bestAnimal: (typeof world.animals)[number] | null = null;
         let bestAnimalDist = 1500;
+        let usingExtendedHunt = false;
         for (const an of world.animals) {
-          if (an.state === 'dead' || an.health <= 0) continue;
-          // Aves voando só podem ser caçadas por arqueiros goblins
-          if (isAnimalAirborne(an) && !isGoblinRangedHunter) continue;
-          // Crianças e goblins fracos evitam encarar ursos saudáveis sozinhos
-          if (
-            an.species === 'bear' &&
-            an.health >= an.maxHealth * 0.7 &&
-            !isGoblinStrongForBear
-          ) {
-            continue;
-          }
+          if (!canGoblinTargetAnimal(an)) continue;
           const dCamp = Math.hypot(an.x - camp.centerX, an.y - camp.centerY);
           if (dCamp > 720) continue;
           const dGob = Math.hypot(an.x - goblin.x, an.y - goblin.y);
@@ -4774,9 +5213,55 @@ export function stepGoblinWorld(
           }
         }
 
+        // Prioridade 1B (v0.41.4): Patrulha de caça estendida (até 1 chunk vizinho = 2200px)
+        // Somente em escassez (camp.food < 12 e zero presas em 720px), máx. 2 adultos por acampamento,
+        // e ignorando presas dentro de 700px de qualquer vila.
+        if (
+          !bestAnimal &&
+          goblin.lifeStage !== 'child' &&
+          goblin.hp >= goblin.maxHp * 0.35 &&
+          camp.food < GOBLIN_EXTENDED_HUNT_FOOD_THRESHOLD
+        ) {
+          const activeExtHunters = goblins.filter(
+            (g) => g.id !== goblin.id && goblinExtendedHuntMap.get(g)?.campId === camp.id
+          ).length;
+          const alreadyExtHunter = goblinExtendedHuntMap.get(goblin)?.campId === camp.id;
+          if (alreadyExtHunter || activeExtHunters < GOBLIN_EXTENDED_HUNT_MAX_HUNTERS_PER_CAMP) {
+            let bestExtDist = GOBLIN_EXTENDED_HUNT_RADIUS + 400;
+            for (const an of world.animals) {
+              if (!canGoblinTargetAnimal(an)) continue;
+              const dCamp = Math.hypot(an.x - camp.centerX, an.y - camp.centerY);
+              if (dCamp <= 720 || dCamp > GOBLIN_EXTENDED_HUNT_RADIUS) continue;
+              if (
+                world.villages.length > 0 &&
+                getNearestVillageDistance(world, an.x, an.y) < GOBLIN_EXTENDED_HUNT_VILLAGE_BUFFER
+              ) {
+                continue;
+              }
+              const dGob = Math.hypot(an.x - goblin.x, an.y - goblin.y);
+              if (dGob < bestExtDist) {
+                bestExtDist = dGob;
+                bestAnimal = an;
+                usingExtendedHunt = true;
+              }
+            }
+          }
+        }
+
         if (bestAnimal) {
+          if (usingExtendedHunt) {
+            goblinExtendedHuntMap.set(goblin, {
+              campId: camp.id,
+              animalId: bestAnimal.id,
+              targetX: bestAnimal.x,
+              targetY: bestAnimal.y,
+              expiresAtSec: world.elapsedRealSeconds + 45,
+            });
+          } else {
+            goblinExtendedHuntMap.delete(goblin);
+          }
           goblin.action = 'hunting';
-          goblin.actionLabel = 'Caçando presa';
+          goblin.actionLabel = usingExtendedHunt ? 'Em patrulha de caça' : 'Caçando presa';
           goblin.heldItem = goblin.lifeStage === 'child' ? 'dagger' : getGoblinHeldItem(goblin);
           const huntRange =
             goblin.lifeStage === 'child'
@@ -4820,12 +5305,20 @@ export function stepGoblinWorld(
                 bestAnimal.state = 'dead';
                 bestAnimal.altitude = 0;
                 bestAnimal.flightTimer = 0;
-                bestAnimal.fadeTimer = 14;
-                const meatGain =
-                  bestAnimal.species === 'duck' || bestAnimal.species === 'pheasant' ? 2 : 4;
+                const meatGain = getGoblinAnimalMeatYield(bestAnimal.species);
+                const heavyCarcass = isGoblinCarcassCarrySpecies(bestAnimal.species);
+                bestAnimal.fadeTimer = heavyCarcass ? 0.2 : 14;
                 goblin.carryingFood += meatGain;
                 goblin.carryingMeat = true;
                 goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 24);
+                goblinExtendedHuntMap.delete(goblin);
+                if (heavyCarcass) {
+                  goblinCarcassCarryMap.set(goblin, {
+                    species: bestAnimal.species,
+                    meat: meatGain,
+                    speedMult: getGoblinCarcassDragSpeedMult(bestAnimal.species),
+                  });
+                }
                 pushCombatTextCue(world, {
                   x: bestAnimal.x,
                   y: bestAnimal.y - 22,
@@ -4848,9 +5341,11 @@ export function stepGoblinWorld(
             }
           }
           continue;
+        } else {
+          goblinExtendedHuntMap.delete(goblin);
         }
 
-        // Prioridade 2: Consumo de carcaças frescas em world.corpses
+        // Prioridade 2: Consumo de carcaças frescas em world.corpses (carne proporcional ao subKind/kind)
         const consumedSet = new Set(world.consumedCorpseIds ?? []);
         let bestCorpseIdx = -1;
         let bestCorpseDist = 560;
@@ -4884,13 +5379,14 @@ export function stepGoblinWorld(
                 world.consumedCorpseIds.splice(0, world.consumedCorpseIds.length - 32);
               }
             }
+            const corpseMeat = getGoblinCorpseMeatYield(corpse);
             goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 45);
-            goblin.carryingFood += 3;
+            goblin.carryingFood += corpseMeat;
             goblin.carryingMeat = true;
             pushCombatTextCue(world, {
               x: corpse.x,
               y: corpse.y - 18,
-              text: '+3 carne',
+              text: `+${corpseMeat} carne`,
               outcome: 'hit',
             });
           }
@@ -4900,20 +5396,17 @@ export function stepGoblinWorld(
 
       // Prioridade 3 carnívora (100% determinística, sem consumir rng global):
       // Se o acampamento está faminto (camp.food <= 2), goblin adulto com fome >= 75 e sem presas (720px) nem carcaças (560px),
-      // caminha até a jaula e canaliza 2.5s (interrompível) para devorar prisioneiro.
+      // caminha até a jaula e canaliza 2.5s (interrompível) para devorar prisioneiro (+GOBLIN_CAPTIVE_DEVOUR_FOOD = 16).
+      // Prioridade 4 (v0.41.4): Canibalismo de desespero extremo (camp.food === 0, >= 2 adultos, sem presa/carcaça/cativo,
+      // fome >= 90 ou hp <= 60% em inanição, cooldown 4d, +6 com teto <= 10 e bloqueio de recrutamento por 6d).
       if (
         goblin.lifeStage !== 'child' &&
         camp.food <= 2 &&
         goblin.needs.hunger >= 75
       ) {
-        const isRangedGoblin = goblin.goblinRole === 'archer';
-        const isStrongGoblin = goblin.goblinRole === 'warrior' && goblin.hp >= 48;
         const hasNearbyAnimal = world.animals.some(
           (an) =>
-            an.state !== 'dead' &&
-            an.health > 0 &&
-            (!isAnimalAirborne(an) || isRangedGoblin) &&
-            !(an.species === 'bear' && an.health >= an.maxHealth * 0.7 && !isStrongGoblin) &&
+            canGoblinTargetAnimal(an) &&
             Math.hypot(an.x - camp.centerX, an.y - camp.centerY) <= 720
         );
         const consumedCorpseSet = new Set(world.consumedCorpseIds ?? []);
@@ -5011,7 +5504,7 @@ export function stepGoblinWorld(
                     `Famintos e sem caça, os goblins do ${camp.name} devoraram ${captive.name} na jaula!`,
                     { agentId: captive.id, structureId: cage.id, x: cage.x, y: cage.y }
                   );
-                  camp.food = Math.min(80, camp.food + 10);
+                  camp.food = Math.min(80, camp.food + GOBLIN_CAPTIVE_DEVOUR_FOOD);
                   goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 55);
                   for (const ally of goblins) {
                     if (ally.id === goblin.id || !ally.alive) continue;
@@ -5022,7 +5515,7 @@ export function stepGoblinWorld(
                   pushCombatTextCue(world, {
                     x: cage.x,
                     y: cage.y - 24,
-                    text: '+10 carne',
+                    text: `+${GOBLIN_CAPTIVE_DEVOUR_FOOD} carne`,
                     outcome: 'hit',
                   });
                   expireRescueQuestsForLostCage(
@@ -5046,6 +5539,103 @@ export function stepGoblinWorld(
                 goblinDevourChannelMap.delete(goblin);
               }
               continue;
+            }
+          } else {
+            // Prioridade 4: Canibalismo de desespero extremo (sem presa, sem carcaça, sem cativo)
+            const isCriticalFamine =
+              goblin.needs.hunger >= 90 ||
+              (goblin.hp <= goblin.maxHp * 0.6 &&
+                goblin.needs.hunger >= GOBLIN_STARVATION_HUNGER_THRESHOLD);
+            const cannibalismCooldownOk =
+              camp.lastCannibalismDay == null ||
+              world.time.totalDays - camp.lastCannibalismDay >= GOBLIN_CANNIBALISM_COOLDOWN_DAYS;
+            const aliveAdultsInCamp = goblins.filter(
+              (g) => g.alive && g.lifeStage !== 'child'
+            );
+
+            if (
+              camp.food === 0 &&
+              isCriticalFamine &&
+              cannibalismCooldownOk &&
+              aliveAdultsInCamp.length >= 2
+            ) {
+              const victimCandidates = aliveAdultsInCamp.filter(
+                (v) =>
+                  v.id !== goblin.id &&
+                  v.goblinRole !== 'hobgoblin' &&
+                  !v.nemesis &&
+                  v.goblinRaidState !== 'raiding' &&
+                  v.goblinRaidState !== 'retreating' &&
+                  v.action !== 'defending' &&
+                  v.action !== 'raiding' &&
+                  Math.hypot(v.x - camp.centerX, v.y - camp.centerY) <= 320
+              );
+
+              if (victimCandidates.length > 0) {
+                victimCandidates.sort((a, b) => {
+                  const hpRatioA = a.hp / Math.max(1, a.maxHp);
+                  const hpRatioB = b.hp / Math.max(1, b.maxHp);
+                  if (Math.abs(hpRatioA - hpRatioB) > 0.01) return hpRatioA - hpRatioB;
+                  if (Math.abs(b.needs.hunger - a.needs.hunger) > 0.5) {
+                    return b.needs.hunger - a.needs.hunger;
+                  }
+                  return a.id.localeCompare(b.id);
+                });
+
+                const victim = victimCandidates[0];
+                goblin.action = 'foraging';
+                goblin.actionLabel = 'Canibalismo em desespero';
+                goblin.heldItem = 'dagger';
+                const dVictim = moveGoblinToward(goblin, victim.x, victim.y, 56, simDt, world);
+                if (dVictim <= 34) {
+                  goblin.vx = 0;
+                  goblin.vy = 0;
+                  goblin.facing = victim.x >= goblin.x ? 1 : -1;
+                  // Abate sem gerar loot_pouch nem crédito de abate para humanos/guilda
+                  goblinDevourChannelMap.delete(victim);
+                  goblinCarcassCarryMap.delete(victim);
+                  goblinExtendedHuntMap.delete(victim);
+                  victim.alive = false;
+                  victim.hp = 0;
+                  victim.needs.health = 0;
+                  victim.vx = 0;
+                  victim.vy = 0;
+                  victim.unconscious = false;
+                  victim.deathSaves = null;
+                  victim.deathYear = world.time.year;
+                  victim.lootDroppedOnDeath = true;
+                  victim.carryingFood = 0;
+                  victim.carryingMeat = false;
+                  victim.downedByLabel = `Devorado em fome extrema no ${camp.name}`;
+
+                  camp.food = Math.min(
+                    GOBLIN_CANNIBALISM_FOOD_CAP,
+                    camp.food + GOBLIN_CANNIBALISM_FOOD_GAIN
+                  );
+                  camp.lastCannibalismDay = world.time.totalDays;
+                  goblin.needs.hunger = Math.max(0, goblin.needs.hunger - 55);
+                  for (const ally of goblins) {
+                    if (ally.id === goblin.id || ally.id === victim.id || !ally.alive) continue;
+                    if (Math.hypot(ally.x - victim.x, ally.y - victim.y) <= 240) {
+                      ally.needs.hunger = Math.max(0, ally.needs.hunger - 25);
+                    }
+                  }
+                  pushCombatTextCue(world, {
+                    x: victim.x,
+                    y: victim.y - 22,
+                    text: `+${GOBLIN_CANNIBALISM_FOOD_GAIN} carne`,
+                    outcome: 'hit',
+                  });
+                  emitEvent?.(
+                    'death',
+                    `Em fome extrema e sem caça, o ${camp.name} recorreu ao canibalismo contra ${victim.name} para sobreviver.`,
+                    { x: victim.x, y: victim.y }
+                  );
+                  goblin.action = 'wandering';
+                  goblin.actionLabel = 'Patrulhando o acampamento';
+                }
+                continue;
+              }
             }
           }
         }
@@ -5135,7 +5725,7 @@ export function stepGoblinWorld(
         (other.species === 'human' || other.species === 'bandit') &&
         Math.hypot(other.x - fug.x, other.y - fug.y) <= fugAggroRadius
     );
-    if (nearbyEnemy && (shouldNemesisRetreatEarly(world, fug) || fug.hp <= fug.maxHp * 0.25)) {
+    if (nearbyEnemy && shouldFactionPersonalityRetreat(world, fug, 1, 0)) {
       fug.action = 'fleeing';
       fug.actionLabel = 'Foragido em fuga';
       const dx = fug.x - nearbyEnemy.x;
@@ -5489,9 +6079,14 @@ export function updateGoblinCampsDaily(
       }
 
       // 2. Recrutamento orgânico lento (até 12 goblins, incluindo filhotes goblins dentro do teto)
+      // v0.41.4: Canibalismo bloqueia recrutamento por 6 dias para jamais gerar natalidade.
       const tents = getCampTents(world, camp.id).filter((t) => t.complete);
       const tentCapacity = tents.reduce((sum, t) => sum + t.capacity, 0);
+      const cannibalismRecruitLocked =
+        camp.lastCannibalismDay != null &&
+        world.time.totalDays - camp.lastCannibalismDay < GOBLIN_CANNIBALISM_RECRUIT_LOCK_DAYS;
       if (
+        !cannibalismRecruitLocked &&
         alive.length < GOBLIN_CAMP_MAX_POP &&
         alive.length < tentCapacity &&
         camp.food >= 16 &&

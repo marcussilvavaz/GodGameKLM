@@ -1,4 +1,4 @@
-import type { Animal, Monster, MonsterSpecies, VillagePet } from '../types/world';
+import type { Animal, Monster, MonsterSpecies, NemesisMountKind, VillagePet } from '../types/world';
 import { getLoadedSprite, type ProcessedSprite } from './spriteAssets';
 import { getTintedAgentSprite } from './spriteTintCache';
 import { computeAgentPhaseOffset, MAX_RIG_ANIM_DT } from './villagerRig';
@@ -22,7 +22,9 @@ export type QuadrupedRigSheetKey =
   | 'elk_rigsheet'
   | 'pet_dog_rigsheet'
   | 'pet_cat_rigsheet'
-  | 'pet_fox_rigsheet';
+  | 'pet_fox_rigsheet'
+  | 'mount_warg_rigsheet'
+  | 'mount_warhorse_rigsheet';
 
 export interface QuadrupedPartDef {
   id: QuadrupedPartId;
@@ -64,6 +66,11 @@ export interface QuadrupedRigSpec {
   >;
   /** Opcional: desenha as 4 pernas atrás do tronco quando a arte tiver juntas sobrepostas */
   legsBehindTorso?: boolean;
+  /** Offsets finos opcionais (em pixels da folha 512) para acoplamento do cavaleiro no RIDER_SOCKET */
+  riderOffsetX?: number;
+  riderOffsetY?: number;
+  /** Elevação vertical aproximada (px de mundo) da cabeça do cavaleiro montado para badges e balões */
+  riderHeightLiftPx?: number;
   /** Velocidade de abano natural da cauda */
   tailWagRate: number;
   tailWagAmp: number;
@@ -98,6 +105,8 @@ export const RIG_TEMPLATE_QUADRUPED = {
     HIP_BACK_FAR_SOCKET: { nx: 0.30, ny: 0.68 } as QuadrupedSocketDef,
     SHOULDER_FRONT_NEAR_SOCKET: { nx: 0.66, ny: 0.71 } as QuadrupedSocketDef,
     SHOULDER_FRONT_FAR_SOCKET: { nx: 0.77, ny: 0.69 } as QuadrupedSocketDef,
+    /** Assento normalizado da sela no `torso` para acoplar Nêmesis montados (`warg` / `warhorse`) */
+    RIDER_SOCKET: { nx: 0.44, ny: 0.36 } as QuadrupedSocketDef,
   },
 } as const;
 
@@ -298,6 +307,43 @@ export const QUADRUPED_PET_SPECS: Record<VillagePet['kind'], QuadrupedRigSpec> =
     legOffsets: PET_SHARED_LEG_OFFSETS,
     tailWagRate: 4.1,
     tailWagAmp: 0.20,
+  },
+};
+
+/**
+ * Especificações canônicas das 2 montarias Nêmesis (`v0.41.5` Corte 2 Passo A),
+ * usando os 7 slots de `RIG_TEMPLATE_QUADRUPED` + `RIDER_SOCKET` no assento da sela.
+ */
+export const QUADRUPED_MOUNT_SPECS: Record<NemesisMountKind, QuadrupedRigSpec> = {
+  warg: {
+    sheetKey: 'mount_warg_rigsheet',
+    baseHeightPx: 48,
+    scaleX: 1.04,
+    scaleY: 1.0,
+    neckOffsetX: -4,
+    neckOffsetY: 5,
+    tailOffsetX: 12,
+    tailOffsetY: 6,
+    riderOffsetX: -2,
+    riderOffsetY: 2,
+    riderHeightLiftPx: 22,
+    tailWagRate: 3.4,
+    tailWagAmp: 0.14,
+  },
+  warhorse: {
+    sheetKey: 'mount_warhorse_rigsheet',
+    baseHeightPx: 56,
+    scaleX: 1.04,
+    scaleY: 1.02,
+    neckOffsetX: -4,
+    neckOffsetY: 4,
+    tailOffsetX: 12,
+    tailOffsetY: 8,
+    riderOffsetX: -2,
+    riderOffsetY: 2,
+    riderHeightLiftPx: 26,
+    tailWagRate: 2.6,
+    tailWagAmp: 0.12,
   },
 };
 
@@ -905,4 +951,218 @@ export function drawPetQuadrupedRig(
     animTime,
     petCoatTintHex: resolvePetCoatTintHex(pet),
   });
+}
+
+export function isMountRigReady(mountKind: NemesisMountKind): boolean {
+  const spec = QUADRUPED_MOUNT_SPECS[mountKind];
+  return Boolean(spec && getLoadedSprite(spec.sheetKey));
+}
+
+export function getMountRiderHeightLiftPx(mountKind: NemesisMountKind | undefined): number {
+  if (!mountKind) return 0;
+  return QUADRUPED_MOUNT_SPECS[mountKind]?.riderHeightLiftPx ?? 0;
+}
+
+export interface MountedQuadrupedDrawParams {
+  entityId: string;
+  mountKind: NemesisMountKind;
+  facing: 1 | -1;
+  state: QuadrupedAnimState;
+  stridePhase: number;
+  animTime: number;
+  scaleMult?: number;
+}
+
+/**
+ * Renderização em 3 camadas para Nêmesis montados (`warg` / `warhorse`), com zero `ctx.filter`
+ * e zero alocações por frame:
+ * 1) Fundo: `legBackFar → legFrontFar → tail → torso (com sela) → head`
+ * 2) Cavaleiro acoplado ao `RIDER_SOCKET` acompanhando `torsoBobPx` / `torsoTilt`
+ * 3) Frente: `legBackNear → legFrontNear` sobre as pernas inferiores do cavaleiro
+ */
+export function drawMountedQuadrupedRig(
+  ctx: CanvasRenderingContext2D,
+  params: MountedQuadrupedDrawParams,
+  drawRiderAtSocket: () => boolean
+): boolean {
+  const { entityId, mountKind, facing, state, stridePhase, animTime, scaleMult = 1 } = params;
+  const spec = QUADRUPED_MOUNT_SPECS[mountKind];
+  if (!spec) return false;
+  const sprite = getLoadedSprite(spec.sheetKey);
+  if (!sprite) return false;
+
+  const source = sprite.source;
+  const pxScale = (spec.baseHeightPx * scaleMult) / RIG_TEMPLATE_QUADRUPED.assembledHeightPx;
+  const parts = RIG_TEMPLATE_QUADRUPED.parts;
+  const sockets = RIG_TEMPLATE_QUADRUPED.sockets;
+  const torso = parts.torso;
+
+  const phaseOffset = computeAgentPhaseOffset(entityId);
+  const target = evaluateQuadrupedTargetPose(
+    state,
+    animTime,
+    phaseOffset,
+    stridePhase,
+    spec.tailWagRate,
+    spec.tailWagAmp,
+    QUAD_TARGET_SCRATCH
+  );
+  const pose = stepInterpolatedQuadrupedPose(entityId, target, animTime);
+
+  const torsoY = -RIG_TEMPLATE_QUADRUPED.torsoHeightPx * pxScale + pose.torsoBobPx * pxScale;
+  const torsoX = pose.torsoLungePx * pxScale;
+
+  // Offsets escalares (zero objetos alocados por frame)
+  const neckOffX = (sockets.NECK_SOCKET.nx - torso.pivotX) * torso.sw * pxScale;
+  const neckOffY = (sockets.NECK_SOCKET.ny - torso.pivotY) * torso.sh * pxScale;
+  const tailOffX = (sockets.TAIL_SOCKET.nx - torso.pivotX) * torso.sw * pxScale;
+  const tailOffY = (sockets.TAIL_SOCKET.ny - torso.pivotY) * torso.sh * pxScale;
+  const hipBackNearOffX = (sockets.HIP_BACK_NEAR_SOCKET.nx - torso.pivotX) * torso.sw * pxScale;
+  const hipBackNearOffY = (sockets.HIP_BACK_NEAR_SOCKET.ny - torso.pivotY) * torso.sh * pxScale;
+  const hipBackFarOffX = (sockets.HIP_BACK_FAR_SOCKET.nx - torso.pivotX) * torso.sw * pxScale;
+  const hipBackFarOffY = (sockets.HIP_BACK_FAR_SOCKET.ny - torso.pivotY) * torso.sh * pxScale;
+  const shFrontNearOffX = (sockets.SHOULDER_FRONT_NEAR_SOCKET.nx - torso.pivotX) * torso.sw * pxScale;
+  const shFrontNearOffY = (sockets.SHOULDER_FRONT_NEAR_SOCKET.ny - torso.pivotY) * torso.sh * pxScale;
+  const shFrontFarOffX = (sockets.SHOULDER_FRONT_FAR_SOCKET.nx - torso.pivotX) * torso.sw * pxScale;
+  const shFrontFarOffY = (sockets.SHOULDER_FRONT_FAR_SOCKET.ny - torso.pivotY) * torso.sh * pxScale;
+  const riderOffX =
+    (sockets.RIDER_SOCKET.nx - torso.pivotX) * torso.sw * pxScale + (spec.riderOffsetX ?? 0) * pxScale;
+  const riderOffY =
+    (sockets.RIDER_SOCKET.ny - torso.pivotY) * torso.sh * pxScale + (spec.riderOffsetY ?? 0) * pxScale;
+
+  ctx.save();
+  if (facing < 0) {
+    ctx.scale(-1, 1);
+  }
+  if (spec.scaleX !== 1 || spec.scaleY !== 1) {
+    ctx.scale(spec.scaleX, spec.scaleY);
+  }
+  ctx.translate(torsoX, torsoY);
+  ctx.rotate(pose.torsoTilt);
+
+  // Passagem 1 (fundo): legBackFar -> legFrontFar -> tail -> torso (sela) -> head
+  const legBackFarExtra = spec.legOffsets?.legBackFar;
+  ctx.save();
+  ctx.translate(
+    hipBackFarOffX + (legBackFarExtra?.x ?? 0) * pxScale,
+    hipBackFarOffY + (legBackFarExtra?.y ?? 0) * pxScale
+  );
+  ctx.rotate(pose.legBackFar);
+  drawQuadPart(
+    ctx,
+    source,
+    parts.legBackFar,
+    pxScale,
+    spec.partPivots?.legBackFar,
+    spec.partScales?.legBackFar ?? 1
+  );
+  ctx.restore();
+
+  const legFrontFarExtra = spec.legOffsets?.legFrontFar;
+  ctx.save();
+  ctx.translate(
+    shFrontFarOffX + (legFrontFarExtra?.x ?? 0) * pxScale,
+    shFrontFarOffY + (legFrontFarExtra?.y ?? 0) * pxScale
+  );
+  ctx.rotate(pose.legFrontFar);
+  drawQuadPart(
+    ctx,
+    source,
+    parts.legFrontFar,
+    pxScale,
+    spec.partPivots?.legFrontFar,
+    spec.partScales?.legFrontFar ?? 1
+  );
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(
+    tailOffX + (spec.tailOffsetX ?? 0) * pxScale,
+    tailOffY + (spec.tailOffsetY ?? 0) * pxScale
+  );
+  ctx.rotate(pose.tailAngle);
+  drawQuadPart(
+    ctx,
+    source,
+    parts.tail,
+    pxScale,
+    spec.partPivots?.tail,
+    spec.tailScale ?? spec.partScales?.tail ?? 1
+  );
+  ctx.restore();
+
+  drawQuadPart(
+    ctx,
+    source,
+    parts.torso,
+    pxScale,
+    spec.partPivots?.torso,
+    spec.partScales?.torso ?? 1
+  );
+
+  ctx.save();
+  ctx.translate(
+    neckOffX + (spec.neckOffsetX ?? 0) * pxScale,
+    neckOffY + (spec.neckOffsetY ?? 0) * pxScale + pose.headDropPx * pxScale
+  );
+  ctx.rotate(pose.headTilt);
+  drawQuadPart(
+    ctx,
+    source,
+    parts.head,
+    pxScale,
+    spec.partPivots?.head,
+    spec.headScale ?? spec.partScales?.head ?? 1
+  );
+  ctx.restore();
+
+  // Passagem 2 (cavaleiro): acoplado ao RIDER_SOCKET na sela acompanhando torsoBobPx / torsoTilt
+  ctx.save();
+  ctx.translate(riderOffX, riderOffY);
+  if (spec.scaleX !== 1 || spec.scaleY !== 1) {
+    ctx.scale(1 / spec.scaleX, 1 / spec.scaleY);
+  }
+  if (pose.torsoTilt !== 0) {
+    ctx.rotate(-pose.torsoTilt * 0.45);
+  }
+  drawRiderAtSocket();
+  ctx.restore();
+
+  // Passagem 3 (frente): legBackNear -> legFrontNear sobre as pernas inferiores do cavaleiro
+  const legBackNearExtra = spec.legOffsets?.legBackNear;
+  ctx.save();
+  ctx.translate(
+    hipBackNearOffX + (legBackNearExtra?.x ?? 0) * pxScale,
+    hipBackNearOffY + (legBackNearExtra?.y ?? 0) * pxScale
+  );
+  ctx.rotate(pose.legBackNear);
+  drawQuadPart(
+    ctx,
+    source,
+    parts.legBackNear,
+    pxScale,
+    spec.partPivots?.legBackNear,
+    spec.partScales?.legBackNear ?? 1
+  );
+  ctx.restore();
+
+  const legFrontNearExtra = spec.legOffsets?.legFrontNear;
+  ctx.save();
+  ctx.translate(
+    shFrontNearOffX + (legFrontNearExtra?.x ?? 0) * pxScale,
+    shFrontNearOffY + (legFrontNearExtra?.y ?? 0) * pxScale
+  );
+  ctx.rotate(pose.legFrontNear);
+  drawQuadPart(
+    ctx,
+    source,
+    parts.legFrontNear,
+    pxScale,
+    spec.partPivots?.legFrontNear,
+    spec.partScales?.legFrontNear ?? 1
+  );
+  ctx.restore();
+
+  ctx.restore();
+  return true;
 }

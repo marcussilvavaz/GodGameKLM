@@ -8,6 +8,7 @@ import {
   stepAdventurerParties,
 } from './guild';
 import {
+  GOBLIN_CAPTIVE_DEVOUR_FOOD,
   GOBLIN_DEVOUR_CHANNEL_SECONDS,
   getAliveCampGoblins,
   resolveAgentVsAgentAttack,
@@ -522,7 +523,11 @@ test('v0.30.1 — 4. Goblins famintos devoram prisioneiro (canalização 2.5s in
 
   assert.equal(captive.alive, false, 'Prisioneiro deve morrer ao concluir canalização de 2.5s');
   assert.equal(cage.captiveAgentId, null, 'Jaula deve ficar vazia após devoramento');
-  assert.equal(camp.food, 10, 'Acampamento deve ganhar +10 comida real');
+  assert.equal(
+    camp.food,
+    GOBLIN_CAPTIVE_DEVOUR_FOOD,
+    `Acampamento deve ganhar +${GOBLIN_CAPTIVE_DEVOUR_FOOD} comida real (v0.41.4)`
+  );
   assert.ok(hungryWarrior.needs.hunger <= 45, 'Goblin executor deve saciar grande parte da fome');
   assert.ok(hungryAlly.needs.hunger <= 45, 'Goblin aliado próximo (<=220px) também deve reduzir fome');
   assert.ok(

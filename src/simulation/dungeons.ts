@@ -1075,7 +1075,10 @@ export function retreatDungeonRunEarly(
   );
 
   releaseRunMembersToSurface(world, run, dungeon, {
-    deliverSecuredLoot: run.securedLoot.coins > 0 || run.securedLoot.items.length > 0,
+    deliverSecuredLoot:
+      run.securedLoot.coins > 0 ||
+      run.securedLoot.items.length > 0 ||
+      Object.values(run.securedLoot.materials ?? {}).some((qty) => (qty ?? 0) > 0),
     applyEarlyRetreatPenalty: true,
     retreatReason: reason,
     rng,

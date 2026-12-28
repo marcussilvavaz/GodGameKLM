@@ -568,10 +568,10 @@ test('v0.41.2h-2: lootPouches, dungeonRuns ativos (blockLoot/securedLoot/divineM
 
   retreatDungeonRunEarly(diagWorld, diagRun, 'teste diagnóstico', createRng(4128));
 
-  // Diagnóstico confirmado (dungeons.ts:1078): deliverSecuredLoot verifica apenas coins > 0 || items.length > 0,
-  // portanto materiais isolados em securedLoot NÃO são entregues à aldeia no recuo antecipado.
-  assert.equal(diagVillage.materials?.ironOre ?? 0, ironBefore);
-  assert.equal(diagVillage.materials?.monsterPart ?? 0, partBefore);
+  // v0.41.4: Fix confirmado em dungeons.ts:1078 — materiais consolidados em securedLoot
+  // agora SÃO entregues à aldeia no recuo antecipado mesmo sem moedas ou relíquias.
+  assert.equal(diagVillage.materials?.ironOre ?? 0, ironBefore + 4);
+  assert.equal(diagVillage.materials?.monsterPart ?? 0, partBefore + 2);
 });
 
 test('v0.41.2h-3: barracas (legada, em obra vazia/parcial e transição false->true), cofre, bag, acampamentos e guildParties', () => {

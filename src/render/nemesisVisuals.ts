@@ -1,6 +1,7 @@
 import type { Agent, WorldState } from '../types/world';
-import { isNemesisHidden } from '../simulation/nemesis';
+import { getValidNemesisMountKind, isNemesisHidden } from '../simulation/nemesis';
 import { GOBLIN_ADULT_HEIGHT } from '../simulation/goblins';
+import { getMountRiderHeightLiftPx } from './quadrupedRig';
 
 /** Zoom mínimo para exibir o letreiro não-selecionado e a insígnia dos Nêmesis no mapa */
 export const NEMESIS_OVERLAY_MIN_ZOOM = 0.62;
@@ -151,7 +152,7 @@ function drawRoundedRectPath(
   ctx.closePath();
 }
 
-function estimateNemesisTopOffsetY(agent: Agent, hasSpeechBubble: boolean): number {
+export function estimateNemesisTopOffsetY(agent: Agent, hasSpeechBubble: boolean): number {
   const scale = getNemesisVisualScale(agent);
   const baseH =
     agent.species === 'goblin'
@@ -163,7 +164,12 @@ function estimateNemesisTopOffsetY(agent: Agent, hasSpeechBubble: boolean): numb
     agent.species === 'goblin' && (agent.goblinRole === 'shaman' || agent.goblinRole === 'hobgoblin')
       ? 14
       : 10;
-  const scaledTop = -(baseH + hatPad) * scale;
+  const activeMountKind =
+    !agent.unconscious && agent.action !== 'unconscious' && agent.action !== 'resting'
+      ? getValidNemesisMountKind(agent)
+      : undefined;
+  const mountLift = getMountRiderHeightLiftPx(activeMountKind);
+  const scaledTop = -(baseH + hatPad) * scale - mountLift;
   // Quando houver balão de fala de texto ativo, cede espaço subindo de forma discreta
   return hasSpeechBubble ? scaledTop - 38 : scaledTop - 6;
 }

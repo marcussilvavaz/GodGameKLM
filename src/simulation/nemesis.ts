@@ -2,10 +2,12 @@ import {
   type Agent,
   type BanditCamp,
   type CraftedItem,
+  type FactionPersonality,
   type GoblinCamp,
   type ItemRarity,
   type LootPouch,
   type NemesisDeed,
+  type NemesisMountKind,
   type NemesisProfile,
   type NemesisStrengthId,
   type NemesisWeaknessId,
@@ -43,6 +45,25 @@ export const NEMESIS_CHEATED_DEATH_CHANCE = 0.23;
 export const NEMESIS_RECENT_DEAD_RETENTION_DAYS = 12;
 export const NEMESIS_RECENT_DEAD_CAP = 6;
 export const NEMESIS_CHALLENGE_COOLDOWN_DAYS = 4;
+
+// v0.41.5 (Corte 2 · Passo B): Constantes da hierarquia Chefe/Rival e montarias Nêmesis
+export const NEMESIS_MAX_SPEED_MULTIPLIER = 1.3;
+export const MOUNT_SPEED_BONUS = 0.2;
+export const MOUNT_CHARGE_COOLDOWN_SEC = 12;
+export const MOUNT_DISMOUNT_HP_RATIO = 0.25;
+export const MOUNT_RECOVERY_COOLDOWN_DAYS = 3;
+export const MOUNT_MAX_PER_CAMP = 1;
+export const INTERNAL_DISPUTE_MIN_COOLDOWN_DAYS = 6;
+export const INTERNAL_DISPUTE_MAX_COOLDOWN_DAYS = 8;
+export const INTERNAL_DISPUTE_MIN_GOBLINS = 4;
+export const INTERNAL_DISPUTE_MIN_BANDITS = 3;
+export const INTERNAL_DISPUTE_MIN_HP_RATIO = 0.75;
+export const INTERNAL_DISPUTE_STOP_HP_RATIO = 0.35;
+
+/** Cooldown em memória (0 bytes no save) da investida montada (charge) por agente */
+const mountChargeLastUsedSec = new WeakMap<Agent, number>();
+/** Cooldown em memória (0 bytes no save) de recuperação de montaria após desmontagem */
+const mountRecoveryUntilDayMap = new WeakMap<Agent, number>();
 
 export interface NemesisTraitMeta<T extends string> {
   id: T;
@@ -192,8 +213,371 @@ export function getNemesisFameCap(rank: 1 | 2 | 3): number {
   return 1;
 }
 
-export function getNemesisSpeedMultiplier(agent: Pick<Agent, 'nemesis'>): number {
-  return agent.nemesis?.strength === 'fleet_footed' ? 1.18 : 1.0;
+export const FACTION_PERSONALITY_IDS: readonly FactionPersonality[] = [
+  'cowardly',
+  'ambitious',
+  'bloodthirsty',
+  'cunning',
+];
+
+export const FACTION_PERSONALITY_LABELS: Record<FactionPersonality, string> = {
+  cowardly: 'Covarde',
+  ambitious: 'Ambicioso',
+  bloodthirsty: 'Sanguinário',
+  cunning: 'Astuto',
+};
+
+const VALID_FACTION_PERSONALITIES = new Set<string>(FACTION_PERSONALITY_IDS);
+
+export function getFactionPersonalityLabel(p: FactionPersonality | undefined): string {
+  if (!p) return 'Astuto';
+  return FACTION_PERSONALITY_LABELS[p] ?? 'Astuto';
+}
+
+export function sanitizeFactionPersonality(
+  raw: unknown,
+  species: Agent['species'] | string
+): FactionPersonality | undefined {
+  if (species !== 'goblin' && species !== 'bandit') return undefined;
+  if (typeof raw === 'string' && VALID_FACTION_PERSONALITIES.has(raw)) {
+    return raw as FactionPersonality;
+  }
+  return undefined;
+}
+
+/**
+ * Fallback 100% determinístico para goblins/bandidos de saves legados sem `factionPersonality`.
+ * Não consome o RNG global.
+ */
+export function inferLegacyFactionPersonality(
+  agentId: string,
+  species: 'goblin' | 'bandit',
+  role?: string
+): FactionPersonality {
+  let hash = 2166136261;
+  for (let i = 0; i < agentId.length; i++) {
+    hash = Math.imul(hash ^ agentId.charCodeAt(i), 16777619);
+  }
+  const bucket = Math.abs(hash) % 100;
+  if (role === 'hobgoblin' || role === 'leader') {
+    if (bucket < 45) return 'ambitious';
+    if (bucket < 80) return 'bloodthirsty';
+    return 'cunning';
+  }
+  if (role === 'archer' || role === 'scavenger' || role === 'shaman') {
+    if (bucket < 48) return 'cunning';
+    if (bucket < 76) return 'cowardly';
+    if (bucket < 90) return 'ambitious';
+    return 'bloodthirsty';
+  }
+  if (species === 'bandit') {
+    if (bucket < 30) return 'cunning';
+    if (bucket < 58) return 'ambitious';
+    if (bucket < 84) return 'bloodthirsty';
+    return 'cowardly';
+  }
+  if (bucket < 28) return 'cowardly';
+  if (bucket < 54) return 'cunning';
+  if (bucket < 78) return 'bloodthirsty';
+  return 'ambitious';
+}
+
+/**
+ * Sorteia personalidade tática para goblins/bandidos recém-criados usando pesos coerentes com o papel.
+ */
+export function rollFactionPersonality(
+  species: 'goblin' | 'bandit',
+  role: string | undefined,
+  rng: () => number
+): FactionPersonality {
+  const r = rng();
+  if (role === 'hobgoblin' || role === 'leader') {
+    if (r < 0.44) return 'ambitious';
+    if (r < 0.80) return 'bloodthirsty';
+    return 'cunning';
+  }
+  if (role === 'archer' || role === 'scavenger' || role === 'shaman') {
+    if (r < 0.46) return 'cunning';
+    if (r < 0.74) return 'cowardly';
+    if (r < 0.90) return 'ambitious';
+    return 'bloodthirsty';
+  }
+  if (species === 'bandit') {
+    if (r < 0.30) return 'cunning';
+    if (r < 0.58) return 'ambitious';
+    if (r < 0.84) return 'bloodthirsty';
+    return 'cowardly';
+  }
+  if (r < 0.28) return 'cowardly';
+  if (r < 0.54) return 'cunning';
+  if (r < 0.78) return 'bloodthirsty';
+  return 'ambitious';
+}
+
+/**
+ * Limiar base de recuo de HP por personalidade tática:
+ * - Covarde: < 45% | Astuto: < 30% | Ambicioso: < 26% | Sanguinário: < 18%
+ */
+export function getFactionRetreatHpRatio(agent: Pick<Agent, 'factionPersonality'>): number {
+  switch (agent.factionPersonality) {
+    case 'cowardly':
+      return 0.45;
+    case 'bloodthirsty':
+      return 0.18;
+    case 'cunning':
+      return 0.30;
+    case 'ambitious':
+    default:
+      return 0.26;
+  }
+}
+
+/**
+ * Avalia recuo tático por personalidade (`cowardly`, `cunning`, `bloodthirsty`, `ambitious`)
+ * combinado com a fraqueza Nêmesis `cowardly_alone`.
+ */
+export function shouldFactionPersonalityRetreat(
+  world: WorldState,
+  agent: Agent,
+  nearbyEnemies = 0,
+  nearbyAllies = 0
+): boolean {
+  if (shouldNemesisRetreatEarly(world, agent)) return true;
+  if (agent.species !== 'goblin' && agent.species !== 'bandit') return false;
+  const hpRatio = agent.hp / Math.max(1, agent.maxHp);
+  const p = agent.factionPersonality;
+  if (p === 'cowardly') {
+    if (hpRatio < 0.45) return true;
+    if (nearbyEnemies > nearbyAllies + 1 && hpRatio < 0.75) return true;
+    return false;
+  }
+  if (p === 'cunning') {
+    if (hpRatio < 0.30) return true;
+    // Recuo tático quando flanqueado sozinho por múltiplos inimigos
+    if (nearbyEnemies >= 2 && nearbyAllies === 0 && hpRatio < 0.55) return true;
+    return false;
+  }
+  if (p === 'bloodthirsty') {
+    return hpRatio < 0.18;
+  }
+  if (p === 'ambitious') {
+    return hpRatio < 0.26;
+  }
+  return false;
+}
+
+/**
+ * Modificadores táticos contidos da personalidade de facção em combate real
+ * (separado de `getNemesisCombatModifiers` para preservar 100% o catálogo 6×6 e testes v0.41.0).
+ */
+export function getFactionPersonalityCombatInitiative(
+  attacker: Agent,
+  defender: Agent,
+  world: WorldState,
+  ctx: { isRanged: boolean; isMagic: boolean }
+): { attackBonusDelta: number; damageBonusDelta: number } {
+  if (attacker.species !== 'goblin' && attacker.species !== 'bandit') {
+    return { attackBonusDelta: 0, damageBonusDelta: 0 };
+  }
+  const p = attacker.factionPersonality;
+  if (!p) return { attackBonusDelta: 0, damageBonusDelta: 0 };
+
+  if (p === 'bloodthirsty' && !ctx.isRanged && !ctx.isMagic && attacker.hp >= attacker.maxHp * 0.5) {
+    // Leve bônus de iniciativa/fúria no engajamento corpo a corpo
+    return { attackBonusDelta: 1, damageBonusDelta: 0 };
+  }
+  if (p === 'cunning') {
+    // Prioriza emboscada contra alvos isolados/desprotegidos
+    const defenderIsolated = !hasSameFactionAllyNearby(world, defender, 100);
+    if (defenderIsolated) {
+      return { attackBonusDelta: 1, damageBonusDelta: 0 };
+    }
+  }
+  if (p === 'cowardly') {
+    const hasAlly = hasSameFactionAllyNearby(world, attacker, 130);
+    return { attackBonusDelta: hasAlly ? 1 : -1, damageBonusDelta: 0 };
+  }
+  if (p === 'ambitious') {
+    // Busca glória contra heróis da Guilda, líderes ou Nêmesis
+    const highValueTarget =
+      Boolean(defender.guildMember) ||
+      Boolean(defender.nemesis) ||
+      defender.goblinRole === 'hobgoblin' ||
+      defender.banditRole === 'leader';
+    if (highValueTarget) {
+      return { attackBonusDelta: 1, damageBonusDelta: 0 };
+    }
+  }
+  return { attackBonusDelta: 0, damageBonusDelta: 0 };
+}
+
+export const NEMESIS_MOUNT_KINDS: readonly NemesisMountKind[] = ['warg', 'warhorse'];
+
+/**
+ * Sanitiza `mountKind` por espécie:
+ * - `goblin` aceita apenas `'warg'`
+ * - `bandit` aceita apenas `'warhorse'`
+ * - qualquer outra combinação (incluindo `human`, valores arbitrários ou ausentes) retorna `undefined`.
+ */
+export function sanitizeNemesisMountKind(
+  raw: unknown,
+  species: Agent['species'] | string
+): NemesisMountKind | undefined {
+  if (species === 'goblin' && raw === 'warg') return 'warg';
+  if (species === 'bandit' && raw === 'warhorse') return 'warhorse';
+  return undefined;
+}
+
+/**
+ * Retorna a montaria válida ativa de um Nêmesis (ou `undefined` se desmontado / espécie incompatível).
+ */
+export function getValidNemesisMountKind(
+  agent: Pick<Agent, 'species' | 'nemesis'> | null | undefined
+): NemesisMountKind | undefined {
+  if (!agent?.nemesis) return undefined;
+  return sanitizeNemesisMountKind(agent.nemesis.mountKind, agent.species);
+}
+
+/**
+ * Velocidade combinada de Nêmesis (`fleet_footed` +18% e montaria +20%) com teto rígido de `1.30×`.
+ */
+export function getNemesisSpeedMultiplier(
+  agent: Pick<Agent, 'nemesis'> & { species?: Agent['species'] }
+): number {
+  let mult = 1.0;
+  if (agent.nemesis?.strength === 'fleet_footed') {
+    mult += 0.18;
+  }
+  const hasMount = agent.species
+    ? Boolean(getValidNemesisMountKind({ species: agent.species, nemesis: agent.nemesis }))
+    : Boolean(agent.nemesis?.mountKind);
+  if (hasMount) {
+    mult += MOUNT_SPEED_BONUS;
+  }
+  return Math.min(NEMESIS_MAX_SPEED_MULTIPLIER, Math.round(mult * 100) / 100);
+}
+
+export function canUseMountedCharge(attacker: Agent, world: WorldState): boolean {
+  if (!getValidNemesisMountKind(attacker)) return false;
+  if (attacker.isInsideHouse || attacker.inDungeonId || attacker.unconscious) return false;
+  const lastSec = mountChargeLastUsedSec.get(attacker);
+  if (lastSec == null) return true;
+  return world.elapsedRealSeconds - lastSec >= MOUNT_CHARGE_COOLDOWN_SEC;
+}
+
+export function consumeMountedCharge(attacker: Agent, world: WorldState): boolean {
+  if (!canUseMountedCharge(attacker, world)) return false;
+  mountChargeLastUsedSec.set(attacker, world.elapsedRealSeconds);
+  return true;
+}
+
+export function resetMountedChargeForTests(attacker: Agent): void {
+  mountChargeLastUsedSec.delete(attacker);
+  mountRecoveryUntilDayMap.delete(attacker);
+}
+
+/**
+ * Desmonta um Nêmesis quando cai para <= 25% HP, sofre crítico pesado, entra em interiores/masmorra
+ * ou morre. A montaria foge sem gerar cadáver extra no `corpseManager.ts`.
+ */
+export function checkAndTriggerMountDismount(
+  agent: Agent,
+  world: WorldState,
+  options?: { isHeavyCrit?: boolean; force?: boolean }
+): boolean {
+  if (!agent.nemesis || !getValidNemesisMountKind(agent)) return false;
+  const hpRatio = agent.hp / Math.max(1, agent.maxHp);
+  const shouldDismount =
+    Boolean(options?.force) ||
+    !agent.alive ||
+    agent.hp <= 0 ||
+    hpRatio <= MOUNT_DISMOUNT_HP_RATIO ||
+    Boolean(options?.isHeavyCrit) ||
+    Boolean(agent.isInsideHouse) ||
+    Boolean(agent.inDungeonId) ||
+    Boolean(agent.unconscious);
+  if (!shouldDismount) return false;
+
+  delete agent.nemesis.mountKind;
+  mountChargeLastUsedSec.delete(agent);
+  mountRecoveryUntilDayMap.set(agent, world.time.totalDays + MOUNT_RECOVERY_COOLDOWN_DAYS);
+  if (agent.alive && !agent.unconscious) {
+    agent.speech = {
+      text: agent.species === 'goblin' ? 'O warg fugiu!' : 'O cavalo disparou!',
+      timer: 2.6,
+      priority: 7,
+    };
+  }
+  return true;
+}
+
+export function countMountedNemesesInCamp(
+  world: WorldState,
+  species: 'goblin' | 'bandit',
+  campId: string
+): number {
+  return world.agents.filter(
+    (a) =>
+      a.alive &&
+      a.species === species &&
+      getAgentCampId(a) === campId &&
+      Boolean(getValidNemesisMountKind(a))
+  ).length;
+}
+
+export function isEligibleForNemesisMount(world: WorldState, agent: Agent): boolean {
+  if (!agent.alive || !agent.nemesis || agent.lifeStage === 'child') return false;
+  if (agent.species !== 'goblin' && agent.species !== 'bandit') return false;
+  if (getValidNemesisMountKind(agent)) return false;
+  if (isNemesisHidden(agent, world) || agent.isInsideHouse || agent.inDungeonId) return false;
+  // Bloqueio explícito: xamã e arqueiro goblin nunca montam warg
+  if (agent.species === 'goblin' && (agent.goblinRole === 'shaman' || agent.goblinRole === 'archer')) {
+    return false;
+  }
+  const cooldownUntil = mountRecoveryUntilDayMap.get(agent);
+  if (typeof cooldownUntil === 'number' && world.time.totalDays < cooldownUntil) {
+    return false;
+  }
+
+  const campId = getAgentCampId(agent);
+  if (campId && isAgentCampActive(world, agent)) {
+    if (countMountedNemesesInCamp(world, agent.species, campId) >= MOUNT_MAX_PER_CAMP) {
+      return false;
+    }
+  }
+
+  // Elegível em Rank 2+ OU Chefe Rank 1 no Ano 2+ com mérito de raid/saque
+  if (agent.nemesis.rank >= 2) return true;
+  if (world.time.year >= 2) {
+    const isChief =
+      (agent.species === 'goblin' &&
+        agent.goblinRole === 'hobgoblin' &&
+        !agent.goblinRelicAscended) ||
+      (agent.species === 'bandit' && agent.banditRole === 'leader');
+    if (!isChief) return false;
+    const campPlunder =
+      agent.species === 'goblin'
+        ? ((world.goblinCamps ?? []).find((c) => c.id === campId)?.plunder ?? 0)
+        : ((world.banditCamps ?? []).find((c) => c.id === campId)?.plunder ?? 0);
+    return campPlunder >= 20 || agent.nemesis.notoriety >= 30 || agent.nemesis.killsCount >= 1;
+  }
+  return false;
+}
+
+export function tryAssignNemesisMount(
+  world: WorldState,
+  agent: Agent,
+  rng: () => number,
+  options?: { force?: boolean }
+): boolean {
+  if (!isEligibleForNemesisMount(world, agent) || !agent.nemesis) return false;
+  if (!options?.force) {
+    const chance = agent.nemesis.rank >= 3 ? 0.55 : agent.nemesis.rank === 2 ? 0.35 : 0.25;
+    if (rng() >= chance) return false;
+  }
+  const mountKind: NemesisMountKind = agent.species === 'goblin' ? 'warg' : 'warhorse';
+  agent.nemesis.mountKind = mountKind;
+  return true;
 }
 
 export function getAgentCampId(agent: Pick<Agent, 'species' | 'goblinCampId' | 'banditCampId'>): string | null {
@@ -327,6 +711,7 @@ export function getNemesisCombatModifiers(
     flankingAllies?: number;
     hasHobgoblinAura?: boolean;
     isIsolatedDuel?: boolean;
+    consumeMountedCharge?: boolean;
   }
 ): NemesisCombatModifiers {
   const attackerNem = attacker?.nemesis ?? null;
@@ -386,11 +771,30 @@ export function getNemesisCombatModifiers(
     if (attackerNem.weakness === 'reckless') {
       damageBonusDelta += 1;
     }
+
+    // v0.41.5: Investida montada (charge) — +1 ataque / +2 dano no 1º golpe corpo a corpo (CD 12s em WeakMap)
+    if (
+      !ctx.isRanged &&
+      !ctx.isMagic &&
+      !ctx.isIsolatedDuel &&
+      canUseMountedCharge(attacker, world)
+    ) {
+      attackBonusDelta += 1;
+      damageBonusDelta += 2;
+      if (ctx.consumeMountedCharge) {
+        consumeMountedCharge(attacker, world);
+      }
+    }
   }
 
   // --- Fortes e fraquezas do DEFENSOR ---
   if (defenderNem) {
     if (defenderNem.strength === 'iron_skin') {
+      flatDamageReductionBonus += 1;
+    }
+
+    // v0.41.5: Montaria concede +0 CA (nunca fura CA <= 16) e +1 RD físico corpo a corpo
+    if (!ctx.isRanged && !ctx.isMagic && getValidNemesisMountKind(defender)) {
       flatDamageReductionBonus += 1;
     }
 
@@ -532,7 +936,11 @@ export function countAliveNemesesInCamp(
   ).length;
 }
 
-export function canPromoteToNemesis(world: WorldState, agent: Agent): boolean {
+export function canPromoteToNemesis(
+  world: WorldState,
+  agent: Agent,
+  options?: { organicMerit?: boolean }
+): boolean {
   if (!agent.alive || agent.lifeStage === 'child') return false;
   if (agent.species !== 'goblin' && agent.species !== 'bandit') return false;
   if (agent.nemesis) return true;
@@ -543,9 +951,14 @@ export function canPromoteToNemesis(world: WorldState, agent: Agent): boolean {
   }
 
   // Trava local de no máximo 2 Nêmesis por acampamento ativo (foragidos sem acampamento ativo ficam isentos)
+  // v0.41.5 (Opção A): promoção orgânica por mérito interno/rivalidade libera o 2º Nêmesis apenas no Ano 2+,
+  // preservando integralmente o Ano 1, v0.11.5 e abates diretos de herói (v0410.test.ts).
   const campId = getAgentCampId(agent);
   if (campId && isAgentCampActive(world, agent)) {
-    if (countAliveNemesesInCamp(world, agent.species, campId) >= NEMESIS_MAX_PER_CAMP) {
+    const campNemeses = countAliveNemesesInCamp(world, agent.species, campId);
+    const campLimit =
+      options?.organicMerit && world.time.year < 2 ? 1 : NEMESIS_MAX_PER_CAMP;
+    if (campNemeses >= campLimit) {
       return false;
     }
   }
@@ -565,7 +978,12 @@ export function recordNemesisDeed(
   deedText: string,
   rng: () => number,
   emitEvent?: NemesisEventEmitter,
-  options?: { notorietyDelta?: number; isKill?: boolean; isGuildEncounter?: boolean }
+  options?: {
+    notorietyDelta?: number;
+    isKill?: boolean;
+    isGuildEncounter?: boolean;
+    organicMerit?: boolean;
+  }
 ): boolean {
   if (!agent.alive || agent.lifeStage === 'child') return false;
   if (agent.species !== 'goblin' && agent.species !== 'bandit') return false;
@@ -584,7 +1002,7 @@ export function recordNemesisDeed(
   const gain = options?.notorietyDelta ?? baseNotoriety[deedKind];
 
   if (!agent.nemesis) {
-    if (!canPromoteToNemesis(world, agent)) return false;
+    if (!canPromoteToNemesis(world, agent, { organicMerit: options?.organicMerit })) return false;
 
     const strength = pickStrengthForDeed(agent, deedKind, rng);
     const weakness = pickWeaknessForAgent(agent, strength, rng);
@@ -795,6 +1213,8 @@ export function tryTriggerNemesisCheatedDeath(
   defender.nemesis.cheatedDeathUsed = true;
   defender.nemesis.hiddenUntilDay = world.time.totalDays + hideDays;
   defender.nemesis.deathDay = null;
+  // Montaria foge ao escapar da morte (sem cadáver extra)
+  checkAndTriggerMountDismount(defender, world, { force: true });
 
   // Encerra contratos ativos sem recompensa/penalidade ANTES de ocultar
   expireHuntQuestsOnNemesisEscape(world, defender, options?.emitEvent);
@@ -1313,8 +1733,419 @@ export function updateNemesisDaily(
     }
   }
 
+  // 2B. v0.41.5: Hierarquia Shadow of Mordor (Chefe + Rival interno, disputas não-letais e 2º Nêmesis Ano 2+)
+  updateCampHierarchyDaily(world, rng, emitEvent, onDefinitiveDeath);
+
+  // 2C. v0.41.5: Aquisição/recuperação diária de montarias Nêmesis (teto 1/acampamento)
+  for (const agent of world.agents) {
+    if (!agent.alive || !agent.nemesis) continue;
+    if (agent.species !== 'goblin' && agent.species !== 'bandit') continue;
+    tryAssignNemesisMount(world, agent, rng);
+  }
+
   // 3. Limpeza diária própria de Nêmesis mortos recentes (retém 12 dias, cap rígido de 6 mortos recentes)
   cleanupRecentDeadNemesesDaily(world);
+}
+
+/**
+ * Promove um combatente de facção a Nêmesis por mérito orgânico interno (rivalidade, raids ou saque),
+ * travando a ascensão de um 2º Nêmesis no mesmo acampamento para `world.time.year >= 2` (Opção A).
+ */
+export function tryPromoteOrganicMeritNemesis(
+  world: WorldState,
+  agent: Agent,
+  deedKind: NemesisDeedKind,
+  deedText: string,
+  rng: () => number,
+  emitEvent?: NemesisEventEmitter
+): boolean {
+  if (!canPromoteToNemesis(world, agent, { organicMerit: true })) return false;
+  return recordNemesisDeed(world, agent, deedKind, deedText, rng, emitEvent, {
+    organicMerit: true,
+  });
+}
+
+function getEligibleCampCombatants(
+  world: WorldState,
+  species: 'goblin' | 'bandit',
+  campId: string
+): Agent[] {
+  return world.agents.filter((a) => {
+    if (!a.alive || a.unconscious || a.lifeStage === 'child') return false;
+    if (a.species !== species) return false;
+    if (getAgentCampId(a) !== campId) return false;
+    if (isNemesisHidden(a, world)) return false;
+    if (species === 'goblin') {
+      if (a.goblinRole === 'shaman' || a.goblinRole === 'scavenger') return false;
+      if (a.goblinRaidState === 'raiding' || a.goblinRaidState === 'retreating') return false;
+    } else {
+      if (a.banditState === 'fighting' || a.banditState === 'retreating') return false;
+    }
+    return true;
+  });
+}
+
+function computeRivalCandidateScore(agent: Agent): number {
+  const personalityBonus =
+    agent.factionPersonality === 'ambitious'
+      ? 35
+      : agent.factionPersonality === 'bloodthirsty'
+        ? 20
+        : agent.factionPersonality === 'cunning'
+          ? 10
+          : -25;
+  return (
+    personalityBonus +
+    (agent.level ?? 1) * 10 +
+    (agent.nemesis?.notoriety ?? 0) * 1.2 +
+    (agent.xp ?? 0) * 0.08 +
+    agent.maxHp * 0.4
+  );
+}
+
+/**
+ * Seleciona ou valida o Rival interno de um acampamento (combatente adulto vivo, nunca Chefe/criança/xamã,
+ * priorizando `ambitious` e `bloodthirsty`).
+ */
+export function selectOrRefreshCampRival(
+  world: WorldState,
+  camp: GoblinCamp | BanditCamp,
+  species: 'goblin' | 'bandit'
+): Agent | null {
+  if (camp.state !== 'active') {
+    camp.rivalAgentId = null;
+    return null;
+  }
+  const leader = getCampLeader(world, species, camp.id);
+  const candidates = getEligibleCampCombatants(world, species, camp.id).filter(
+    (a) => !leader || a.id !== leader.id
+  );
+  if (candidates.length === 0) {
+    camp.rivalAgentId = null;
+    return null;
+  }
+
+  candidates.sort((a, b) => computeRivalCandidateScore(b) - computeRivalCandidateScore(a));
+  const best = candidates[0];
+
+  if (camp.rivalAgentId) {
+    const existing = candidates.find((c) => c.id === camp.rivalAgentId);
+    if (existing && computeRivalCandidateScore(best) <= computeRivalCandidateScore(existing) + 18) {
+      return existing;
+    }
+  }
+  camp.rivalAgentId = best.id;
+  return best;
+}
+
+export function getCampInternalDisputeCooldownDays(camp: Pick<GoblinCamp | BanditCamp, 'id'>): number {
+  let hash = 0;
+  for (let i = 0; i < camp.id.length; i++) {
+    hash = (hash * 31 + camp.id.charCodeAt(i)) | 0;
+  }
+  const span = INTERNAL_DISPUTE_MAX_COOLDOWN_DAYS - INTERNAL_DISPUTE_MIN_COOLDOWN_DAYS + 1;
+  return INTERNAL_DISPUTE_MIN_COOLDOWN_DAYS + (Math.abs(hash) % span);
+}
+
+export interface InternalCampDisputeResult {
+  executed: boolean;
+  reason?: string;
+  winner?: Agent;
+  loser?: Agent;
+  tookLeadership: boolean;
+  delegatedToNemesisDuel?: boolean;
+}
+
+/**
+ * Resolve uma disputa interna de respeito/XP entre o Rival e o Chefe do mesmo acampamento.
+ * - Não-letal por padrão (para em ~35% HP, sem genocídio interno).
+ * - Se ambos já forem Nêmesis, delega para `resolveNemesisLeadershipDuel`.
+ * - Só emite entrada na Crônica quando há troca real de liderança (zero spam em disputas comuns).
+ */
+export function resolveInternalCampDispute(
+  world: WorldState,
+  rival: Agent,
+  leader: Agent,
+  camp: GoblinCamp | BanditCamp,
+  rng: () => number,
+  emitEvent?: NemesisEventEmitter,
+  onDefinitiveDeath?: (dead: Agent, killer: Agent) => void,
+  options?: { ignoreCooldown?: boolean; ignorePopulationGuard?: boolean }
+): InternalCampDisputeResult {
+  if (camp.state !== 'active') {
+    return { executed: false, reason: 'inactive_camp', tookLeadership: false };
+  }
+  if (
+    !rival.alive ||
+    !leader.alive ||
+    rival.id === leader.id ||
+    rival.unconscious ||
+    leader.unconscious ||
+    isNemesisHidden(rival, world) ||
+    isNemesisHidden(leader, world)
+  ) {
+    return { executed: false, reason: 'invalid_combatants', tookLeadership: false };
+  }
+  if (rival.species !== leader.species || (rival.species !== 'goblin' && rival.species !== 'bandit')) {
+    return { executed: false, reason: 'species_mismatch', tookLeadership: false };
+  }
+  // Covarde nunca desafia o chefe sozinho
+  if (rival.factionPersonality === 'cowardly') {
+    return { executed: false, reason: 'cowardly_rival', tookLeadership: false };
+  }
+
+  const today = world.time.totalDays;
+  const cdDays = getCampInternalDisputeCooldownDays(camp);
+  if (
+    !options?.ignoreCooldown &&
+    camp.lastInternalDisputeDay != null &&
+    today - camp.lastInternalDisputeDay < cdDays
+  ) {
+    return { executed: false, reason: 'cooldown', tookLeadership: false };
+  }
+
+  const combatants = getEligibleCampCombatants(world, rival.species, camp.id);
+  const minCombatants =
+    rival.species === 'goblin' ? INTERNAL_DISPUTE_MIN_GOBLINS : INTERNAL_DISPUTE_MIN_BANDITS;
+  if (!options?.ignorePopulationGuard && combatants.length < minCombatants) {
+    return { executed: false, reason: 'low_population', tookLeadership: false };
+  }
+
+  if (
+    rival.hp < rival.maxHp * INTERNAL_DISPUTE_MIN_HP_RATIO ||
+    leader.hp < leader.maxHp * INTERNAL_DISPUTE_MIN_HP_RATIO
+  ) {
+    return { executed: false, reason: 'low_hp', tookLeadership: false };
+  }
+
+  camp.lastInternalDisputeDay = today;
+
+  // Duelo entre dois Nêmesis já promovidos segue o fluxo letal/Cheated Death existente
+  if (rival.nemesis && leader.nemesis) {
+    const duelRes = resolveNemesisLeadershipDuel(
+      world,
+      rival,
+      leader,
+      camp,
+      rng,
+      emitEvent,
+      onDefinitiveDeath
+    );
+    return {
+      executed: true,
+      winner: duelRes.winner,
+      loser: duelRes.loser,
+      tookLeadership: duelRes.winner.id === rival.id,
+      delegatedToNemesisDuel: true,
+    };
+  }
+
+  // Briga brutal não-letal: para assim que qualquer lado atingir ~35% HP
+  const rivalFloor = Math.max(4, Math.round(rival.maxHp * INTERNAL_DISPUTE_STOP_HP_RATIO));
+  const leaderFloor = Math.max(4, Math.round(leader.maxHp * INTERNAL_DISPUTE_STOP_HP_RATIO));
+
+  const strikeNonLethal = (atk: Agent, def: Agent, defFloor: number): boolean => {
+    const statMod = getStatModifier(atk.stats.vig);
+    const atkBonus = 2 + statMod + Math.floor(((atk.level ?? 1) - 1) / 2);
+    const targetAc = clampNemesisTargetAc(computeAgentArmorClass(def), 0);
+    const { armorBonus, shieldBonus } = getAgentEquipmentDefense(def);
+    const weaponTier = atk.equipment?.weaponTier ?? 'stone';
+    const damageDie = weaponTier === 'iron' ? 8 : weaponTier === 'stone' ? 6 : 4;
+    const roll = resolveAttackRoll(
+      {
+        attackBonus: atkBonus,
+        damageDie,
+        damageBonus: Math.max(0, statMod),
+        targetAc,
+        targetArmorAndShield: armorBonus + shieldBonus,
+        targetAgiMod: getStatModifier(def.stats.agi),
+      },
+      rng
+    );
+    if (roll.outcome !== 'hit' && roll.outcome !== 'crit') return false;
+    const dr = getAgentDamageReduction(def);
+    const dmg = Math.max(1, roll.damage - dr);
+    const nextHp = Math.max(defFloor, def.hp - dmg);
+    def.hp = nextHp;
+    syncAgentHealthPct(def);
+    return def.hp <= defFloor;
+  };
+
+  let winner: Agent | null = null;
+  let loser: Agent | null = null;
+  for (let round = 0; round < 10; round++) {
+    if (strikeNonLethal(rival, leader, leaderFloor)) {
+      winner = rival;
+      loser = leader;
+      break;
+    }
+    if (strikeNonLethal(leader, rival, rivalFloor)) {
+      winner = leader;
+      loser = rival;
+      break;
+    }
+  }
+
+  if (!winner || !loser) {
+    const rivalRatio = rival.hp / Math.max(1, rival.maxHp);
+    const leaderRatio = leader.hp / Math.max(1, leader.maxHp);
+    if (rivalRatio > leaderRatio) {
+      winner = rival;
+      loser = leader;
+    } else {
+      winner = leader;
+      loser = rival;
+    }
+  }
+
+  // Garantia estrita de não-letalidade
+  winner.alive = true;
+  loser.alive = true;
+  winner.hp = Math.max(winner.id === rival.id ? rivalFloor : leaderFloor, winner.hp);
+  loser.hp = Math.max(loser.id === rival.id ? rivalFloor : leaderFloor, loser.hp);
+  syncAgentHealthPct(winner);
+  syncAgentHealthPct(loser);
+
+  // XP de disputa interna para ambos (vencedor ganha mais respeito/XP)
+  grantCharacterXp(winner, 24, world);
+  grantCharacterXp(loser, 10, world);
+  if (winner.nemesis) {
+    winner.nemesis.notoriety = Math.min(200, winner.nemesis.notoriety + 10);
+    winner.nemesis.rank = computeNemesisRank(winner.nemesis.notoriety, winner.nemesis.scarred);
+  }
+
+  const winnerRatio = winner.hp / Math.max(1, winner.maxHp);
+  const loserRatio = loser.hp / Math.max(1, loser.maxHp);
+  const clearMargin = winnerRatio - loserRatio >= 0.12;
+  const strongDrivenRival =
+    getFighterDuelScore(rival) >= getFighterDuelScore(leader) &&
+    (rival.factionPersonality === 'ambitious' || rival.factionPersonality === 'bloodthirsty');
+  const tookLeadership = winner.id === rival.id && (clearMargin || strongDrivenRival);
+
+  if (tookLeadership) {
+    if (rival.species === 'goblin') {
+      rival.goblinRole = 'hobgoblin';
+      rival.goblinRelicAscended = false;
+      rival.actionLabel = 'Tomou a liderança do acampamento';
+      if (leader.nemesis) {
+        // Ex-chefe Nêmesis foge como foragido para manter 1 único líder
+        leader.goblinCampId = undefined;
+        leader.villageId = '';
+        leader.homeId = null;
+        leader.goblinRole = 'warrior';
+        leader.nemesis.fugitive = true;
+        leader.nemesis.lastCampName = camp.name;
+        camp.rivalAgentId = null;
+      } else {
+        leader.goblinRole = 'warrior';
+        leader.actionLabel = 'Rebaixado após disputa';
+        camp.rivalAgentId = leader.id;
+      }
+    } else {
+      rival.banditRole = 'leader';
+      rival.actionLabel = 'Tomou o comando do bando';
+      if (leader.nemesis) {
+        leader.banditCampId = undefined;
+        leader.villageId = '';
+        leader.homeId = null;
+        leader.banditRole = 'raider';
+        leader.nemesis.fugitive = true;
+        leader.nemesis.lastCampName = camp.name;
+        camp.rivalAgentId = null;
+      } else {
+        leader.banditRole = 'raider';
+        leader.actionLabel = 'Rebaixado após disputa';
+        camp.rivalAgentId = leader.id;
+      }
+    }
+
+    // Crônica apenas quando há troca efetiva de liderança
+    emitEvent?.(
+      'raid',
+      `Troca de liderança no ${camp.name}: ${getNemesisDisplayName(rival)} derrubou ${leader.name} na disputa interna e assumiu o comando!`,
+      { agentId: rival.id, x: camp.centerX, y: camp.centerY }
+    );
+
+    // Oportunidade orgânica de ascensão a Nêmesis (2º Nêmesis no acampamento travado para Ano 2+)
+    tryPromoteOrganicMeritNemesis(
+      world,
+      rival,
+      'duel_victory',
+      `Tomou a liderança do ${camp.name} ao derrotar ${leader.name}`,
+      rng,
+      emitEvent
+    );
+  } else {
+    // Disputa sem troca de liderança: zero spam na Crônica, apenas balão/actionLabel local
+    winner.actionLabel = 'Impôs respeito no acampamento';
+    winner.speech = {
+      text: winner.id === leader.id ? 'Ainda mando aqui!' : 'Da próxima vez o comando é meu!',
+      timer: 2.8,
+      priority: 5,
+    };
+    loser.actionLabel = 'Recuando da disputa';
+    loser.speech = {
+      text: 'Recuando por ora...',
+      timer: 2.4,
+      priority: 4,
+    };
+  }
+
+  return { executed: true, winner, loser, tookLeadership };
+}
+
+/**
+ * Atualiza diariamente a hierarquia Chefe + Rival interno em todos os acampamentos ativos
+ * (goblins e bandidos) e avalia promoção orgânica por mérito de saque no Ano 2+.
+ */
+export function updateCampHierarchyDaily(
+  world: WorldState,
+  rng: () => number,
+  emitEvent?: NemesisEventEmitter,
+  onDefinitiveDeath?: (dead: Agent, killer: Agent) => void
+): void {
+  const processCamp = (camp: GoblinCamp | BanditCamp, species: 'goblin' | 'bandit') => {
+    if (camp.state !== 'active') return;
+    const leader = getCampLeader(world, species, camp.id);
+    const rival = selectOrRefreshCampRival(world, camp, species);
+
+    if (leader && rival && rival.factionPersonality !== 'cowardly') {
+      const eagerness =
+        rival.factionPersonality === 'ambitious'
+          ? 0.52
+          : rival.factionPersonality === 'bloodthirsty'
+            ? 0.42
+            : 0.24;
+      if (rng() < eagerness) {
+        resolveInternalCampDispute(world, rival, leader, camp, rng, emitEvent, onDefinitiveDeath);
+      }
+    }
+
+    // Promoção orgânica por mérito de saque/raids (Ano 2+ para o 2º Nêmesis do acampamento)
+    if (world.time.year >= 2 && camp.plunder >= 35) {
+      const meritCandidates = getEligibleCampCombatants(world, species, camp.id)
+        .filter((a) => !a.nemesis && (a.level >= 2 || a.factionPersonality === 'ambitious'))
+        .sort((a, b) => computeRivalCandidateScore(b) - computeRivalCandidateScore(a));
+      const topMerit = meritCandidates[0];
+      if (topMerit && rng() < 0.22) {
+        tryPromoteOrganicMeritNemesis(
+          world,
+          topMerit,
+          species === 'goblin' ? 'raid_success' : 'caravan_raid',
+          `Ganhou fama pelos saques do ${camp.name}`,
+          rng,
+          emitEvent
+        );
+      }
+    }
+  };
+
+  for (const camp of world.goblinCamps ?? []) {
+    processCamp(camp, 'goblin');
+  }
+  for (const camp of world.banditCamps ?? []) {
+    processCamp(camp, 'bandit');
+  }
 }
 
 export function getProtectedRecentDeadNemesisIds(world: WorldState): Set<string> {

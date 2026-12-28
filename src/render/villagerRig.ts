@@ -2057,6 +2057,8 @@ export interface VillagerRigDrawParams {
   hitFlashAlpha?: number;
   /** Força mochila de mercador nas costas (ex.: viajante da caravana) */
   isMerchantCaravan?: boolean;
+  /** Postura montada na sela (`RIDER_SOCKET`): trava pernas nos estribos sem passo de caminhada */
+  isMounted?: boolean;
 }
 
 const FALLBACK_MOTION: ProceduralMotion = {
@@ -2100,6 +2102,7 @@ export function drawVillagerRig(
     bodyLanguage,
     hitFlashAlpha = 0,
     isMerchantCaravan = false,
+    isMounted = false,
   } = params;
 
   const { bodySheetKey, headSheetKey, femaleHeadKey, armorSheetKey } =
@@ -2193,18 +2196,21 @@ export function drawVillagerRig(
   }
   const pose = agent ? stepInterpolatedRigPose(agent.id, targetPose, animTime) : targetPose;
 
-  const hipSwingFront = pose.hipFront;
-  const hipSwingBack = pose.hipBack;
-  const kneeBendFront = pose.kneeFront;
-  const kneeBendBack = pose.kneeBack;
+  const mountedPosture = isMounted && !isUnconscious;
+  const hipSwingFront = mountedPosture ? -0.58 : pose.hipFront;
+  const hipSwingBack = mountedPosture ? -0.44 : pose.hipBack;
+  const kneeBendFront = mountedPosture ? 0.72 : pose.kneeFront;
+  const kneeBendBack = mountedPosture ? 0.62 : pose.kneeBack;
   const shoulderBackAngle = pose.shoulderBack;
   const forearmBackAngle = pose.forearmBack;
   const shoulderFrontAngle = pose.shoulderFront;
   const forearmFrontAngle = pose.forearmFront;
   const torsoTilt = pose.torsoTilt;
 
-  const hipY = -RIG_TEMPLATE_HUMANOID.hipHeightPx * pxScale + pose.torsoBobPx * pxScale;
-  const torsoLungeX = pose.torsoLungePx * pxScale;
+  const hipY = mountedPosture
+    ? -RIG_TEMPLATE_HUMANOID.hipHeightPx * pxScale * 0.78 + pose.torsoBobPx * pxScale * 0.25
+    : -RIG_TEMPLATE_HUMANOID.hipHeightPx * pxScale + pose.torsoBobPx * pxScale;
+  const torsoLungeX = (mountedPosture ? pose.torsoLungePx * 0.45 : pose.torsoLungePx) * pxScale;
 
   const hipBackOff = socketOffsetFromPivot(parts.torso, sockets.HIP_BACK_SOCKET, pxScale);
   const hipFrontOff = socketOffsetFromPivot(parts.torso, sockets.HIP_FRONT_SOCKET, pxScale);

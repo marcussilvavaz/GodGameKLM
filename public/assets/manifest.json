@@ -52,6 +52,8 @@
     "pheasant_rigsheet": "/assets/characters/pheasant_rigsheet.webp",
     "bear_rigsheet": "/assets/characters/bear_rigsheet.webp",
     "goat_rigsheet": "/assets/characters/goat_rigsheet.webp",
-    "elk_rigsheet": "/assets/characters/elk_rigsheet.webp"
+    "elk_rigsheet": "/assets/characters/elk_rigsheet.webp",
+    "mount_warg_rigsheet": "/assets/characters/mount_warg_rigsheet.webp",
+    "mount_warhorse_rigsheet": "/assets/characters/mount_warhorse_rigsheet.webp"
   }
 }

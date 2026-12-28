@@ -722,6 +722,8 @@ export interface Agent {
   /** Lista visível enxuta (teto de ~4 traços totais, sincronizada para compatibilidade) */
   traits: string[];
   personality: BasePersonality;
+  /** v0.41.5: Personalidade tática esparsa (apenas goblin/bandit; omitida em humanos -> 0 bytes) */
+  factionPersonality?: FactionPersonality;
   innateTraits: InnateTrait[];
   acquiredTraits: AcquiredTrait[];
 
@@ -1647,6 +1649,12 @@ export interface GoblinCamp {
   lastHobgoblinDeathTime?: number | null;
   /** v0.40.8: Acampamento âncora mínimo criado por invocação divina de 1 goblin (sem extras) */
   isDivineAnchor?: boolean;
+  /** v0.41.4: Último dia em que houve canibalismo de desespero (cooldown 4d + bloqueio de recrutamento 6d; omitido quando ausente) */
+  lastCannibalismDay?: number;
+  /** v0.41.5: Rival interno do acampamento (hierarquia Shadow of Mordor; omitido quando ausente) */
+  rivalAgentId?: string | null;
+  /** v0.41.5: Último dia de disputa interna entre Chefe e Rival (cooldown 6–8d; omitido quando ausente) */
+  lastInternalDisputeDay?: number;
 }
 
 export interface GoblinRaidState {
@@ -1688,7 +1696,13 @@ export interface BanditCamp {
   isDivineAnchor?: boolean;
   /** v0.41.0: Dia da morte do último Capitão Bandido (cooldown de 2 dias para sucessão) */
   lastLeaderDeathDay?: number | null;
+  /** v0.41.5: Rival interno do bando (hierarquia Shadow of Mordor; omitido quando ausente) */
+  rivalAgentId?: string | null;
+  /** v0.41.5: Último dia de disputa interna entre Chefe e Rival (cooldown 6–8d; omitido quando ausente) */
+  lastInternalDisputeDay?: number;
 }
+
+export type FactionPersonality = 'cowardly' | 'ambitious' | 'bloodthirsty' | 'cunning';
 
 export type NemesisStrengthId =
   | 'bloodthirsty'
@@ -1705,6 +1719,8 @@ export type NemesisWeaknessId =
   | 'cowardly_alone'
   | 'brittle_guard'
   | 'reckless';
+
+export type NemesisMountKind = 'warg' | 'warhorse';
 
 export interface NemesisDeed {
   day: number;
@@ -1737,6 +1753,8 @@ export interface NemesisProfile {
   deathDay?: number | null;
   /** Trava persistida de idempotência: recompensas de abate real disparam no máximo 1 vez */
   rewardGranted?: boolean;
+  /** Montaria Nêmesis opcional e esparsa (omitida quando desmontado; goblin='warg', bandit='warhorse') */
+  mountKind?: NemesisMountKind;
   /** Histórico compacto (máx. 5 feitos) */
   deeds: NemesisDeed[];
 }

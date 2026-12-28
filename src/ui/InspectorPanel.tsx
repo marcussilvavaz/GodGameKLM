@@ -53,6 +53,8 @@ import { isSacredProphet, LOST_GOD_STATUE_CATALOG } from '../simulation/lostGod'
 import {
   NEMESIS_STRENGTH_CATALOG,
   NEMESIS_WEAKNESS_CATALOG,
+  getFactionPersonalityLabel,
+  getValidNemesisMountKind,
   isNemesisHidden,
 } from '../simulation/nemesis';
 import type { WhisperPowerId } from '../simulation/divinePowers';
@@ -868,7 +870,16 @@ export function InspectorPanel({
                 </div>
                 <p className="mt-0.5 truncate text-[11px] text-[#6B5A49] tabular-nums">
                   {Math.floor(agent.age)} anos · {LIFE_STAGE_LABEL[agent.lifeStage]} ·{' '}
-                  <span className="font-semibold text-[#3C2F26]">{agent.personality}</span>
+                  {agent.species === 'goblin' || agent.species === 'bandit' ? (
+                    <span
+                      className="font-semibold text-[#3C2F26]"
+                      data-testid="inspector-faction-personality"
+                    >
+                      Temperamento: {getFactionPersonalityLabel(agent.factionPersonality)}
+                    </span>
+                  ) : (
+                    <span className="font-semibold text-[#3C2F26]">{agent.personality}</span>
+                  )}
                 </p>
                 <p
                   className={`mt-0.5 truncate text-[11px] font-semibold ${
@@ -1052,6 +1063,17 @@ export function InspectorPanel({
                       </span>{' '}
                       {NEMESIS_WEAKNESS_CATALOG[agent.nemesis.weakness].shortDesc}
                     </div>
+                    {getValidNemesisMountKind(agent) && (
+                      <div
+                        className="rounded border border-[#D4C3A3] bg-[#F5ECD9] px-2 py-1 text-[#5A3E1B]"
+                        data-testid="inspector-nemesis-mount"
+                      >
+                        <span className="font-bold">Montaria:</span>{' '}
+                        {getValidNemesisMountKind(agent) === 'warg'
+                          ? 'Warg de Guerra (+20% vel., investida, RD +1)'
+                          : 'Cavalo de Guerra (+20% vel., investida, RD +1)'}
+                      </div>
+                    )}
                   </div>
                   {agent.nemesis.deeds.length > 0 && (
                     <div className="border-t border-[#E6D3C3] pt-1 space-y-0.5">

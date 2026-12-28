@@ -342,7 +342,10 @@ export type SpriteKey =
   | 'pheasant_rigsheet'
   | 'bear_rigsheet'
   | 'goat_rigsheet'
-  | 'elk_rigsheet';
+  | 'elk_rigsheet'
+  // v0.41.5 — Corte 2 (Passo A): 2 rigsheets de montarias Nêmesis (lazy, 302/320)
+  | 'mount_warg_rigsheet'
+  | 'mount_warhorse_rigsheet';
 
 export type ForageVisualPhase = 'full' | 'half' | 'empty';
 
@@ -696,6 +699,9 @@ export const LAZY_SPRITE_FALLBACK_PATHS: Partial<Record<SpriteKey, string>> = {
   bear_rigsheet: '/assets/characters/bear_rigsheet.webp',
   goat_rigsheet: '/assets/characters/goat_rigsheet.webp',
   elk_rigsheet: '/assets/characters/elk_rigsheet.webp',
+  // v0.41.5 — Corte 2 (Passo A): Montarias Nêmesis (lazy, 302/320; fora de INTERIOR_HOLE_SPRITES)
+  mount_warg_rigsheet: '/assets/characters/mount_warg_rigsheet.webp',
+  mount_warhorse_rigsheet: '/assets/characters/mount_warhorse_rigsheet.webp',
 };
 
 /**

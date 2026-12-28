@@ -179,6 +179,9 @@ import {
   NEMESIS_MAX_DEEDS,
   NEMESIS_STRENGTH_IDS,
   NEMESIS_WEAKNESS_IDS,
+  inferLegacyFactionPersonality,
+  sanitizeFactionPersonality,
+  sanitizeNemesisMountKind,
 } from '../simulation/nemesis';
 import type { DecorProp } from '../types/world';
 
@@ -508,6 +511,7 @@ export function sanitizeWorldForSave(
       relentlessEnduranceUsed: rawRelentlessEnduranceUsed,
       goblinDisorderTimer: rawGoblinDisorderTimer,
       nemesis: rawNemesis,
+      factionPersonality: rawFactionPersonality,
       ...cleanAgent
     } = agent;
     const normalizedSpecies: AgentSpecies =
@@ -532,7 +536,11 @@ export function sanitizeWorldForSave(
         : undefined;
     const sanitizedNemesis =
       (normalizedSpecies === 'goblin' || normalizedSpecies === 'bandit') && rawNemesis
-        ? sanitizeNemesisProfile(rawNemesis)
+        ? sanitizeNemesisProfile(rawNemesis, normalizedSpecies)
+        : undefined;
+    const sanitizedFactionPersonality =
+      normalizedSpecies === 'goblin' || normalizedSpecies === 'bandit'
+        ? sanitizeFactionPersonality(rawFactionPersonality, normalizedSpecies)
         : undefined;
     const sanitizeDiaryList = (entries: Agent['diary']) =>
       entries.map((d) => ({
@@ -569,6 +577,7 @@ export function sanitizeWorldForSave(
           ? { goblinDisorderTimer: sanitizedGoblinDisorderTimer }
           : {}),
         ...(sanitizedNemesis ? { nemesis: sanitizedNemesis } : {}),
+        ...(sanitizedFactionPersonality ? { factionPersonality: sanitizedFactionPersonality } : {}),
         activeCamp: null,
         condition: null,
         councilRole: null,
@@ -742,6 +751,7 @@ export function sanitizeWorldForSave(
           : undefined,
       lootDroppedOnDeath: cleanAgent.lootDroppedOnDeath === true ? true : undefined,
       ...(sanitizedNemesis ? { nemesis: sanitizedNemesis } : {}),
+      ...(sanitizedFactionPersonality ? { factionPersonality: sanitizedFactionPersonality } : {}),
     };
     return savedAgent;
   });
@@ -1199,11 +1209,47 @@ export function sanitizeWorldForSave(
       })
     : world.guildParties;
 
+  const sanitizedGoblinCamps = Array.isArray(world.goblinCamps)
+    ? world.goblinCamps.map((c) => {
+        const { rivalAgentId: rawRivalId, lastInternalDisputeDay: rawDisputeDay, ...rest } = c;
+        const cleanRivalId =
+          typeof rawRivalId === 'string' && rawRivalId.trim().length > 0
+            ? rawRivalId.trim()
+            : undefined;
+        return {
+          ...rest,
+          ...(cleanRivalId ? { rivalAgentId: cleanRivalId } : {}),
+          ...(isFiniteNumber(rawDisputeDay) && rawDisputeDay >= 0
+            ? { lastInternalDisputeDay: Math.floor(rawDisputeDay) }
+            : {}),
+        };
+      })
+    : world.goblinCamps;
+
+  const sanitizedBanditCamps = Array.isArray(world.banditCamps)
+    ? world.banditCamps.map((c) => {
+        const { rivalAgentId: rawRivalId, lastInternalDisputeDay: rawDisputeDay, ...rest } = c;
+        const cleanRivalId =
+          typeof rawRivalId === 'string' && rawRivalId.trim().length > 0
+            ? rawRivalId.trim()
+            : undefined;
+        return {
+          ...rest,
+          ...(cleanRivalId ? { rivalAgentId: cleanRivalId } : {}),
+          ...(isFiniteNumber(rawDisputeDay) && rawDisputeDay >= 0
+            ? { lastInternalDisputeDay: Math.floor(rawDisputeDay) }
+            : {}),
+        };
+      })
+    : world.banditCamps;
+
   return {
     ...worldWithoutRules,
     villages: sanitizedVillages,
     clans: sanitizedClans,
     structures: sanitizedStructures,
+    goblinCamps: sanitizedGoblinCamps,
+    ...(sanitizedBanditCamps !== undefined ? { banditCamps: sanitizedBanditCamps } : {}),
     merchantCaravan: sanitizedMerchantCaravan,
     lootPouches: sanitizedLootPouches,
     ...(sanitizedGuildParties !== undefined ? { guildParties: sanitizedGuildParties } : {}),
@@ -1375,7 +1421,10 @@ function sanitizeStoredRelicsArray(raw: unknown): SpecialItem[] | undefined {
 const VALID_NEMESIS_STRENGTHS = new Set<string>(NEMESIS_STRENGTH_IDS);
 const VALID_NEMESIS_WEAKNESSES = new Set<string>(NEMESIS_WEAKNESS_IDS);
 
-function sanitizeNemesisProfile(raw: unknown): NemesisProfile | undefined {
+function sanitizeNemesisProfile(
+  raw: unknown,
+  species?: Agent['species']
+): NemesisProfile | undefined {
   if (!isRecord(raw)) return undefined;
   const strength =
     typeof raw.strength === 'string' && VALID_NEMESIS_STRENGTHS.has(raw.strength)
@@ -1413,6 +1462,7 @@ function sanitizeNemesisProfile(raw: unknown): NemesisProfile | undefined {
         .filter((d): d is NemesisDeed => d !== null)
         .slice(-NEMESIS_MAX_DEEDS)
     : [];
+  const mountKind = species ? sanitizeNemesisMountKind(raw.mountKind, species) : undefined;
   return {
     rank,
     epithet,
@@ -1433,6 +1483,7 @@ function sanitizeNemesisProfile(raw: unknown): NemesisProfile | undefined {
     ...(typeof raw.lastCampName === 'string' && raw.lastCampName.trim().length > 0
       ? { lastCampName: raw.lastCampName.trim().slice(0, 60) }
       : {}),
+    ...(mountKind ? { mountKind } : {}),
   };
 }
 
@@ -2064,7 +2115,18 @@ function normalizeAgent(
   const normalizedStoredValuables = sanitizeValuableCraftedItemsArray(raw.storedValuableItems);
   const normalizedStoredRelics = sanitizeStoredRelicsArray(raw.storedRelics);
   const normalizedNemesis =
-    species === 'goblin' || species === 'bandit' ? sanitizeNemesisProfile(raw.nemesis) : undefined;
+    species === 'goblin' || species === 'bandit'
+      ? sanitizeNemesisProfile(raw.nemesis, species)
+      : undefined;
+  const normalizedFactionPersonality =
+    species === 'goblin' || species === 'bandit'
+      ? sanitizeFactionPersonality(raw.factionPersonality, species) ??
+        inferLegacyFactionPersonality(
+          cleanBase.id,
+          species,
+          species === 'goblin' ? goblinRole : banditRole
+        )
+      : undefined;
   const normalizedLastAttackerId =
     typeof raw.lastAttackerId === 'string' && raw.lastAttackerId.trim().length > 0
       ? raw.lastAttackerId.trim()
@@ -2107,6 +2169,7 @@ function normalizeAgent(
       ...(normalizedNemesisKills ? { nemesisKills: normalizedNemesisKills } : {}),
       ...(raw.lootDroppedOnDeath === true ? { lootDroppedOnDeath: true } : {}),
       ...(normalizedNemesis ? { nemesis: normalizedNemesis } : {}),
+      ...(normalizedFactionPersonality ? { factionPersonality: normalizedFactionPersonality } : {}),
       ...(normalizedDiplomaticMission ? { diplomaticMission: normalizedDiplomaticMission } : {}),
       ...(normalizedVendettaMission ? { vendettaMission: normalizedVendettaMission } : {}),
       gender,
@@ -4383,19 +4446,38 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             }
             return true;
           })
-          .map((c) => ({
-            ...c,
-            centerX: c.centerX + shiftX,
-            centerY: c.centerY + shiftY,
-            lastHobgoblinDeathDay: isFiniteNumber(c.lastHobgoblinDeathDay)
-              ? Math.floor(c.lastHobgoblinDeathDay)
-              : null,
-            lastHobgoblinDeathTime:
-              isFiniteNumber(c.lastHobgoblinDeathTime) && c.lastHobgoblinDeathTime >= 0
-                ? c.lastHobgoblinDeathTime
+          .map((c) => {
+            const {
+              lastCannibalismDay: rawCannibalismDay,
+              rivalAgentId: rawRivalId,
+              lastInternalDisputeDay: rawDisputeDay,
+              ...restCamp
+            } = c;
+            const cleanRivalId =
+              typeof rawRivalId === 'string' && rawRivalId.trim().length > 0
+                ? rawRivalId.trim()
+                : undefined;
+            return {
+              ...restCamp,
+              centerX: c.centerX + shiftX,
+              centerY: c.centerY + shiftY,
+              lastHobgoblinDeathDay: isFiniteNumber(c.lastHobgoblinDeathDay)
+                ? Math.floor(c.lastHobgoblinDeathDay)
                 : null,
-            ...(c.isDivineAnchor === true ? { isDivineAnchor: true } : {}),
-          }))
+              lastHobgoblinDeathTime:
+                isFiniteNumber(c.lastHobgoblinDeathTime) && c.lastHobgoblinDeathTime >= 0
+                  ? c.lastHobgoblinDeathTime
+                  : null,
+              ...(c.isDivineAnchor === true ? { isDivineAnchor: true } : {}),
+              ...(isFiniteNumber(rawCannibalismDay) && rawCannibalismDay >= 0
+                ? { lastCannibalismDay: Math.floor(rawCannibalismDay) }
+                : {}),
+              ...(cleanRivalId ? { rivalAgentId: cleanRivalId } : {}),
+              ...(isFiniteNumber(rawDisputeDay) && rawDisputeDay >= 0
+                ? { lastInternalDisputeDay: Math.floor(rawDisputeDay) }
+                : {}),
+            };
+          })
       : ((migrated = true), []),
     banditCamps: Array.isArray(rawWorld.banditCamps)
       ? (rawWorld.banditCamps as unknown[])
@@ -4411,15 +4493,34 @@ function validateAndMigrateWorld(rawWorld: unknown): {
             }
             return true;
           })
-          .map((c) => ({
-            ...c,
-            centerX: c.centerX + shiftX,
-            centerY: c.centerY + shiftY,
-            ...(c.isDivineAnchor === true ? { isDivineAnchor: true } : {}),
-            ...(isFiniteNumber(c.lastLeaderDeathDay)
-              ? { lastLeaderDeathDay: Math.floor(c.lastLeaderDeathDay) }
-              : {}),
-          }))
+          .map((c) => {
+            const {
+              lastMigrationDay: rawMigrationDay,
+              rivalAgentId: rawRivalId,
+              lastInternalDisputeDay: rawDisputeDay,
+              ...restBanditCamp
+            } = c;
+            const cleanRivalId =
+              typeof rawRivalId === 'string' && rawRivalId.trim().length > 0
+                ? rawRivalId.trim()
+                : undefined;
+            return {
+              ...restBanditCamp,
+              centerX: c.centerX + shiftX,
+              centerY: c.centerY + shiftY,
+              ...(c.isDivineAnchor === true ? { isDivineAnchor: true } : {}),
+              ...(isFiniteNumber(c.lastLeaderDeathDay)
+                ? { lastLeaderDeathDay: Math.floor(c.lastLeaderDeathDay) }
+                : {}),
+              ...(isFiniteNumber(rawMigrationDay) && rawMigrationDay >= 0
+                ? { lastMigrationDay: Math.floor(rawMigrationDay) }
+                : {}),
+              ...(cleanRivalId ? { rivalAgentId: cleanRivalId } : {}),
+              ...(isFiniteNumber(rawDisputeDay) && rawDisputeDay >= 0
+                ? { lastInternalDisputeDay: Math.floor(rawDisputeDay) }
+                : {}),
+            };
+          })
       : [],
     ...(isFiniteNumber(rawWorld.lastBanditRespawnDay)
       ? { lastBanditRespawnDay: Math.floor(rawWorld.lastBanditRespawnDay) }

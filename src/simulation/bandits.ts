@@ -45,9 +45,12 @@ import {
 } from './combat';
 import { resolveAgentVsAgentAttack } from './goblins';
 import {
+  getFactionRetreatHpRatio,
   getNemesisSpeedMultiplier,
   isNemesisHidden,
   recordNemesisDeed,
+  rollFactionPersonality,
+  shouldFactionPersonalityRetreat,
   shouldNemesisRetreatEarly,
 } from './nemesis';
 import { updateVillageProfessions } from './professions';
@@ -74,6 +77,43 @@ export const BANDIT_ARCHER_RANGE = 165;
 export const BANDIT_EXTORT_TOLL_BASE = 8;
 export const BANDIT_EXTORT_WINDOW_SEC = 4.0;
 export const BANDIT_STALEMATE_RETREAT_SEC = 10.0;
+
+/** v0.41.4: Geografia equilibrada e relocação determinística de bandidos no 7x7 */
+export const BANDIT_CAMP_MIN_INTER_CAMP_DIST_7X7 = 1800;
+export const BANDIT_RELOCATE_MIN_DAYS = 24;
+export const BANDIT_RELOCATE_MAX_DAYS = 36;
+export const BANDIT_RELOCATE_SCARCITY_MIN_DAYS = 14;
+export const BANDIT_RELOCATE_WITNESS_RADIUS = 750;
+
+export function getBanditCampRelocationIntervalDays(
+  camp: Pick<BanditCamp, 'id' | 'lastMigrationDay' | 'foundedDay'>
+): number {
+  const anchor = camp.lastMigrationDay ?? camp.foundedDay ?? 0;
+  let hash = 2166136261 >>> 0;
+  const key = `${camp.id}:${anchor}`;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  const span = BANDIT_RELOCATE_MAX_DAYS - BANDIT_RELOCATE_MIN_DAYS + 1;
+  return BANDIT_RELOCATE_MIN_DAYS + (hash % span);
+}
+
+export function hasNonBanditNearPoint(
+  world: WorldState,
+  x: number,
+  y: number,
+  radius = BANDIT_RELOCATE_WITNESS_RADIUS
+): boolean {
+  const radiusSq = radius * radius;
+  for (const a of world.agents) {
+    if (!a.alive || a.species === 'bandit' || a.inDungeonId) continue;
+    const dx = a.x - x;
+    const dy = a.y - y;
+    if (dx * dx + dy * dy <= radiusSq) return true;
+  }
+  return false;
+}
 
 interface BanditExtortSession {
   targetId: string;
@@ -168,38 +208,134 @@ function getNearestVillageDist(world: WorldState, x: number, y: number): number 
 
 export function findDryBanditCampSite(
   world: WorldState,
-  rng: () => number
+  rng: () => number,
+  options?: {
+    avoidChunk?: { col: number; row: number } | null;
+    excludeCampId?: string;
+    requireNoWitnessRadius?: number;
+  }
 ): { x: number; y: number; col: number; row: number; biomeTheme: BanditCamp['biomeTheme'] } | null {
   const { cols, rows } = getMapGridDims(world.map);
   const centerChunk = getCenterChunk(world.map);
-  const peripheralChunks: [number, number][] =
-    cols === 3 && rows === 3
-      ? PERIPHERAL_CHUNKS
-      : (() => {
-          const list: [number, number][] = [];
-          for (let r = 0; r < rows; r++) {
-            for (let c = 0; c < cols; c++) {
-              if (c === centerChunk.col && r === centerChunk.row) continue;
-              list.push([c, r]);
+  const is7x7 = cols >= 7 && rows >= 7;
+  const hasVillages = world.villages.length > 0;
+  const avoidChunk = options?.avoidChunk ?? null;
+  const excludeCampId = options?.excludeCampId;
+  const requireNoWitnessRadius = options?.requireNoWitnessRadius ?? 0;
+  const otherBanditCamps = (world.banditCamps ?? []).filter(
+    (c) => c.state === 'active' && c.id !== excludeCampId
+  );
+  const interCampMinDist = is7x7 ? BANDIT_CAMP_MIN_INTER_CAMP_DIST_7X7 : 620;
+
+  let orderedChunks: [number, number][];
+  if (cols === 3 && rows === 3) {
+    const base = avoidChunk
+      ? PERIPHERAL_CHUNKS.filter(([c, r]) => !(c === avoidChunk.col && r === avoidChunk.row))
+      : [...PERIPHERAL_CHUNKS];
+    const startOffset = Math.floor(rng() * Math.max(1, base.length));
+    orderedChunks = [...base.slice(startOffset), ...base.slice(0, startOffset)];
+    if (avoidChunk) orderedChunks.push([avoidChunk.col, avoidChunk.row]);
+  } else {
+    const villageBanditPressure = new Map<string, number>();
+    for (const v of world.villages) {
+      villageBanditPressure.set(v.id, 0);
+    }
+    if (hasVillages) {
+      for (const camp of otherBanditCamps) {
+        let nearestV = world.villages[0];
+        let bestD = Infinity;
+        for (const v of world.villages) {
+          const d = Math.hypot(camp.centerX - v.centerX, camp.centerY - v.centerY);
+          if (d < bestD) {
+            bestD = d;
+            nearestV = v;
+          }
+        }
+        villageBanditPressure.set(
+          nearestV.id,
+          (villageBanditPressure.get(nearestV.id) ?? 0) + 1
+        );
+      }
+    }
+
+    const villageChunkKeys = new Set(
+      world.villages.map(
+        (v) => `${Math.floor(v.centerX / CHUNK_WIDTH)},${Math.floor(v.centerY / CHUNK_HEIGHT)}`
+      )
+    );
+
+    const scored: Array<{ col: number; row: number; score: number }> = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (c === centerChunk.col && r === centerChunk.row) continue;
+        if (villageChunkKeys.has(`${c},${r}`)) continue;
+        const cx = (c + 0.5) * CHUNK_WIDTH;
+        const cy = (r + 0.5) * CHUNK_HEIGHT;
+        let score = rng() * 1.5;
+        if (hasVillages) {
+          let nearestV = world.villages[0];
+          let bestD = Infinity;
+          for (const v of world.villages) {
+            const d = Math.hypot(cx - v.centerX, cy - v.centerY);
+            if (d < bestD) {
+              bestD = d;
+              nearestV = v;
             }
           }
-          return list;
-        })();
+          const pressure = villageBanditPressure.get(nearestV.id) ?? 0;
+          score += pressure * 6;
+          const nearRoad = isPointNearTradeRoad(cx, cy, world.map.tradeRoad, 1100);
+          if (bestD >= 1000 && bestD <= 2800) {
+            score += nearRoad ? -1.5 : 0;
+          } else if (bestD <= 3600) {
+            score += nearRoad ? 0.5 : 2.0;
+          } else {
+            score += 6.0;
+          }
+        }
+        if (avoidChunk && avoidChunk.col === c && avoidChunk.row === r) {
+          score += 18;
+        }
+        scored.push({ col: c, row: r, score });
+      }
+    }
+    scored.sort((a, b) => a.score - b.score);
+    orderedChunks = scored.map((entry) => [entry.col, entry.row]);
+  }
 
-  const startOffset = Math.floor(rng() * peripheralChunks.length);
-  const rotated = [
-    ...peripheralChunks.slice(startOffset),
-    ...peripheralChunks.slice(0, startOffset),
-  ];
-
-  const isSiteValid = (x: number, y: number, strictDist: boolean): boolean => {
+  const isSiteValid = (
+    x: number,
+    y: number,
+    pass: 'ideal' | 'fallback' | 'emergency'
+  ): boolean => {
     if (x < 220 || x > world.map.width - 220) return false;
     if (y < MOUNTAIN_BAND_Y + 160 || y > world.map.height - 220) return false;
     if (isPointInAnyVillageChunk(world, x, y, 120)) return false;
-    const minDist = strictDist ? BANDIT_CAMP_MIN_VILLAGE_DIST : 740;
-    if (getNearestVillageDist(world, x, y) < minDist) return false;
-    if (isPointInWater(x, y, world.map, 95)) return false;
     if (isPointNearTradeRoad(x, y, world.map.tradeRoad, 200)) return false;
+
+    if (hasVillages) {
+      const dVillage = getNearestVillageDist(world, x, y);
+      if (is7x7) {
+        if (pass === 'ideal') {
+          const inVillageBand = dVillage >= 1100 && dVillage <= 2600;
+          const inRoadBand =
+            dVillage >= 1000 && isPointNearTradeRoad(x, y, world.map.tradeRoad, 900);
+          if (!inVillageBand && !inRoadBand) return false;
+        } else if (pass === 'fallback') {
+          if (dVillage < 900 || dVillage > 3400) return false;
+        } else {
+          if (dVillage < 740) return false;
+        }
+      } else {
+        if (pass === 'ideal') {
+          if (dVillage < BANDIT_CAMP_MIN_VILLAGE_DIST || dVillage > 2400) return false;
+        } else {
+          if (dVillage < 740) return false;
+        }
+      }
+    }
+
+    if (isPointInWater(x, y, world.map, 95)) return false;
     if (
       isBridgeActive(world.map.bridge) &&
       Math.hypot(x - world.map.bridge.x, y - world.map.bridge.y) < 220
@@ -214,10 +350,17 @@ export function findDryBanditCampSite(
     ) {
       return false;
     }
+    const passInterCampDist = pass === 'emergency' ? 620 : interCampMinDist;
     if (
-      (world.banditCamps ?? []).some(
-        (c) => c.state === 'active' && Math.hypot(c.centerX - x, c.centerY - y) < 620
+      otherBanditCamps.some(
+        (c) => Math.hypot(c.centerX - x, c.centerY - y) < passInterCampDist
       )
+    ) {
+      return false;
+    }
+    if (
+      requireNoWitnessRadius > 0 &&
+      hasNonBanditNearPoint(world, x, y, requireNoWitnessRadius)
     ) {
       return false;
     }
@@ -227,8 +370,12 @@ export function findDryBanditCampSite(
     return true;
   };
 
-  for (const strictDist of [true, false]) {
-    for (const [col, row] of rotated) {
+  const passes: Array<'ideal' | 'fallback' | 'emergency'> = is7x7
+    ? ['ideal', 'fallback', 'emergency']
+    : ['ideal', 'fallback'];
+
+  for (const pass of passes) {
+    for (const [col, row] of orderedChunks) {
       const cLeft = col * CHUNK_WIDTH;
       const cTop = row * CHUNK_HEIGHT;
       const minX = Math.max(220, cLeft + 240);
@@ -240,7 +387,7 @@ export function findDryBanditCampSite(
       for (let attempt = 0; attempt < 36; attempt++) {
         const x = Math.round(minX + rng() * (maxX - minX));
         const y = Math.round(minY + rng() * (maxY - minY));
-        if (!isSiteValid(x, y, strictDist)) continue;
+        if (!isSiteValid(x, y, pass)) continue;
         const biomeTheme = getChunkBiomeAt(x, y, world.map)?.theme ?? 'whispering_woods';
         return { x, y, col, row, biomeTheme };
       }
@@ -277,6 +424,7 @@ export function createBanditAgent(
     banditCampId: camp.id,
     banditRole: role,
     banditState: 'patrolling',
+    factionPersonality: rollFactionPersonality('bandit', role, rng),
     isProtagonist: false,
     traits: [isLeader ? 'Ambicioso' : 'Cauteloso'],
     personality: isLeader ? 'Corajoso' : 'Ambicioso',
@@ -714,11 +862,17 @@ export function updateBanditCampsDaily(
     }
   }
 
-  // Migração nômade: acampamentos que permanecem tempo demais ou sem recursos locais levantam tendas e mudam de setor
+  // Relocação nômade determinística (v0.41.4): ciclo de 24–36 dias ou gatilho antecipado (>= 14d em escassez/baixas),
+  // bloqueada se houver combate/extorsão/fuga ou qualquer não-bandido em 750px (adiada sem resetar lastMigrationDay).
   for (const camp of world.banditCamps) {
     if (camp.state !== 'active') continue;
     const daysAtSite = today - (camp.lastMigrationDay ?? camp.foundedDay);
-    if (daysAtSite >= 12) {
+    const relocateInterval = getBanditCampRelocationIntervalDays(camp);
+    const aliveInCamp = getBanditsOfCamp(world, camp.id, true).length;
+    const scarcityOrDefeatTrigger =
+      daysAtSite >= BANDIT_RELOCATE_SCARCITY_MIN_DAYS &&
+      ((camp.food ?? 0) <= 1 || aliveInCamp <= 1);
+    if (daysAtSite >= relocateInterval || scarcityOrDefeatTrigger) {
       tryMigrateNomadicBanditCamp(world, camp, rng, emitEvent);
     }
   }
@@ -726,7 +880,7 @@ export function updateBanditCampsDaily(
 
 /**
  * Migra um acampamento bandido nômade (apenas suas tendas provisórias + bando vivo) para outro chunk periférico seco.
- * Nunca cria estruturas permanentes.
+ * Nunca cria estruturas permanentes. Bloqueado se houver combate/extorsão/fuga ou qualquer não-bandido em 750px da origem ou destino.
  */
 export function tryMigrateNomadicBanditCamp(
   world: WorldState,
@@ -737,13 +891,28 @@ export function tryMigrateNomadicBanditCamp(
   if (camp.state !== 'active') return false;
   const aliveBandits = getBanditsOfCamp(world, camp.id, true);
   if (aliveBandits.length === 0) return false;
-  if (aliveBandits.some((b) => b.banditState === 'fighting' || b.banditState === 'extorting')) {
+  if (
+    aliveBandits.some(
+      (b) =>
+        b.banditState === 'fighting' ||
+        b.banditState === 'extorting' ||
+        b.action === 'defending' ||
+        b.action === 'fleeing'
+    )
+  ) {
+    return false;
+  }
+  if (hasNonBanditNearPoint(world, camp.centerX, camp.centerY, BANDIT_RELOCATE_WITNESS_RADIUS)) {
     return false;
   }
 
   let nextSite: ReturnType<typeof findDryBanditCampSite> = null;
   for (let i = 0; i < 4; i++) {
-    const cand = findDryBanditCampSite(world, rng);
+    const cand = findDryBanditCampSite(world, rng, {
+      avoidChunk: { col: camp.chunkCol, row: camp.chunkRow },
+      excludeCampId: camp.id,
+      requireNoWitnessRadius: BANDIT_RELOCATE_WITNESS_RADIUS,
+    });
     if (!cand) break;
     if (cand.col !== camp.chunkCol || cand.row !== camp.chunkRow) {
       nextSite = cand;
@@ -913,11 +1082,32 @@ export function revealSectorWithTornMap(world: WorldState, rng: () => number): b
  */
 export function shouldBanditRetreat(world: WorldState, bandit: Agent): boolean {
   if (shouldNemesisRetreatEarly(world, bandit)) return true;
-  if (!bandit.banditCampId) return bandit.hp <= bandit.maxHp * 0.25;
+  const nearbyAllies = world.agents.filter(
+    (other) =>
+      other.id !== bandit.id &&
+      other.alive &&
+      other.species === 'bandit' &&
+      other.banditState !== 'retreating' &&
+      Math.hypot(other.x - bandit.x, other.y - bandit.y) <= 170
+  ).length;
+  const nearbyEnemies = world.agents.filter(
+    (other) =>
+      other.alive &&
+      !other.unconscious &&
+      !other.isInsideHouse &&
+      !other.inDungeonId &&
+      (other.species === 'human' || other.species === 'goblin') &&
+      Math.hypot(other.x - bandit.x, other.y - bandit.y) <= 175
+  ).length;
+  if (shouldFactionPersonalityRetreat(world, bandit, nearbyEnemies, nearbyAllies)) {
+    return true;
+  }
+  const hpThreshold = getFactionRetreatHpRatio(bandit);
+  if (!bandit.banditCampId) return bandit.hp <= bandit.maxHp * hpThreshold;
   const camp = (world.banditCamps ?? []).find((c) => c.id === bandit.banditCampId);
   const aliveCount = getBanditsOfCamp(world, bandit.banditCampId, true).length;
   const baseline = Math.max(2, camp?.initialBandSize ?? BANDIT_INITIAL_MIN);
-  return aliveCount <= Math.floor(baseline * 0.5) || bandit.hp <= bandit.maxHp * 0.22;
+  return aliveCount <= Math.floor(baseline * 0.5) || bandit.hp <= bandit.maxHp * hpThreshold;
 }
 
 /**
@@ -1410,16 +1600,45 @@ export function stepBanditWorld(
     }
 
     // 2. Procura alvo próximo: humano adulto consciente (extorsão/combate) ou goblin (escaramuça NPC-vs-NPC)
-    let nearestTarget: Agent | null = null;
-    let nearestDist =
+    const personalityAggroDelta =
+      bandit.factionPersonality === 'bloodthirsty'
+        ? 45
+        : bandit.factionPersonality === 'ambitious'
+          ? 20
+          : bandit.factionPersonality === 'cowardly'
+            ? -20
+            : 0;
+    const maxBanditAggroRadius =
       BANDIT_AGGRO_RADIUS +
+      personalityAggroDelta +
       (whisperOv?.kind === 'enrage' ? 120 : whisperOv?.kind === 'alert_taunt' ? 60 : 0);
+    let nearestTarget: Agent | null = null;
+    let nearestDist = maxBanditAggroRadius;
+    let bestTargetScore = Number.POSITIVE_INFINITY;
     for (const other of world.agents) {
       if (!other.alive || other.unconscious || other.id === bandit.id || other.species === 'bandit') continue;
       if (other.isInsideHouse || other.action === 'captive' || other.inDungeonId) continue;
       if (other.species === 'human' && (other.lifeStage === 'child' || other.lifeStage === 'youth')) continue;
       const d = Math.hypot(other.x - bandit.x, other.y - bandit.y);
-      if (d < nearestDist) {
+      if (d >= maxBanditAggroRadius) continue;
+      let score = d;
+      if (bandit.factionPersonality === 'cunning') {
+        const hasTargetSupport = world.agents.some(
+          (ally) =>
+            ally.alive &&
+            !ally.unconscious &&
+            ally.id !== other.id &&
+            ally.species === other.species &&
+            !ally.isInsideHouse &&
+            !ally.inDungeonId &&
+            Math.hypot(ally.x - other.x, ally.y - other.y) <= 150
+        );
+        if (!hasTargetSupport) score -= 55;
+      } else if (bandit.factionPersonality === 'ambitious' && (other.guildMember || other.councilRole)) {
+        score -= 35;
+      }
+      if (score < bestTargetScore) {
+        bestTargetScore = score;
         nearestDist = d;
         nearestTarget = other;
       }
@@ -1517,10 +1736,18 @@ export function stepBanditWorld(
           stalemate.lastChangeSec = nowSec;
         }
 
+        const outnumberedHpRatio =
+          bandit.factionPersonality === 'cowardly'
+            ? 0.85
+            : bandit.factionPersonality === 'cunning'
+              ? 0.78
+              : bandit.factionPersonality === 'bloodthirsty'
+                ? 0.4
+                : 0.72;
         const isOutnumberedAndHurt =
           nearbyBanditAllies === 0 &&
           nearbyHostileHumans >= 2 &&
-          bandit.hp <= bandit.maxHp * 0.72;
+          bandit.hp <= bandit.maxHp * outnumberedHpRatio;
         const isProlongedStalemate =
           nowSec - stalemate.lastChangeSec >= BANDIT_STALEMATE_RETREAT_SEC;
 

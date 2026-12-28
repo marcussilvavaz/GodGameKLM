@@ -10,6 +10,7 @@ import type {
 } from '../types/world';
 import { getDefaultProfessionTool } from '../simulation/professions';
 import { getGoblinHeldItem } from '../simulation/goblins';
+import { getValidNemesisMountKind } from '../simulation/nemesis';
 import { isAgentInDanger } from '../simulation/protagonists';
 import { getLoadedSprite, type SpriteKey } from './spriteAssets';
 import {
@@ -23,8 +24,15 @@ import {
   drawVillagerRig,
   isHumanoidRigReadyForAgent,
   resolveHumanoidRigProfile,
+  RIG_TEMPLATE_HUMANOID,
 } from './villagerRig';
-import { drawAnimalQuadrupedRig } from './quadrupedRig';
+import {
+  drawAnimalQuadrupedRig,
+  drawMountedQuadrupedRig,
+  getMountRiderHeightLiftPx,
+  isMountRigReady,
+  type QuadrupedAnimState,
+} from './quadrupedRig';
 import { drawGroundBirdRig, type GroundBirdAnimState } from './birdRig';
 import { getNemesisRankVisualTheme, getNemesisVisualScale } from './nemesisVisuals';
 
@@ -351,10 +359,33 @@ export function drawAgent(
     const recoilY = visualRecoil?.offsetY ?? 0;
     const recoilSquash = visualRecoil?.squash ?? 0;
 
-    // Sombra elíptica sincronizada com a escala real do personagem (desenhada sobre o terreno, abaixo dos pés)
+    const validMountKind =
+      !agent.unconscious && action !== 'unconscious' && action !== 'resting'
+        ? getValidNemesisMountKind(agent)
+        : undefined;
+    const isMountedVisual = Boolean(validMountKind && isMountRigReady(validMountKind));
+    const mountHeightLift = isMountedVisual ? getMountRiderHeightLiftPx(validMountKind) : 0;
+
+    // Sombra elíptica sincronizada com a escala real do personagem (alargada ~1.45× quando montado)
     const speciesShadowFactor = isGoblin ? 0.72 : 1.0;
-    const shadowRx = 11.8 * ageScale * speciesShadowFactor * 1.18 * motion.shadowScale * nemesisScale;
-    const shadowRy = 5.3 * ageScale * speciesShadowFactor * 1.15 * motion.shadowScale * nemesisScale;
+    const mountShadowRxMult = isMountedVisual ? 1.45 : 1.0;
+    const mountShadowRyMult = isMountedVisual ? 1.18 : 1.0;
+    const shadowRx =
+      11.8 *
+      ageScale *
+      (isMountedVisual ? 1.0 : speciesShadowFactor) *
+      1.18 *
+      motion.shadowScale *
+      nemesisScale *
+      mountShadowRxMult;
+    const shadowRy =
+      5.3 *
+      ageScale *
+      (isMountedVisual ? 1.0 : speciesShadowFactor) *
+      1.15 *
+      motion.shadowScale *
+      nemesisScale *
+      mountShadowRyMult;
     ctx.fillStyle = 'rgba(38, 30, 20, 0.27)';
     ctx.beginPath();
     ctx.ellipse((motion.swayX + recoilX) * 0.35, 2.4, shadowRx, shadowRy, 0, 0, Math.PI * 2);
@@ -379,30 +410,105 @@ export function drawAgent(
       const recoilMag = Math.hypot(recoilX, recoilY);
       const hitFlashAlpha =
         recoilMag > 0.35 ? Math.min(0.68, (recoilMag / 5.5) * 0.65) : 0;
-      ctx.save();
-      ctx.translate(rigTx, rigTy);
-      if (rigSx !== 1 || rigSy !== 1) ctx.scale(rigSx, rigSy);
-      renderedCharacter = drawVillagerRig(ctx, {
-        bodyH: 56.0,
-        stridePhase: walkPhase,
-        speedRatio,
-        animTime,
-        tunicColor,
-        trouserColor: isAutumn ? '#4F4236' : '#5B4C3E',
-        facing: rigFacing,
-        smoothFacing,
-        agent,
-        season,
-        effectiveItem,
-        motion,
-        expression,
-        clanCrest,
-        isClanLeader,
-        tribalColor: isGoblin ? (agent.appearance?.tunicAccent || '#8C2F23') : undefined,
-        bodyLanguage,
-        hitFlashAlpha,
-      });
-      ctx.restore();
+
+      if (isMountedVisual && validMountKind) {
+        const mountState: QuadrupedAnimState =
+          recoilMag > 0.45
+            ? 'hit'
+            : action === 'defending' || action === 'hunting'
+              ? isMoving
+                ? 'run'
+                : 'attack'
+              : speedRatio > 0.55
+                ? 'run'
+                : isMoving
+                  ? 'walk'
+                  : 'idle';
+        const mountScaleMult = 1 + (nemesisScale - 1) * 0.5;
+        const riderProfile = resolveHumanoidRigProfile(
+          agent.lifeStage,
+          agent.gender,
+          agent.race ?? 'human',
+          agent.species,
+          agent.goblinRole
+        );
+        const riderIndScale = computeIndividualBodyScale(agent.id);
+        const riderSeatedHipWorld =
+          (56.0 / RIG_TEMPLATE_HUMANOID.assembledHeightPx) *
+          RIG_TEMPLATE_HUMANOID.hipHeightPx *
+          0.78 *
+          riderProfile.bodyScaleY *
+          riderIndScale.heightScale *
+          nemesisScale;
+        ctx.save();
+        ctx.translate(rigTx, rigTy);
+        renderedCharacter = drawMountedQuadrupedRig(
+          ctx,
+          {
+            entityId: `qmnt_${agent.id}`,
+            mountKind: validMountKind,
+            facing: rigFacing,
+            state: mountState,
+            stridePhase: walkPhase,
+            animTime,
+            scaleMult: mountScaleMult,
+          },
+          () => {
+            ctx.save();
+            // Posiciona o quadril sentado do cavaleiro diretamente sobre o RIDER_SOCKET da sela
+            ctx.translate(0, riderSeatedHipWorld);
+            if (rigSx !== 1 || rigSy !== 1) ctx.scale(rigSx, rigSy);
+            const ok = drawVillagerRig(ctx, {
+              bodyH: 56.0,
+              stridePhase: 0,
+              speedRatio: 0,
+              animTime,
+              tunicColor,
+              trouserColor: isAutumn ? '#4F4236' : '#5B4C3E',
+              facing: 1,
+              agent,
+              season,
+              effectiveItem,
+              motion,
+              expression,
+              clanCrest,
+              isClanLeader,
+              tribalColor: isGoblin ? (agent.appearance?.tunicAccent || '#8C2F23') : undefined,
+              bodyLanguage,
+              hitFlashAlpha,
+              isMounted: true,
+            });
+            ctx.restore();
+            return ok;
+          }
+        );
+        ctx.restore();
+      } else {
+        ctx.save();
+        ctx.translate(rigTx, rigTy);
+        if (rigSx !== 1 || rigSy !== 1) ctx.scale(rigSx, rigSy);
+        renderedCharacter = drawVillagerRig(ctx, {
+          bodyH: 56.0,
+          stridePhase: walkPhase,
+          speedRatio,
+          animTime,
+          tunicColor,
+          trouserColor: isAutumn ? '#4F4236' : '#5B4C3E',
+          facing: rigFacing,
+          smoothFacing,
+          agent,
+          season,
+          effectiveItem,
+          motion,
+          expression,
+          clanCrest,
+          isClanLeader,
+          tribalColor: isGoblin ? (agent.appearance?.tunicAccent || '#8C2F23') : undefined,
+          bodyLanguage,
+          hitFlashAlpha,
+        });
+        ctx.restore();
+      }
     }
 
     if (renderedCharacter) {
@@ -465,7 +571,7 @@ export function drawAgent(
         wearsHealerHood
           ? 16
           : 10;
-      const bubbleY = -(effectiveCharHeight + hatHeadroom) - Math.max(0, motion.hopY);
+      const bubbleY = -(effectiveCharHeight + hatHeadroom + mountHeightLift) - Math.max(0, motion.hopY);
       const isUnconscious = Boolean(agent.unconscious || action === 'unconscious');
       const hasActionBubble =
         allowActionBubbles &&

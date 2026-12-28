@@ -41,6 +41,7 @@ import {
 import { syncAgentEquipmentSlots } from './equipmentSets';
 import { isSacredProphet } from './lostGod';
 import {
+  checkAndTriggerMountDismount,
   clampNemesisTargetAc,
   getNemesisCombatModifiers,
   isNemesisHidden,
@@ -3827,6 +3828,16 @@ export function resolveMonsterAttackAgent(
     };
   }
 
+  if (defender.species === 'goblin' || defender.species === 'bandit') {
+    const isHeavyCrit =
+      baseRes.outcome === 'crit' &&
+      damage >= Math.max(6, Math.round(defender.maxHp * 0.22));
+    checkAndTriggerMountDismount(defender, world, {
+      isHeavyCrit,
+      force: Boolean(defender.unconscious),
+    });
+  }
+
   let died = false;
   if (!lowPopProtected && defender.hp <= 0) {
     if (defender.species === 'goblin' || defender.species === 'bandit') {
@@ -3839,6 +3850,7 @@ export function resolveMonsterAttackAgent(
           usedFireBreath,
         };
       }
+      checkAndTriggerMountDismount(defender, world, { force: true });
     }
     if (isMassiveBossLethalHit(defender, damage, monster.isBoss)) {
       died = true;
